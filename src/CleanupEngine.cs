@@ -103,6 +103,25 @@ namespace DiskDesk
         public readonly List<string> Details = new List<string>();
     }
 
+    internal sealed class CleanupRehearsal
+    {
+        public DateTime CompletedAt { get; private set; }
+        public int Selected { get; private set; }
+        public int Eligible { get; private set; }
+        public readonly long EligibleBytes;
+        public readonly IReadOnlyList<string> Details;
+        public int Skipped { get { return Selected - Eligible; } }
+
+        public CleanupRehearsal(int selected, int eligible, long eligibleBytes, List<string> details)
+        {
+            CompletedAt = DateTime.Now;
+            Selected = selected;
+            Eligible = eligible;
+            EligibleBytes = eligibleBytes;
+            Details = details.AsReadOnly();
+        }
+    }
+
     internal sealed class CleanupEngine
     {
         private readonly DiskScanner scanner;
@@ -228,19 +247,52 @@ namespace DiskDesk
             return new CleanupPlan(this, ordered, notes, excluded);
         }
 
-        public CleanupOutcome Execute(CleanupPlan plan, CancellationToken token, Action<int, int> progress, IEnumerable<CleanupFile> approved)
+        private List<CleanupFile> ApprovedFiles(CleanupPlan plan, IEnumerable<CleanupFile> approved)
         {
             if (approved == null) throw new ArgumentNullException("approved");
             if (plan.Engine != this) throw new InvalidOperationException("清理预览与当前磁盘不匹配。");
             var marked = new HashSet<CleanupFile>(approved);
             var files = plan.Files.Where(marked.Contains).ToList();
             if (files.Count == 0 || files.Count != marked.Count) throw new InvalidOperationException("清理范围必须来自本次预览中明确勾选的文件。");
+            return files;
+        }
+
+        public CleanupRehearsal DryRun(CleanupPlan plan, IEnumerable<CleanupFile> approved, CancellationToken token)
+        {
+            var files = ApprovedFiles(plan, approved);
+            token.ThrowIfCancellationRequested();
+            var caches = CurrentCaches(files, token);
+            var details = new List<string>();
+            int eligible = 0;
+            long bytes = 0;
+            foreach (var file in files)
+            {
+                token.ThrowIfCancellationRequested();
+                CacheFormat format;
+                var reason = CheckScope(file, caches, out format);
+                FileIdentity current;
+                if (reason == null && (!FileIdentity.Read(file.Path, out current, format) || !current.Matches(file.Identity)))
+                    reason = "文件已变化或无法完成只读核对";
+                if (reason == null)
+                {
+                    eligible++;
+                    bytes += file.Bytes;
+                }
+                else if (details.Count < 100)
+                    details.Add(reason + " · " + file.Location);
+            }
+            token.ThrowIfCancellationRequested();
+            return new CleanupRehearsal(files.Count, eligible, bytes, details);
+        }
+
+        public CleanupOutcome Execute(CleanupPlan plan, CancellationToken token, Action<int, int> progress, IEnumerable<CleanupFile> approved)
+        {
+            var files = ApprovedFiles(plan, approved);
             plan.Consume();
             var result = new CleanupOutcome { FreeBefore = FreeSpace() };
             try
             {
-                var caches = files.Any(file => file.Source.IsCache) && !token.IsCancellationRequested
-                    ? CacheSources(token).ToList() : new List<CleanupSource>();
+                var caches = CurrentCaches(files, token);
                 for (int i = 0; i < files.Count; i++)
                 {
                     if (token.IsCancellationRequested)
@@ -283,16 +335,25 @@ namespace DiskDesk
 
         private string DeleteApproved(CleanupFile file, List<CleanupSource> caches)
         {
+            CacheFormat format;
+            var reason = CheckScope(file, caches, out format);
+            if (reason != null) return reason;
+            return file.RecycleId != null ? RecycleItems.Delete(file) : FileIdentity.Delete(file, format);
+        }
+
+        private string CheckScope(CleanupFile file, List<CleanupSource> caches, out CacheFormat format)
+        {
+            format = CacheFormat.None;
             if (!String.Equals(Path.GetPathRoot(file.Path), drive, StringComparison.OrdinalIgnoreCase) || !file.Source.Contains(file.Path))
                 return "文件已超出本次清理范围";
             if (file.RecycleId != null)
-                return file.Source == recycle ? RecycleItems.Delete(file) : "回收站项目不在本次清理范围";
+                return file.Source == recycle ? null : "回收站项目不在本次清理范围";
             if (!file.Source.IsCache)
-                return sources.Contains(file.Source) ? FileIdentity.Delete(file) : "文件来源不在本次清理范围";
+                return sources.Contains(file.Source) ? null : "文件来源不在本次清理范围";
             if (!caches.Any(cache => cache.Browser == file.Source.Browser &&
                 String.Equals(cache.Path, file.Source.Path, StringComparison.OrdinalIgnoreCase)))
                 return "缓存目录已不在允许清理的范围内";
-            var format = ChromiumCache.Format(file.Path);
+            format = ChromiumCache.Format(file.Path);
             if (format == CacheFormat.None) return "文件名不符合已知缓存格式";
             try
             {
@@ -300,7 +361,13 @@ namespace DiskDesk
             }
             catch (System.ComponentModel.Win32Exception) { return "无法确认浏览器是否已关闭"; }
             catch (InvalidOperationException) { return "无法确认浏览器是否已关闭"; }
-            return FileIdentity.Delete(file, format);
+            return null;
+        }
+
+        private List<CleanupSource> CurrentCaches(List<CleanupFile> files, CancellationToken token)
+        {
+            return !token.IsCancellationRequested && files.Any(file => file.Source.IsCache)
+                ? CacheSources(token).ToList() : new List<CleanupSource>();
         }
 
         private IEnumerable<CleanupSource> CacheSources(CancellationToken token)

@@ -94,6 +94,8 @@ namespace DiskDesk
                 if (cleanupOperation != null) cleanupOperation.Cancel();
                 cleanupPlan = null;
                 cleanupChoices = null;
+                rehearsal = null;
+                rehearsalStatus = null;
             }
             page = target;
             if (resultTab != null) tab = resultTab;
@@ -130,7 +132,15 @@ namespace DiskDesk
         {
             var button = Button(label, action, "Nav", available: !cleaning);
             AutomationProperties.SetName(button, label);
+            if (active) AutomationProperties.SetItemStatus(button, "当前页面");
             var row = new DockPanel();
+            var indicator = new Border
+            {
+                Width = 3, Height = 18, CornerRadius = new CornerRadius(2), Background = active ? Blue : Brushes.Transparent,
+                VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 9, 0)
+            };
+            DockPanel.SetDock(indicator, Dock.Left);
+            row.Children.Add(indicator);
             var icon = new TextBlock { Text = glyph, FontFamily = new FontFamily("Segoe MDL2 Assets"), FontSize = 15, Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center };
             DockPanel.SetDock(icon, Dock.Left);
             row.Children.Add(icon);
@@ -228,7 +238,7 @@ namespace DiskDesk
 
             var panel = new StackPanel();
             var options = new WrapPanel { Margin = new Thickness(0, 0, 0, 13) };
-            foreach (var name in new[] { "按目录", "大文件", "可清理项", "跳过项" })
+            foreach (var name in new[] { "按目录", "大文件", "可清理项", "跳过项", "预演记录" })
             {
                 var selectedTab = name;
                 var pick = Button(name, () => { tab = selectedTab; Render(); }, primary: tab == name);
@@ -236,6 +246,7 @@ namespace DiskDesk
             }
             panel.Children.Add(options);
             if (tab == "可清理项") CleanupTab(panel);
+            else if (tab == "预演记录") RehearsalTab(panel);
             else if (tab == "按目录") FolderTab(panel);
             else if (tab == "大文件") LargeTab(panel);
             else SkippedTab(panel);

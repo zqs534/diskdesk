@@ -17,10 +17,14 @@ namespace DiskDesk
         private readonly CleanupEngine cleanupEngine;
         private CleanupPlan cleanupPlan;
         private List<CleanupChoice> cleanupChoices;
+        private readonly List<CleanupRehearsal> rehearsalHistory = new List<CleanupRehearsal>();
+        private CleanupRehearsal rehearsal;
+        private string rehearsalStatus;
         private CleanupOutcome cleanupOutcome;
         private CancellationTokenSource cleanupOperation;
         private string cleanupStatus = "";
         private bool cleaning;
+        private bool rehearsing;
         private bool closeAfterCleanup;
         private TextBlock cleanupProgress;
 
@@ -33,6 +37,8 @@ namespace DiskDesk
             cleanupOperation = operation;
             cleanupPlan = null;
             cleanupChoices = null;
+            rehearsal = null;
+            rehearsalStatus = null;
             cleanupStatus = "正在核对所选项目的文件清单…";
             Show("清理预览");
             try
@@ -63,12 +69,12 @@ namespace DiskDesk
                 cleanupProgress = Text(cleanupStatus, 14, BlueInk, true);
                 AutomationProperties.SetLiveSetting(cleanupProgress, AutomationLiveSetting.Polite);
                 work.Children.Add(cleanupProgress);
-                if (cleaning)
+                if (cleaning || rehearsing)
                 {
                     var actions = Actions();
-                    actions.Children.Add(Button("停止后续清理", () =>
+                    actions.Children.Add(Button(cleaning ? "停止后续清理" : "取消预演", () =>
                     {
-                        cleanupStatus = "正在停止后续清理…";
+                        cleanupStatus = cleaning ? "正在停止后续清理…" : "正在取消预演…";
                         if (cleanupProgress != null) cleanupProgress.Text = cleanupStatus;
                         cleanupOperation.Cancel();
                     }));
@@ -102,36 +108,122 @@ namespace DiskDesk
                 CellTemplate = new DataTemplate { VisualTree = checkbox }
             });
             review.Children.Add(grid);
-            content.Children.Add(Card(review));
 
-            var footer = new DockPanel();
-            var confirm = Button("确认清理", StartCleanup, primary: true);
+            var controls = new StackPanel();
+            var summary = Text("", 16, Ink, true);
+            controls.Children.Add(summary);
+            LabelIn(controls, "仅预演会重新核对勾选的文件。确认清理会永久删除仍符合条件的勾选文件。", 13, Muted, new Thickness(0, 5, 0, 0));
+            var actionsRow = new DockPanel { Margin = new Thickness(0, 12, 0, 0), LastChildFill = false };
+            var dryRun = Button("仅预演", StartRehearsal, primary: true);
+            var confirm = Button("确认清理", StartCleanup);
             confirm.Background = BrushOf("#A52431");
             confirm.BorderBrush = confirm.Background;
+            confirm.Foreground = White;
+            confirm.Margin = new Thickness(0);
             DockPanel.SetDock(confirm, Dock.Right);
-            footer.Children.Add(confirm);
-            var selection = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            var summary = Text("", 14, Ink, true);
-            selection.Children.Add(summary);
-            LabelIn(selection, "勾选的文件将永久删除。无法读取、被占用或已变化的文件会跳过。", 12, Muted, new Thickness(0, 3, 0, 0));
-            footer.Children.Add(selection);
-            content.Children.Add(Card(footer, Pale));
+            actionsRow.Children.Add(dryRun);
+            actionsRow.Children.Add(confirm);
+            controls.Children.Add(actionsRow);
+            content.Children.Add(Card(controls, Pale));
+
+            var resultPanel = new StackPanel();
+            var resultCard = Card(resultPanel);
+            content.Children.Add(resultCard);
+            if (rehearsal != null) AddRehearsalDetails(resultPanel, rehearsal);
+            else if (rehearsalStatus == null) resultCard.Visibility = Visibility.Collapsed;
+            else resultPanel.Children.Add(Text(rehearsalStatus, 13, BlueInk, true));
+            content.Children.Add(Card(review));
 
             int count = cleanupChoices.Count(choice => choice.Picked);
             long bytes = cleanupChoices.Where(choice => choice.Picked).Sum(choice => choice.Bytes);
             Action update = () =>
             {
-                summary.Text = "将处理 " + count.ToString("N0") + " 个文件 · 逻辑大小 " + Units.Size(bytes);
-                confirm.IsEnabled = count > 0;
+                summary.Text = "已勾选 " + count.ToString("N0") + " 个文件 · 逻辑大小 " + Units.Size(bytes);
+                dryRun.IsEnabled = confirm.IsEnabled = count > 0;
             };
             foreach (var choice in cleanupChoices)
                 choice.Changed = entry =>
                 {
                     count += entry.Picked ? 1 : -1;
                     bytes += entry.Picked ? entry.Bytes : -entry.Bytes;
+                    if (rehearsal != null)
+                    {
+                        rehearsal = null;
+                        rehearsalStatus = "勾选已变化，可重新预演。";
+                        resultPanel.Children.Clear();
+                        resultPanel.Children.Add(Text(rehearsalStatus, 13, BlueInk, true));
+                    }
                     update();
                 };
             update();
+        }
+
+        private async void StartRehearsal()
+        {
+            if (cleanupPlan == null || cleanupChoices == null || cleanupOperation != null || scanOperation != null || migrationOperation != null) return;
+            var approved = cleanupChoices.Where(choice => choice.Picked).Select(choice => choice.File).ToArray();
+            if (approved.Length == 0) return;
+            var plan = cleanupPlan;
+            var operation = new CancellationTokenSource();
+            cleanupOperation = operation;
+            rehearsing = true;
+            rehearsal = null;
+            rehearsalStatus = null;
+            cleanupStatus = "正在只读核对勾选的文件…";
+            Render();
+            try
+            {
+                var result = await RunInSta(() => cleanupEngine.DryRun(plan, approved, operation.Token));
+                operation.Token.ThrowIfCancellationRequested();
+                rehearsal = result;
+                rehearsalHistory.Insert(0, result);
+                if (rehearsalHistory.Count > 12) rehearsalHistory.RemoveAt(12);
+            }
+            catch (OperationCanceledException) { rehearsalStatus = "预演已取消。"; }
+            catch (Exception error) { rehearsalStatus = "预演未完成 · " + error.Message; }
+            finally
+            {
+                cleanupStatus = "";
+                cleanupOperation = null;
+                rehearsing = false;
+                operation.Dispose();
+                if (!closed) Render();
+            }
+        }
+
+        private void RehearsalTab(StackPanel panel)
+        {
+            LabelIn(panel, "记录仅在当前会话保留，最多 12 条。", 13, Muted, new Thickness(0, 0, 0, 8));
+            if (rehearsalHistory.Count == 0)
+            {
+                panel.Children.Add(Text("暂无记录。在清理预览中点击「仅预演」后可在这里查看。", 14, Ink));
+                return;
+            }
+            var runs = Table(rehearsalHistory, "完成时间", "CompletedAt", "勾选", "Selected", "通过", "Eligible", "跳过", "Skipped");
+            ((DataGridTextColumn)runs.Columns[0]).Binding.StringFormat = "yyyy-MM-dd HH:mm:ss";
+            runs.Columns[0].Width = new DataGridLength(2, DataGridLengthUnitType.Star);
+            var details = new StackPanel { Margin = new Thickness(0, 16, 0, 0) };
+            runs.SelectionChanged += (sender, args) =>
+            {
+                details.Children.Clear();
+                var selected = runs.SelectedItem as CleanupRehearsal;
+                if (selected != null) AddRehearsalDetails(details, selected);
+            };
+            panel.Children.Add(runs);
+            panel.Children.Add(details);
+            runs.SelectedIndex = 0;
+        }
+
+        private static void AddRehearsalDetails(StackPanel panel, CleanupRehearsal result)
+        {
+            panel.Children.Add(Text("预演完成 · 勾选 " + result.Selected.ToString("N0") + " 个，通过 " + result.Eligible.ToString("N0")
+                + " 个，跳过 " + result.Skipped.ToString("N0") + " 个", 16, BlueInk, true));
+            LabelIn(panel, "通过只读核对的文件逻辑大小  " + Value(result.EligibleBytes), 13, Ink, new Thickness(0, 6, 0, 0));
+            LabelIn(panel, "本次只读核对未删除文件。实际清理时仍需验证文件占用和删除权限。", 12, Muted, new Thickness(0, 4, 0, 0));
+            if (result.Details.Count == 0) return;
+            LabelIn(panel, "跳过原因" + (result.Skipped > result.Details.Count ? " · 显示前 " + result.Details.Count + " 条" : ""),
+                13, Ink, new Thickness(0, 10, 0, 0), true);
+            panel.Children.Add(List(result.Details, 180));
         }
 
         private async void StartCleanup()

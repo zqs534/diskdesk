@@ -1,4 +1,4 @@
-﻿param([Parameter(Mandatory=$true)][string]$Program, [switch]$Expansion, [switch]$CleanupFixture, [switch]$PartitionPreview, [switch]$CacheFixture, [switch]$CachePreview)
+﻿param([Parameter(Mandatory=$true)][string]$Program, [switch]$Expansion, [switch]$CleanupFixture, [switch]$PartitionPreview, [switch]$CacheFixture, [switch]$CachePreview, [switch]$DryRunFixture)
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -130,7 +130,7 @@ try {
         Write-Output 'PASS: live read-only F-to-C preview, 30 and 20 GiB, native limitation, active F page file and input validation.'
         return
     }
-    if ($CleanupFixture) {
+    if ($CleanupFixture -or $DryRunFixture) {
         $a = Join-Path $root 'CandidateA'
         $b = Join-Path $root 'CandidateB'
         New-Item -ItemType Directory -Path $a,$b | Out-Null
@@ -153,6 +153,24 @@ try {
         (Get-Checkbox 'keep.bin').Toggle()
         [IO.File]::WriteAllBytes($late,[byte[]]::new(4096))
         (Get-Item -LiteralPath $late).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-10)
+        if ($DryRunFixture) {
+            Invoke-Control '仅预演'
+            $null = Wait-Until { Find-Control '预演完成 · 勾选 1 个，通过 1 个，跳过 0 个' } 'dry run of selected file'
+            (Get-Checkbox 'keep.bin').Toggle()
+            $null = Wait-Until { Find-Control '勾选已变化，可重新预演。' } 'old result cleared after changing selection'
+            [IO.File]::AppendAllText($keep, 'changed after preview')
+            Invoke-Control '仅预演'
+            $null = Wait-Until { Find-Control '预演完成 · 勾选 2 个，通过 1 个，跳过 1 个' } 'dry run detecting changed file'
+            Invoke-Control '返回选择'
+            Invoke-Control '预演记录'
+            $null = Wait-Until { Find-Control '预演完成 · 勾选 2 个，通过 1 个，跳过 1 个' } 'session history after leaving preview'
+            $null = Wait-Until { Find-Control ('文件已变化或无法完成只读核对 · ' + $keep) } 'reason recorded for changed file'
+            foreach ($file in $remove,$keep,$outside,$late) {
+                if (-not (Test-Path -LiteralPath $file)) { throw 'A read-only rehearsal removed a fixture file.' }
+            }
+            Write-Output 'PASS: native dry run honors selection, detects change, keeps all files, and retains session records.'
+            return
+        }
         Invoke-Control '确认清理'
         $null = Wait-Until { Find-Control 'C 盘实际可用空间变化' } 'cleanup result'
         if (Test-Path -LiteralPath $remove) { throw 'The approved file was not deleted.' }

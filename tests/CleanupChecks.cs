@@ -45,6 +45,16 @@ internal static class CleanupChecks
         File.SetLastWriteTimeUtc(replace, replaceDate);
         File.AppendAllText(modified, "changed");
         var added = OldFile(picked.Path, "added-after-preview.bin");
+        var checkFiles = plan.Files.Where(file => file.Path != uncheckedFile && file.Path != locked).ToArray();
+        var rehearsal = engine.DryRun(plan, checkFiles, CancellationToken.None);
+        Require(rehearsal.Selected == 3 && rehearsal.Eligible == 1 && rehearsal.Skipped == 2
+            && rehearsal.EligibleBytes == 2 * 1024 * 1024, "Dry run must count only approved, unchanged files.");
+        Require(rehearsal.Details.Count == 2 && new[] { delete, replace, modified, added, uncheckedFile }.All(File.Exists),
+            "Dry run must report changes without removing any files or consuming the plan.");
+        bool rehearsalCancelled = false;
+        try { engine.DryRun(plan, checkFiles, new CancellationToken(true)); }
+        catch (OperationCanceledException) { rehearsalCancelled = true; }
+        Require(rehearsalCancelled && File.Exists(delete), "Cancellation should leave the approved files and plan intact.");
         CleanupOutcome result;
         using (File.Open(locked, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
             result = engine.Execute(plan, CancellationToken.None, null, plan.Files.Where(file => file.Path != uncheckedFile));
@@ -63,6 +73,7 @@ internal static class CleanupChecks
         var stopped = engine.Execute(cancelled, new CancellationToken(true), null, cancelled.Files);
         Require(stopped.Cancelled && stopped.Deleted == 0 && File.Exists(untouched), "Cancel should leave pending files alone.");
         BrowserCacheChecks(root);
+        Console.WriteLine("PASS: dry run keeps all files, ignores unapproved files, reports changed files, and leaves the plan usable.");
         Console.WriteLine("PASS: immutable selection, no preview writes, replacements, modified/locked files, exact deletion counts, free-space readings, cancellation, plan single use.");
     }
 
@@ -109,6 +120,13 @@ internal static class CleanupChecks
         try { engine.Execute(plan, CancellationToken.None, null, new[] { foreign }); }
         catch (InvalidOperationException) { rejected = true; }
         Require(rejected, "Approval should not be transferable to a different file.");
+        rejected = false;
+        try { engine.DryRun(plan, new[] { foreign }, CancellationToken.None); }
+        catch (InvalidOperationException) { rejected = true; }
+        Require(rejected, "Rehearsal should also reject approval from outside the plan.");
+        var rehearsal = engine.DryRun(plan, plan.Files, CancellationToken.None);
+        Require(rehearsal.Eligible == 1 && rehearsal.Skipped == 2 && rehearsal.Details.All(detail => detail.Contains("浏览器正在运行"))
+            && new[] { current, changed, allowedEdge }.All(File.Exists), "Dry run should report running browsers and preserve every cache file.");
         var first = engine.Execute(plan, CancellationToken.None, null, plan.Files.Where(file => file.Path == current));
         Require(first.Deleted == 0 && first.Skipped == 1 && File.Exists(current), "Cache of a running browser should be left untouched.");
         chromeRunning = false;
