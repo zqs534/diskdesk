@@ -1,0 +1,6 @@
+/便携版/
+data/
+bin/
+obj/
+*.pending
+*.exe

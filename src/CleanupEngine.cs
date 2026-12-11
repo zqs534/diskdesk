@@ -1,0 +1,445 @@
+using Microsoft.Win32.SafeHandles;
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+namespace DiskDesk
+{
+    internal static class CleanupAttributes
+    {
+        // A cleanup candidate is a plain, writable, locally present file.
+        public static bool Ordinary(uint attrs)
+        {
+            const FileAttributes excluded = FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Offline
+                | FileAttributes.System | FileAttributes.ReadOnly | FileAttributes.Device;
+            return (attrs & (uint)excluded) == 0;
+        }
+    }
+
+    internal sealed class CleanupSource
+    {
+        public readonly string Id;
+        public readonly string Name;
+        public readonly string Path;
+        public readonly string Browser;
+        public bool IsCache { get { return Browser != null; } }
+
+        public CleanupSource(string id, string name, string path, string browser = null)
+        {
+            Id = id;
+            Name = name;
+            Path = path;
+            Browser = browser;
+        }
+
+        public bool Contains(string file)
+        {
+            return IsCache ? String.Equals(System.IO.Path.GetDirectoryName(file), Path, StringComparison.OrdinalIgnoreCase)
+                : file.StartsWith(Path.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    internal sealed class CleanupFile
+    {
+        public readonly CleanupSource Source;
+        public readonly FileIdentity Identity;
+        public readonly byte[] RecycleId;
+        public string Name { get; private set; }
+        public string Path { get; private set; }
+        public string Location { get; private set; }
+        public string Group { get { return Source.Name; } }
+        public long Bytes { get { return Identity.Bytes; } }
+        public string Size { get { return Units.Size(Bytes); } }
+        public string ExactSize { get { return Bytes.ToString("N0") + " 字节"; } }
+
+        public CleanupFile(CleanupSource source, string name, string path, FileIdentity identity, byte[] recycleId, string location = null)
+        {
+            Source = source;
+            Name = name;
+            Path = path;
+            Location = location ?? path;
+            Identity = identity;
+            RecycleId = recycleId;
+        }
+    }
+
+    internal sealed class CleanupPlan
+    {
+        private int started;
+        public readonly CleanupEngine Engine;
+        public readonly IReadOnlyList<CleanupFile> Files;
+        public readonly IReadOnlyList<string> Notes;
+        public readonly int Excluded;
+        public readonly long Bytes;
+
+        public CleanupPlan(CleanupEngine engine, List<CleanupFile> files, List<string> notes, int excluded)
+        {
+            Engine = engine;
+            Files = new List<CleanupFile>(files).AsReadOnly();
+            Notes = new List<string>(notes).AsReadOnly();
+            Excluded = excluded;
+            Bytes = Files.Sum(file => file.Bytes);
+        }
+
+        public void Consume()
+        {
+            if (Interlocked.Exchange(ref started, 1) != 0) throw new InvalidOperationException("此清理预览已使用，请重新预览。");
+        }
+    }
+
+    internal sealed class CleanupOutcome
+    {
+        public long? FreeBefore;
+        public long? FreeAfter;
+        public int Deleted;
+        public int Skipped;
+        public int NotProcessed;
+        public bool Cancelled;
+        public long DeletedBytes;
+        public readonly List<string> Details = new List<string>();
+    }
+
+    internal sealed class CleanupEngine
+    {
+        private readonly DiskScanner scanner;
+        private readonly string drive;
+        private readonly CleanupSource[] sources;
+        private readonly CleanupSource recycle;
+        private readonly string localCaches;
+        private readonly Func<string, bool> browserRunning;
+
+        public CleanupEngine(DiskScanner scanner, string drive, IEnumerable<CleanupSource> sources, bool includeRecycle,
+            string localCaches = null, Func<string, bool> browserRunning = null)
+        {
+            this.scanner = scanner;
+            this.drive = drive;
+            this.sources = sources.ToArray();
+            this.localCaches = localCaches;
+            this.browserRunning = browserRunning ?? ChromiumCache.IsBrowserRunning;
+            if (includeRecycle) recycle = new CleanupSource("recycle", "C 盘回收站", Path.Combine(drive, "$Recycle.Bin"));
+        }
+
+        public static CleanupEngine ForDrive(DiskScanner scanner, string drive)
+        {
+            var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            var folders = new List<CleanupSource>();
+            if (!String.IsNullOrWhiteSpace(local))
+            {
+                folders.Add(new CleanupSource("temp", "用户临时文件", Path.Combine(local, "Temp")));
+                var wer = Path.Combine(local, "Microsoft", "Windows", "WER");
+                folders.Add(new CleanupSource("archive", "已归档的应用错误报告", Path.Combine(wer, "ReportArchive")));
+                folders.Add(new CleanupSource("queue", "待处理的应用错误报告", Path.Combine(wer, "ReportQueue")));
+            }
+            return new CleanupEngine(scanner, drive, folders, true, local);
+        }
+
+        public CleanupPreview Preview(CancellationToken token)
+        {
+            var preview = new CleanupPreview();
+            var cutoff = DateTime.UtcNow.AddDays(-7);
+            foreach (var source in sources)
+            {
+                var summary = scanner.MeasureCandidate(drive, source.Path, cutoff, token);
+                if (summary.Note != null) preview.Notes.Add(source.Name + "：" + summary.Note);
+                if (summary.Count != 0)
+                    preview.Items.Add(new CleanupItem
+                    {
+                        Id = source.Id, Name = source.Name, Path = source.Path, Count = summary.Count,
+                        Bytes = summary.Bytes, Rule = "最后修改超过 7 天的普通文件"
+                    });
+            }
+            if (!String.IsNullOrWhiteSpace(localCaches))
+            {
+                var group = new CleanupItem { Id = ChromiumCache.Category, Name = ChromiumCache.Title, Rule = ChromiumCache.Rule };
+                foreach (var source in CacheSources(token))
+                {
+                    var summary = scanner.MeasureCandidate(drive, source.Path, DateTime.UtcNow, token, topLevelOnly: true,
+                        constructCandidate: path =>
+                        {
+                            var format = ChromiumCache.Format(path);
+                            FileIdentity ignored;
+                            return format != CacheFormat.None && FileIdentity.Read(path, out ignored, format);
+                        });
+                    group.Count += summary.Count;
+                    group.Bytes += summary.Bytes;
+                    if (summary.Note != null) preview.Notes.Add(source.Name + "：" + summary.Note);
+                }
+                preview.Items.Add(group);
+            }
+            token.ThrowIfCancellationRequested();
+            if (recycle != null)
+            {
+                var bin = DiskScanner.QueryRecycleBin(drive);
+                if (bin.ItemCount > 0)
+                    preview.Items.Add(new CleanupItem
+                    {
+                        Id = recycle.Id, Name = recycle.Name, Path = recycle.Path, Count = bin.ItemCount, Bytes = bin.Size,
+                        Rule = "Windows 统计，确认时复核普通文件。回收站中的文件夹不在本次清理范围内。"
+                    });
+                else if (bin.ItemCount < 0) preview.Notes.Add("Windows 未提供 C 盘回收站统计。");
+            }
+            return preview;
+        }
+
+        public CleanupPlan Prepare(IEnumerable<string> selected, CancellationToken token)
+        {
+            var wanted = new HashSet<string>(selected, StringComparer.Ordinal);
+            var files = new List<CleanupFile>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var notes = new List<string>();
+            int excluded = 0;
+            var cutoff = DateTime.UtcNow.AddDays(-7);
+            var selectedSources = sources.Where(source => wanted.Contains(source.Id));
+            if (wanted.Contains(ChromiumCache.Category)) selectedSources = selectedSources.Concat(CacheSources(token));
+            foreach (var source in selectedSources)
+            {
+                var deadline = source.IsCache ? DateTime.UtcNow : cutoff;
+                var deadlineFileTime = deadline.ToFileTimeUtc();
+                var summary = scanner.MeasureCandidate(drive, source.Path, deadline, token, path =>
+                {
+                    var format = source.IsCache ? ChromiumCache.Format(path) : CacheFormat.None;
+                    FileIdentity identity;
+                    if (!source.Contains(path) || (source.IsCache && format == CacheFormat.None)
+                        || !FileIdentity.Read(path, out identity, format) || identity.Write > deadlineFileTime)
+                    {
+                        excluded++;
+                        return;
+                    }
+                    if (seen.Add(path)) files.Add(new CleanupFile(source, System.IO.Path.GetFileName(path), path, identity, null));
+                }, topLevelOnly: source.IsCache, constructCandidate: source.IsCache
+                    ? (Func<string, bool>)(path => ChromiumCache.Format(path) != CacheFormat.None) : null);
+                if (summary.Note != null) notes.Add(source.Name + "：" + summary.Note);
+            }
+            if (recycle != null && wanted.Contains(recycle.Id))
+            {
+                try
+                {
+                    excluded += RecycleItems.Collect(recycle, token, files);
+                }
+                catch (COMException error) { notes.Add("Windows 未能读取回收站文件清单（0x" + error.ErrorCode.ToString("X8") + "）。"); }
+                catch (IOException error) { notes.Add("回收站清单读取失败：" + error.Message); }
+            }
+            token.ThrowIfCancellationRequested();
+            var ordered = files.OrderBy(file => file.Group, StringComparer.CurrentCulture).ThenBy(file => file.Path, StringComparer.Ordinal).ToList();
+            return new CleanupPlan(this, ordered, notes, excluded);
+        }
+
+        public CleanupOutcome Execute(CleanupPlan plan, CancellationToken token, Action<int, int> progress, IEnumerable<CleanupFile> approved)
+        {
+            if (approved == null) throw new ArgumentNullException("approved");
+            if (plan.Engine != this) throw new InvalidOperationException("清理预览与当前磁盘不匹配。");
+            var marked = new HashSet<CleanupFile>(approved);
+            var files = plan.Files.Where(marked.Contains).ToList();
+            if (files.Count == 0 || files.Count != marked.Count) throw new InvalidOperationException("清理范围必须来自本次预览中明确勾选的文件。");
+            plan.Consume();
+            var result = new CleanupOutcome { FreeBefore = FreeSpace() };
+            try
+            {
+                var caches = files.Any(file => file.Source.IsCache) && !token.IsCancellationRequested
+                    ? CacheSources(token).ToList() : new List<CleanupSource>();
+                for (int i = 0; i < files.Count; i++)
+                {
+                    if (token.IsCancellationRequested)
+                    {
+                        result.Cancelled = true;
+                        result.NotProcessed = files.Count - i;
+                        break;
+                    }
+                    var file = files[i];
+                    string message;
+                    try
+                    {
+                        message = DeleteApproved(file, caches);
+                    }
+                    catch (COMException error) { message = "Windows 回收站操作失败（0x" + error.ErrorCode.ToString("X8") + "）"; }
+                    catch (IOException error) { message = error.Message; }
+                    catch (UnauthorizedAccessException) { message = "访问被拒绝"; }
+                    if (message == null)
+                    {
+                        result.Deleted++;
+                        result.DeletedBytes += file.Bytes;
+                    }
+                    else
+                    {
+                        result.Skipped++;
+                        if (result.Details.Count < 250)
+                            result.Details.Add(message + " · " + (file.RecycleId == null ? file.Path : file.Group + " / " + file.Name));
+                    }
+                    if (progress != null && ((i + 1) % 64 == 0 || i + 1 == files.Count)) progress(i + 1, files.Count);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                result.Cancelled = true;
+                result.NotProcessed = files.Count - result.Deleted - result.Skipped;
+            }
+            finally { result.FreeAfter = FreeSpace(); }
+            return result;
+        }
+
+        private string DeleteApproved(CleanupFile file, List<CleanupSource> caches)
+        {
+            if (!String.Equals(Path.GetPathRoot(file.Path), drive, StringComparison.OrdinalIgnoreCase) || !file.Source.Contains(file.Path))
+                return "文件已超出本次清理范围";
+            if (file.RecycleId != null)
+                return file.Source == recycle ? RecycleItems.Delete(file) : "回收站项目不在本次清理范围";
+            if (!file.Source.IsCache)
+                return sources.Contains(file.Source) ? FileIdentity.Delete(file) : "文件来源不在本次清理范围";
+            if (!caches.Any(cache => cache.Browser == file.Source.Browser &&
+                String.Equals(cache.Path, file.Source.Path, StringComparison.OrdinalIgnoreCase)))
+                return "缓存目录已不在允许清理的范围内";
+            var format = ChromiumCache.Format(file.Path);
+            if (format == CacheFormat.None) return "文件名不符合已知缓存格式";
+            try
+            {
+                if (browserRunning(file.Source.Browser)) return "浏览器正在运行，请关闭后再清理对应缓存";
+            }
+            catch (System.ComponentModel.Win32Exception) { return "无法确认浏览器是否已关闭"; }
+            catch (InvalidOperationException) { return "无法确认浏览器是否已关闭"; }
+            return FileIdentity.Delete(file, format);
+        }
+
+        private IEnumerable<CleanupSource> CacheSources(CancellationToken token)
+        {
+            return ChromiumCache.Sources(scanner, drive, localCaches, token);
+        }
+
+        private long? FreeSpace()
+        {
+            try { return new DriveInfo(drive).TotalFreeSpace; }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+    }
+
+    internal struct FileIdentity
+    {
+        private const uint ReadAttributes = 0x80;
+        private const uint ReadData = 0x1;
+        private const uint DeleteAccess = 0x10000;
+        private const uint OpenReparsePoint = 0x00200000;
+        private const uint ShareAll = 7;
+        private const uint OpenExisting = 3;
+
+        public long Bytes;
+        public long Write;
+        private long change;
+        private long creation;
+        private ulong volume, id, highId;
+
+        public static bool Read(string path, out FileIdentity identity, CacheFormat format = CacheFormat.None)
+        {
+            uint access = ReadAttributes | (format == CacheFormat.None ? 0 : ReadData);
+            using (var handle = CreateFile(NativePath(path), access, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+                return Inspect(handle, path, out identity) && IsCacheFile(handle, format, path, identity.Bytes);
+        }
+
+        public static string Delete(CleanupFile file, CacheFormat format = CacheFormat.None)
+        {
+            uint access = ReadAttributes | DeleteAccess | (format == CacheFormat.None ? 0 : ReadData);
+            using (var handle = CreateFile(NativePath(file.Path), access, 0, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            {
+                FileIdentity current;
+                if (handle.IsInvalid) return Reason(Marshal.GetLastWin32Error());
+                if (!Inspect(handle, file.Path, out current) || !current.Matches(file.Identity))
+                    return "路径或文件自预览后已变化";
+                if (!IsCacheFile(handle, format, file.Path, current.Bytes))
+                    return "文件头已变化或无法确认是缓存";
+                byte delete = 1;
+                if (!SetFileInformationByHandle(handle, 4, ref delete, 1))
+                    return Reason(Marshal.GetLastWin32Error());
+            }
+            return null;
+        }
+
+        public bool Matches(FileIdentity other)
+        {
+            return id == other.id && highId == other.highId && volume == other.volume && Bytes == other.Bytes && Write == other.Write
+                && creation == other.creation && change == other.change;
+        }
+
+        private static bool IsCacheFile(SafeFileHandle handle, CacheFormat format, string path, long size)
+        {
+            if (format == CacheFormat.None) return true;
+            var header = new byte[12];
+            uint read;
+            return ReadFile(handle, header, (uint)header.Length, out read, IntPtr.Zero) && read == header.Length
+                && ChromiumCache.Verify(format, path, size, header);
+        }
+
+        private static bool Inspect(SafeFileHandle handle, string path, out FileIdentity info)
+        {
+            info = default(FileIdentity);
+            if (handle.IsInvalid) return false;
+            ByHandle data;
+            BasicInfo basic;
+            if (!GetFileInformationByHandle(handle, out data) || !CleanupAttributes.Ordinary(data.Attributes)
+                || data.Links != 1 || !GetFileInformationByHandleEx(handle, 0, out basic, Marshal.SizeOf(typeof(BasicInfo)))) return false;
+            var name = new StringBuilder(512);
+            uint length = GetFinalPathNameByHandle(handle, name, name.Capacity, 0);
+            if (length >= name.Capacity && length <= 32768)
+            {
+                name.EnsureCapacity((int)length + 1);
+                length = GetFinalPathNameByHandle(handle, name, name.Capacity, 0);
+            }
+            if (length == 0 || length >= name.Capacity || !name.ToString().Equals(NativePath(path), StringComparison.Ordinal)) return false;
+            NativeId identifier;
+            if (!GetFileId(handle, 18, out identifier, Marshal.SizeOf(typeof(NativeId))))
+                identifier = new NativeId { Volume = data.Volume, Low = ((ulong)data.IndexHigh << 32) | data.IndexLow };
+            info = new FileIdentity
+            {
+                Bytes = ((long)data.SizeHigh << 32) | data.SizeLow,
+                Write = basic.Write, creation = basic.Creation, change = basic.Change,
+                volume = identifier.Volume, id = identifier.Low, highId = identifier.High
+            };
+            return (info.id | info.highId) != 0;
+        }
+
+        private static string Reason(int error)
+        {
+            if (error == 2 || error == 3) return "文件已不存在";
+            if (error == 32 || error == 33) return "文件正被占用";
+            if (error == 5 || error == 1314) return "权限不足或文件受保护";
+            return "Windows 跳过此文件（" + error + "）";
+        }
+
+        private static string NativePath(string path) { return @"\\?\" + path; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ByHandle
+        {
+            public uint Attributes;
+            public uint CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+            public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BasicInfo
+        {
+            public long Creation, Access, Write, Change;
+            public uint Attributes;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeId { public ulong Volume, Low, High; }
+
+        [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(SafeFileHandle file, out ByHandle data);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, out BasicInfo data, int size);
+        [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
+        private static extern bool GetFileId(SafeFileHandle file, int infoClass, out NativeId data, int size);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool ReadFile(SafeFileHandle file, [Out] byte[] data, uint count, out uint read, IntPtr overlapped);
+        [DllImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandle(SafeFileHandle file, StringBuilder path, int capacity, uint flags);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetFileInformationByHandle(SafeFileHandle file, int infoClass, ref byte info, uint size);
+    }
+}

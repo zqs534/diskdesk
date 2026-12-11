@@ -1,0 +1,326 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace DiskDesk
+{
+    internal sealed class SizeRow
+    {
+        public string Name { get; set; }
+        public string Path { get; set; }
+        public long Bytes { get; set; }
+        public long Count { get; set; }
+        public bool Folder { get; set; }
+        public string Size { get { return Units.Size(Bytes); } }
+        public string ExactSize { get { return Bytes.ToString("N0") + " 字节"; } }
+    }
+
+    internal sealed class ScanResult
+    {
+        public readonly List<SizeRow> Rows = new List<SizeRow>();
+        public readonly List<SizeRow> LargeFiles = new List<SizeRow>();
+        public readonly List<string> Skipped = new List<string>();
+        public long FileCount;
+        public int ErrorCount;
+        public int LinkCount;
+        public string Root;
+        public string Mode;
+        public DateTime CompletedAt;
+    }
+
+    internal sealed class CleanupItem
+    {
+        public string Id { get; set; }
+        public string Name { get; set; }
+        public string Path { get; set; }
+        public long Bytes { get; set; }
+        public long Count { get; set; }
+        public string Rule { get; set; }
+        public bool Picked { get; set; }
+        public string Size { get { return Units.Size(Bytes); } }
+    }
+
+    internal sealed class CleanupPreview
+    {
+        public readonly List<CleanupItem> Items = new List<CleanupItem>();
+        public readonly List<string> Notes = new List<string>();
+    }
+
+    internal static class Units
+    {
+        public static string Size(long bytes)
+        {
+            var units = new[] { "B", "KiB", "MiB", "GiB", "TiB" };
+            double amount = bytes;
+            int unit = 0;
+            while (amount >= 1024 && unit < units.Length - 1)
+            {
+                amount /= 1024;
+                unit++;
+            }
+            return amount.ToString(unit == 0 ? "N0" : "N1") + " " + units[unit];
+        }
+    }
+
+    internal sealed class DiskScanner
+    {
+        private const int LargeFileLimit = 100;
+        private const uint InvalidAttributes = 0xffffffff;
+        private static readonly IntPtr InvalidHandle = new IntPtr(-1);
+
+        public ScanResult Scan(string root, string[] quickFolders, CancellationToken token, Action<string> progress)
+        {
+            token.ThrowIfCancellationRequested();
+            var result = new ScanResult { Root = root, Mode = quickFolders == null ? "完整目录扫描" : "快速扫描" };
+            if (!Reachable(root, result, false)) return result;
+            if (quickFolders != null)
+            {
+                foreach (var folder in quickFolders.Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (IsWithin(root, folder) && Reachable(folder, result, true))
+                        AddFolder(folder, result, token, progress);
+                }
+            }
+            else
+            {
+                var rootFiles = new SizeRow { Name = "根目录文件", Path = root };
+                Visit(root, result, token, (entry, path) =>
+                {
+                    if (entry.IsDirectory) AddFolder(path, result, token, progress);
+                    else AddFile(entry, path, rootFiles, result);
+                });
+                if (rootFiles.Count != 0) result.Rows.Add(rootFiles);
+            }
+            token.ThrowIfCancellationRequested();
+            result.Rows.Sort((a, b) => b.Bytes.CompareTo(a.Bytes));
+            result.LargeFiles.Sort((a, b) => b.Bytes.CompareTo(a.Bytes));
+            result.CompletedAt = DateTime.Now;
+            return result;
+        }
+
+        public string[] QuickFolders(string root)
+        {
+            return new[]
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                Path.Combine(root, "Program Files"),
+                Path.Combine(root, "Program Files (x86)"),
+                Path.Combine(root, "ProgramData")
+            };
+        }
+
+        internal static RecycleInfo QueryRecycleBin(string root)
+        {
+            var bin = new RecycleInfo { StructSize = Marshal.SizeOf(typeof(RecycleInfo)) };
+            if (SHQueryRecycleBin(root, ref bin) != 0) bin.Size = bin.ItemCount = -1;
+            return bin;
+        }
+
+        internal CandidateMeasurement MeasureCandidate(string root, string path, DateTime cutoffUtc, CancellationToken token,
+            Action<string> eligible = null, bool topLevelOnly = false, Func<string, bool> constructCandidate = null)
+        {
+            token.ThrowIfCancellationRequested();
+            var scan = new ScanResult();
+            var measurement = new CandidateMeasurement();
+            if (!IsWithin(root, path))
+            {
+                measurement.Note = "目录位于 C 盘扫描范围之外。";
+                return measurement;
+            }
+            if (!Reachable(path, scan, true))
+            {
+                if (scan.Skipped.Count > 0) measurement.Note = String.Join("；", scan.Skipped);
+                return measurement;
+            }
+            long cutoff = cutoffUtc.ToFileTimeUtc();
+            Action<FindData, string> inspect = (entry, filePath) =>
+            {
+                if (entry.IsDirectory || entry.LastWrite > cutoff || !CleanupAttributes.Ordinary(entry.Attributes)) return;
+                if (constructCandidate != null && !constructCandidate(filePath)) return;
+                measurement.Bytes += entry.Length;
+                measurement.Count++;
+                if (eligible != null) eligible(filePath);
+            };
+            if (topLevelOnly) Visit(path, scan, token, inspect);
+            else Walk(path, scan, token, inspect);
+            if (scan.ErrorCount + scan.LinkCount > 0)
+                measurement.Note = "跳过 " + scan.ErrorCount + " 个无法读取的位置和 " + scan.LinkCount + " 个链接。";
+            return measurement;
+        }
+
+        internal List<string> ChildFolders(string root, string parent, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var paths = new List<string>();
+            var scan = new ScanResult();
+            if (IsWithin(root, parent) && Reachable(parent, scan, true))
+                Visit(parent, scan, token, (entry, path) => { if (entry.IsDirectory) paths.Add(path); });
+            return paths;
+        }
+
+        private static void AddFolder(string folder, ScanResult result, CancellationToken token, Action<string> progress)
+        {
+            if (progress != null) progress(folder);
+            var row = new SizeRow { Name = Path.GetFileName(folder), Path = folder, Folder = true };
+            Walk(folder, result, token, (entry, path) => AddFile(entry, path, row, result));
+            result.Rows.Add(row);
+        }
+
+        private static void AddFile(FindData entry, string path, SizeRow bucket, ScanResult result)
+        {
+            bucket.Bytes += entry.Length;
+            bucket.Count++;
+            result.FileCount++;
+            var top = result.LargeFiles;
+            if (top.Count == LargeFileLimit && top[top.Count - 1].Bytes >= entry.Length) return;
+            var row = new SizeRow { Name = entry.Name, Path = path, Bytes = entry.Length, Count = 1 };
+            int at = top.FindIndex(existing => existing.Bytes < row.Bytes);
+            if (at < 0) top.Add(row); else top.Insert(at, row);
+            if (top.Count > LargeFileLimit) top.RemoveAt(LargeFileLimit);
+        }
+
+        private static void Walk(string root, ScanResult result, CancellationToken token, Action<FindData, string> file)
+        {
+            var remaining = new Stack<string>();
+            remaining.Push(root);
+            while (remaining.Count != 0)
+            {
+                token.ThrowIfCancellationRequested();
+                var folder = remaining.Pop();
+                if (!DirectorySafe(folder, result, false)) continue;
+                Visit(folder, result, token, (entry, path) =>
+                {
+                    if (entry.IsDirectory) remaining.Push(path);
+                    else file(entry, path);
+                });
+            }
+        }
+
+        private static void Visit(string folder, ScanResult result, CancellationToken token, Action<FindData, string> yieldEntry)
+        {
+            token.ThrowIfCancellationRequested();
+            FindData entry;
+            var prefix = folder.TrimEnd('\\') + "\\";
+            var handle = FindFirstFileEx(NativePath(prefix + "*"), 1, out entry, 0, IntPtr.Zero, 2);
+            int last = Marshal.GetLastWin32Error();
+            if (handle == InvalidHandle && last == 87)
+            {
+                handle = FindFirstFileEx(NativePath(prefix + "*"), 1, out entry, 0, IntPtr.Zero, 0);
+                last = Marshal.GetLastWin32Error();
+            }
+            if (handle == InvalidHandle)
+            {
+                if (last != 2) Skip(result, folder, last, false);
+                return;
+            }
+            try
+            {
+                do
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (entry.Name == "." || entry.Name == "..") continue;
+                    string path = prefix + entry.Name;
+                    if (entry.IsLink) Skip(result, path, 0, true);
+                    else yieldEntry(entry, path);
+                } while (FindNextFile(handle, out entry));
+                last = Marshal.GetLastWin32Error();
+                if (last != 18) Skip(result, folder, last, false);
+            }
+            finally { FindClose(handle); }
+        }
+
+        private static bool IsWithin(string root, string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) return false;
+            return Path.GetFullPath(path).StartsWith(Path.GetFullPath(root).TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool Reachable(string path, ScanResult result, bool missingIsNormal)
+        {
+            var normalized = Path.GetFullPath(path);
+            var root = Path.GetPathRoot(normalized);
+            if (!DirectorySafe(root, result, false)) return false;
+            var cursor = root;
+            foreach (var segment in normalized.Substring(root.Length).Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                cursor = Path.Combine(cursor, segment);
+                if (!DirectorySafe(cursor, result, missingIsNormal)) return false;
+            }
+            return true;
+        }
+
+        private static bool DirectorySafe(string path, ScanResult result, bool missingIsNormal)
+        {
+            uint attributes = GetFileAttributes(NativePath(path));
+            if (attributes == InvalidAttributes)
+            {
+                int error = Marshal.GetLastWin32Error();
+                if (!(missingIsNormal && (error == 2 || error == 3))) Skip(result, path, error, false);
+                return false;
+            }
+            if ((attributes & 0x400) != 0)
+            {
+                Skip(result, path, 0, true);
+                return false;
+            }
+            if ((attributes & 0x10) != 0) return true;
+            Skip(result, path, 267, false);
+            return false;
+        }
+
+        private static void Skip(ScanResult result, string path, int error, bool link)
+        {
+            if (link) result.LinkCount++;
+            else result.ErrorCount++;
+            if (result.Skipped.Count >= 250) return;
+            var reason = link ? "链接或云占位" : error == 5 ? "访问受限" : "无法读取（" + error + "）";
+            result.Skipped.Add(reason + "  ·  " + path);
+        }
+
+        private static string NativePath(string path) { return @"\\?\" + path; }
+
+        internal sealed class CandidateMeasurement
+        {
+            public long Bytes;
+            public long Count;
+            public string Note;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct FindData
+        {
+            public uint Attributes;
+            public long LastWrite { get { return ((long)WriteHigh << 32) | WriteLow; } }
+            public uint CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+            public uint SizeHigh, SizeLow, Reserved0, Reserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string AlternateName;
+            public bool IsDirectory { get { return (Attributes & 0x10) != 0; } }
+            public bool IsLink { get { return (Attributes & 0x400) != 0; } }
+            public long Length { get { return ((long)SizeHigh << 32) | SizeLow; } }
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 8)]
+        internal struct RecycleInfo
+        {
+            public int StructSize;
+            public long Size;
+            public long ItemCount;
+        }
+
+        [DllImport("kernel32.dll", EntryPoint = "FindFirstFileExW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr FindFirstFileEx(string path, int level, out FindData data, int operation, IntPtr filter, int flags);
+        [DllImport("kernel32.dll", EntryPoint = "FindNextFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool FindNextFile(IntPtr handle, out FindData data);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FindClose(IntPtr handle);
+        [DllImport("kernel32.dll", EntryPoint = "GetFileAttributesW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFileAttributes(string path);
+        [DllImport("shell32.dll", EntryPoint = "SHQueryRecycleBinW", CharSet = CharSet.Unicode)]
+        private static extern int SHQueryRecycleBin(string root, ref RecycleInfo results);
+    }
+}

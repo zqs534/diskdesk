@@ -1,0 +1,139 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+using DiskDesk;
+
+internal static class CleanupChecks
+{
+    private static void Require(bool success, string message)
+    {
+        if (!success) throw new Exception(message);
+    }
+
+    private static string OldFile(string parent, string filename, int length = 128)
+    {
+        var file = Path.Combine(parent, filename);
+        File.WriteAllBytes(file, new byte[length]);
+        File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-10));
+        return file;
+    }
+
+    public static void Main(string[] args)
+    {
+        var root = args[0];
+        var picked = new CleanupSource("test1", "Selected", Path.Combine(root, "Selected"));
+        var ignored = new CleanupSource("test2", "Unselected", Path.Combine(root, "Unselected"));
+        Directory.CreateDirectory(picked.Path);
+        Directory.CreateDirectory(ignored.Path);
+        var delete = OldFile(picked.Path, "delete.bin", 2 * 1024 * 1024);
+        var replace = OldFile(picked.Path, "replace.bin");
+        var replaceDate = File.GetLastWriteTimeUtc(replace);
+        var locked = OldFile(picked.Path, "locked.bin");
+        var modified = OldFile(picked.Path, "modified.bin");
+        var uncheckedFile = OldFile(picked.Path, "unchecked.bin");
+        var untouched = OldFile(ignored.Path, "untouched.bin");
+        var recent = Path.Combine(picked.Path, "newer.bin");
+        File.WriteAllText(recent, "young");
+        var engine = new CleanupEngine(new DiskScanner(), Path.GetPathRoot(root), new[] { picked, ignored }, false);
+        var plan = engine.Prepare(new[] { picked.Id }, CancellationToken.None);
+        Require(plan.Files.Count == 5, "Only the selected category and its eligible files should enter the plan.");
+        Require(File.Exists(delete), "Preview should not delete anything.");
+        File.Move(replace, replace + ".old");
+        File.WriteAllBytes(replace, new byte[128]);
+        File.SetLastWriteTimeUtc(replace, replaceDate);
+        File.AppendAllText(modified, "changed");
+        var added = OldFile(picked.Path, "added-after-preview.bin");
+        CleanupOutcome result;
+        using (File.Open(locked, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            result = engine.Execute(plan, CancellationToken.None, null, plan.Files.Where(file => file.Path != uncheckedFile));
+        Require(result.Deleted == 1 && result.Skipped == 3 && result.DeletedBytes == 2 * 1024 * 1024,
+            "Only the originally approved and unchanged file should be counted as deleted.");
+        Require(result.FreeBefore.HasValue && result.FreeAfter.HasValue, "Actual volume free space should be measured on both sides.");
+        Require(!File.Exists(delete) && new[] { replace, locked, modified, untouched, recent, added, uncheckedFile }.All(File.Exists),
+            "Replacement, locked, modified, unselected, recent and newly added files should remain.");
+        try
+        {
+            engine.Execute(plan, CancellationToken.None, null, plan.Files);
+            throw new Exception("A cleanup plan must not be usable twice.");
+        }
+        catch (InvalidOperationException) { }
+        var cancelled = engine.Prepare(new[] { ignored.Id }, CancellationToken.None);
+        var stopped = engine.Execute(cancelled, new CancellationToken(true), null, cancelled.Files);
+        Require(stopped.Cancelled && stopped.Deleted == 0 && File.Exists(untouched), "Cancel should leave pending files alone.");
+        BrowserCacheChecks(root);
+        Console.WriteLine("PASS: immutable selection, no preview writes, replacements, modified/locked files, exact deletion counts, free-space readings, cancellation, plan single use.");
+    }
+
+    private static void BrowserCacheChecks(string root)
+    {
+        var local = Path.Combine(root, "FakeLocalAppData");
+        var profile = Path.Combine(local, @"Google\Chrome\User Data\Default");
+        var cache = Path.Combine(profile, @"Cache\Cache_Data");
+        var edge = Path.Combine(local, @"Microsoft\Edge\User Data\Profile 3\Cache\Cache_Data");
+        var invalid = Path.Combine(local, @"Microsoft\Edge\User Data\Profile backup\Cache\Cache_Data");
+        Directory.CreateDirectory(cache);
+        Directory.CreateDirectory(edge);
+        Directory.CreateDirectory(invalid);
+        var current = WriteCacheBlock(cache, 0);
+        var changed = WriteCacheBlock(cache, 1);
+        var allowedEdge = WriteCacheBlock(edge, 0);
+        var foreignProfile = WriteCacheBlock(invalid, 0);
+        var outside = WriteCacheBlock(profile, 0);
+        var linkTarget = WriteCacheBlock(root, 3);
+        var hardLink = Path.Combine(cache, "data_3");
+        Require(CreateHardLink(hardLink, linkTarget, IntPtr.Zero), "The fixture should include a hard link to data outside the allowed cache.");
+        var spoof = Path.Combine(cache, "data_2");
+        var raw = Path.Combine(cache, "f_000001");
+        var cookies = Path.Combine(profile, "Cookies");
+        foreach (var path in new[] { spoof, raw, cookies }) File.WriteAllText(path, "distinct data, not an identified cache block");
+        bool chromeRunning = true;
+        var engine = new CleanupEngine(new DiskScanner(), Path.GetPathRoot(root), new CleanupSource[0], false, local, name => chromeRunning && name == "chrome");
+        var preview = engine.Preview(CancellationToken.None);
+        var item = preview.Items.Single(entry => entry.Name == "纯缓存");
+        Require(!item.Picked && item.Count == 3, "Recognized fresh Chrome and Edge entries should appear in one unchecked cache category.");
+        var plan = engine.Prepare(new[] { item.Id }, CancellationToken.None);
+        Require(plan.Files.Select(file => file.Path).OrderBy(path => path)
+            .SequenceEqual(new[] { current, changed, allowedEdge }.OrderBy(path => path)),
+            "The cache plan must exclude unrecognized content and paths even if a candidate name looks plausible.");
+        try
+        {
+            engine.Execute(plan, CancellationToken.None, null, null);
+            throw new Exception("Deletion should require an explicit list of checked files.");
+        }
+        catch (ArgumentNullException) { }
+        var reference = plan.Files[0];
+        var foreign = new CleanupFile(reference.Source, reference.Name, foreignProfile, reference.Identity, null);
+        bool rejected = false;
+        try { engine.Execute(plan, CancellationToken.None, null, new[] { foreign }); }
+        catch (InvalidOperationException) { rejected = true; }
+        Require(rejected, "Approval should not be transferable to a different file.");
+        var first = engine.Execute(plan, CancellationToken.None, null, plan.Files.Where(file => file.Path == current));
+        Require(first.Deleted == 0 && first.Skipped == 1 && File.Exists(current), "Cache of a running browser should be left untouched.");
+        chromeRunning = false;
+        var secondPlan = engine.Prepare(new[] { item.Id }, CancellationToken.None);
+        File.Move(changed, changed + "-old");
+        WriteCacheBlock(cache, 1);
+        var second = engine.Execute(secondPlan, CancellationToken.None, null, secondPlan.Files.Where(file => file.Path != allowedEdge));
+        Require(second.Deleted == 1 && second.Skipped == 1 && !File.Exists(current),
+            "Only explicitly approved, still-identical cache files should be deleted.");
+        Require(new[] { changed, allowedEdge, foreignProfile, outside, spoof, raw, cookies, hardLink, linkTarget }.All(File.Exists), "User data, unchecked, replaced, linked and unrecognized files must remain.");
+        Console.WriteLine("PASS: unchecked cache category, allowlisted directories and headers, running browser, explicit selection and replacement protection.");
+    }
+
+    private static string WriteCacheBlock(string directory, byte number)
+    {
+        var path = Path.Combine(directory, "data_" + number);
+        var bytes = new byte[8192];
+        Buffer.BlockCopy(BitConverter.GetBytes(0xC104CAC3U), 0, bytes, 0, 4);
+        Buffer.BlockCopy(BitConverter.GetBytes(0x00020000U), 0, bytes, 4, 4);
+        bytes[8] = number;
+        File.WriteAllBytes(path, bytes);
+        return path;
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateHardLinkW", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateHardLink(string path, string existing, IntPtr security);
+}

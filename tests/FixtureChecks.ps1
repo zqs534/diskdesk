@@ -1,0 +1,38 @@
+$ErrorActionPreference = 'Stop'
+$base = (Resolve-Path -LiteralPath $env:TEMP).Path
+$testRoot = Join-Path $base ('DiskDeskFixture-' + [Guid]::NewGuid().ToString('N'))
+$fixture = Join-Path $testRoot 'tree'
+$target = Join-Path $testRoot 'outside'
+$nested = Join-Path $fixture 'Temp/Nested'
+New-Item -ItemType Directory -Path $nested,$target -Force | Out-Null
+try {
+    [IO.File]::WriteAllBytes((Join-Path $fixture 'root.bin'), [byte[]]::new(9))
+    [IO.File]::WriteAllBytes((Join-Path $nested 'old.bin'), [byte[]]::new(17))
+    [IO.File]::WriteAllBytes((Join-Path $fixture 'Temp/young.bin'), [byte[]]::new(5))
+    [IO.File]::WriteAllBytes((Join-Path $target 'outside.bin'), [byte[]]::new(51))
+    (Get-Item -LiteralPath (Join-Path $nested 'old.bin')).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-10)
+    New-Item -ItemType Junction -Path (Join-Path $fixture 'Link') -Target $target | Out-Null
+
+    $workspace = Split-Path -Parent $PSScriptRoot
+    $sources = @('src/DiskScanner.cs', 'src/Snapshot.cs', 'src/PortableCopy.cs', 'src/CopyObject.cs', 'src/DiskLayout.cs', 'src/TransferPlan.cs',
+        'src/CleanupEngine.cs', 'src/ChromiumCache.cs', 'src/RecycleItems.cs', 'tests/ReadOnlyChecks.cs', 'tests/ExpansionChecks.cs', 'tests/CleanupChecks.cs') |
+        ForEach-Object { Join-Path $workspace $_ }
+    $runtime = if ([Environment]::Is64BitOperatingSystem) { 'Framework64' } else { 'Framework' }
+    $compiler = Join-Path $env:WINDIR "Microsoft.NET/$runtime/v4.0.30319/csc.exe"
+    foreach ($entry in 'ReadOnlyChecks', 'ExpansionChecks', 'CleanupChecks') {
+        $checkExe = Join-Path $testRoot "$entry.exe"
+        & $compiler /nologo /utf8output /codepage:65001 /target:exe /r:System.Management.dll /r:System.Runtime.Serialization.dll "/main:$entry" "/out:$checkExe" $sources
+        if ($LASTEXITCODE) { throw "Test compilation failed (exit $LASTEXITCODE)." }
+        if ($entry -eq 'ReadOnlyChecks') { & $checkExe $fixture }
+        elseif ($entry -eq 'ExpansionChecks') { & $checkExe $testRoot (Join-Path $fixture 'Link') }
+        else { & $checkExe $testRoot }
+        if ($LASTEXITCODE) { throw "Fixture tests failed (exit $LASTEXITCODE)." }
+    }
+} finally {
+    $resolved = (Resolve-Path -LiteralPath $testRoot).Path
+    if ((Split-Path -Parent $resolved) -eq $base -and (Split-Path -Leaf $resolved) -match '^DiskDeskFixture-[a-f0-9]{32}$') {
+        $link = Join-Path $fixture 'Link'
+        if (Test-Path -LiteralPath $link) { [IO.Directory]::Delete($link) }
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
+}
