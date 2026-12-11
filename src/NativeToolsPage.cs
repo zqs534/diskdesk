@@ -265,7 +265,7 @@ namespace DiskDesk
 
         private bool NativeIdle
         {
-            get { return !nativeBusy && migrationOperation == null && cleanupOperation == null && scanOperation == null; }
+            get { return !nativeBusy && migrationOperation == null && win32Operation == null && cleanupOperation == null && scanOperation == null; }
         }
 
         private void StartElevated()

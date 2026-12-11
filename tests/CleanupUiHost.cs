@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Threading;
 using System.Windows;
 using System.Windows.Markup;
 using System.Xml;
@@ -26,7 +27,14 @@ internal static class CleanupUiHost
                 new CleanupSource("fixtureB", "不选测试目录", Path.Combine(root, "CandidateB"))
             };
             var engine = new CleanupEngine(scanner, Path.GetPathRoot(root), sources, false, Path.Combine(root, "FakeLocalAppData"), name => false);
-            new Workspace(window, Path.Combine(root, "data", "snapshots"), scanner, engine);
+            new Workspace(window, Path.Combine(root, "data", "snapshots"), scanner, engine, token =>
+            {
+                token.ThrowIfCancellationRequested();
+                return new[]
+                {
+                    new InstalledApp { Key = "win32", Name = "测试 Win32 软件", Version = "1.0", Location = Path.Combine(root, "Win32 Installed") }
+                };
+            });
             app.Run(window);
         }
     }

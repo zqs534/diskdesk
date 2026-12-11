@@ -1,0 +1,267 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Threading;
+
+namespace DiskDesk
+{
+    internal sealed class PartitionGap
+    {
+        public const long MiB = 1024L * 1024;
+        public const long Minimum = 64 * MiB;
+        public readonly int DiskNumber;
+        public readonly string DiskId, DevicePath;
+        public readonly long Offset, Capacity;
+        private readonly string diskName;
+
+        private PartitionGap(LayoutDisk disk, long offset, long capacity)
+        {
+            DiskNumber = disk.Number;
+            DiskId = disk.Identity;
+            DevicePath = disk.DevicePath;
+            Offset = offset;
+            Capacity = capacity;
+            diskName = disk.Name;
+        }
+
+        public static List<PartitionGap> Options(IEnumerable<LayoutDisk> disks)
+        {
+            var result = new List<PartitionGap>();
+            foreach (var disk in disks)
+            {
+                if (disk.Style != 2 || disk.Offline || disk.ReadOnly || disk.Clustered || !disk.LargestFree.HasValue ||
+                    disk.LargestFree.Value < Minimum || String.IsNullOrWhiteSpace(disk.Identity) || String.IsNullOrWhiteSpace(disk.DevicePath)
+                    || disk.Partitions.Any(part => part.Dynamic || part.Offset < 0 || part.Bytes <= 0 || part.Offset > disk.Bytes - part.Bytes))
+                    continue;
+                long end = MiB;
+                foreach (var part in disk.Partitions.OrderBy(part => part.Offset))
+                {
+                    AddGap(result, disk, end, part.Offset);
+                    end = Math.Max(end, part.Offset + part.Bytes);
+                }
+                AddGap(result, disk, end, disk.Bytes - MiB);
+            }
+            return result;
+        }
+
+        private static void AddGap(List<PartitionGap> result, LayoutDisk disk, long start, long end)
+        {
+            if (end - start < Minimum) return;
+            long startAligned = start + (MiB - start % MiB) % MiB;
+            long size = Math.Min(end - startAligned, disk.LargestFree.Value);
+            size -= size % MiB;
+            if (size >= Minimum) result.Add(new PartitionGap(disk, startAligned, size));
+        }
+
+        public override string ToString()
+        {
+            return "磁盘 " + DiskNumber + " · " + diskName + " · " + Units.Size(Capacity) + " 可用 · 起点 " + Units.Size(Offset);
+        }
+    }
+
+    internal sealed class NewDataPartitionPlan
+    {
+        public readonly PartitionGap Gap;
+        public readonly long Bytes;
+        public readonly char Letter;
+
+        private NewDataPartitionPlan(PartitionGap gap, long bytes, char letter)
+        {
+            Gap = gap;
+            Bytes = bytes;
+            Letter = letter;
+        }
+
+        public static NewDataPartitionPlan Create(PartitionGap gap, long bytes, char letter, IEnumerable<char> available)
+        {
+            if (gap == null || bytes < PartitionGap.Minimum || bytes > gap.Capacity || bytes % PartitionGap.MiB != 0)
+                throw new InvalidOperationException("容量必须为整 MiB，至少 64 MiB，并且不超过所选未分配区域。");
+            PartitionCommands.CheckLetter(letter, available);
+            return new NewDataPartitionPlan(gap, bytes, letter);
+        }
+
+        public void Verify(IEnumerable<LayoutDisk> disks, IEnumerable<char> available)
+        {
+            PartitionCommands.CheckLetter(Letter, available);
+            if (!PartitionGap.Options(disks).Any(option => option.DiskNumber == Gap.DiskNumber &&
+                PartitionResizePlan.Same(option.DiskId, Gap.DiskId) && PartitionResizePlan.Same(option.DevicePath, Gap.DevicePath) &&
+                option.Offset == Gap.Offset && option.Capacity == Gap.Capacity))
+                throw new InvalidOperationException("磁盘或未分配区域已变化，请刷新布局并重新预览。");
+        }
+    }
+
+    internal sealed class ChangeDriveLetterPlan
+    {
+        public readonly int DiskNumber, PartitionNumber;
+        public readonly string DiskId, DevicePath, PartitionId, OriginalLetter;
+        public readonly long Offset, Bytes;
+        public readonly char Letter;
+
+        private ChangeDriveLetterPlan(PartitionResizeState state, char letter)
+        {
+            DiskNumber = state.DiskNumber;
+            PartitionNumber = state.PartitionNumber;
+            DiskId = state.DiskId;
+            DevicePath = state.DevicePath;
+            PartitionId = state.PartitionId;
+            OriginalLetter = state.Letter;
+            Offset = state.Offset;
+            Bytes = state.Bytes;
+            Letter = letter;
+        }
+
+        public static ChangeDriveLetterPlan Create(PartitionResizeState state, char letter, IEnumerable<char> available)
+        {
+            if (state == null || !state.Eligible || state.Boot || String.IsNullOrEmpty(state.DiskId)
+                || String.IsNullOrEmpty(state.DevicePath) || String.IsNullOrEmpty(state.PartitionId))
+                throw new InvalidOperationException("请选择联机、可写的普通 GPT、NTFS 数据分区。");
+            if (state.Unencrypted != true || state.HasPaging != false)
+                throw new InvalidOperationException("更改盘符需要确认卷未加密且没有分页文件。");
+            PartitionCommands.CheckLetter(letter, available);
+            return new ChangeDriveLetterPlan(state, letter);
+        }
+
+        public void Verify(PartitionResizeState state, IEnumerable<char> available)
+        {
+            if (state == null || state.DiskNumber != DiskNumber || state.PartitionNumber != PartitionNumber
+                || state.Offset != Offset || state.Bytes != Bytes || !PartitionResizePlan.Same(state.DiskId, DiskId)
+                || !PartitionResizePlan.Same(state.DevicePath, DevicePath) || !PartitionResizePlan.Same(state.PartitionId, PartitionId)
+                || !PartitionResizePlan.Same(state.Letter, OriginalLetter))
+                throw new InvalidOperationException("分区或原盘符已变化，请重新预览。");
+            Create(state, Letter, available);
+        }
+    }
+
+    internal static class PartitionCommands
+    {
+        private const string StorageModule = "Import-Module (Join-Path $PSHOME 'Modules\\Storage\\Storage.psd1')\n";
+        internal const string BasicData = "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}";
+
+        public static char[] AvailableLetters(IEnumerable<LayoutDisk> disks)
+        {
+            var used = new HashSet<char>(DriveInfo.GetDrives().Select(drive => Char.ToUpperInvariant(drive.Name[0])));
+            foreach (var part in disks.SelectMany(disk => disk.Partitions))
+                if (!String.IsNullOrEmpty(part.Letter)) used.Add(Char.ToUpperInvariant(part.Letter[0]));
+            return Enumerable.Range('D', 'Z' - 'D' + 1).Select(code => (char)code).Where(letter => !used.Contains(letter)).ToArray();
+        }
+
+        internal static void CheckLetter(char letter, IEnumerable<char> available)
+        {
+            if (letter < 'D' || letter > 'Z' || !available.Contains(letter))
+                throw new InvalidOperationException("请选择当前未占用的 D 至 Z 盘符。");
+        }
+
+        public static void Create(NewDataPartitionPlan plan)
+        {
+            EnsureElevated();
+            var disks = DiskLayout.ReadDisks(CancellationToken.None);
+            plan.Verify(disks, AvailableLetters(disks));
+            WindowsPowerShell.Run(StorageModule + CreationScript(plan));
+        }
+
+        public static void ChangeLetter(ChangeDriveLetterPlan plan)
+        {
+            EnsureElevated();
+            var disks = DiskLayout.ReadDisks(CancellationToken.None);
+            plan.Verify(DiskLayout.ReadResizeState(plan.OriginalLetter, CancellationToken.None), AvailableLetters(disks));
+            WindowsPowerShell.Run(StorageModule + LetterScript(plan));
+        }
+
+        private static void EnsureElevated()
+        {
+            if (!DiskLayout.IsElevated()) throw new InvalidOperationException("请用管理员身份启动后重新预览。");
+        }
+
+        private static string Argument(string name, long value)
+        {
+            return "$" + name + " = " + value.ToString(CultureInfo.InvariantCulture) + "\n";
+        }
+
+        private static string Argument(string name, string value)
+        {
+            return "$" + name + " = " + WindowsPowerShell.Value(value) + "\n";
+        }
+
+        private static string Header(int number, string diskId, string devicePath, char letter)
+        {
+            return Argument("diskNumber", number) + Argument("diskId", diskId) + Argument("devicePath", devicePath)
+                + Argument("letter", letter.ToString()) + Argument("basicData", BasicData) + @"
+$disks = @(Get-Disk -UniqueId $diskId)
+if ($disks.Count -ne 1) { throw 'Windows 无法唯一确认目标磁盘。' }
+$disk = $disks[0]
+if ($disk.Number -ne $diskNumber -or $disk.Path -ne $devicePath -or $disk.PartitionStyle -ne 'GPT' -or
+    $disk.IsReadOnly -or $disk.IsOffline -or $disk.IsClustered) { throw '目标磁盘的身份或状态已变化。' }
+function Assert-FreeLetter {
+    $used = @((Get-PSDrive -PSProvider FileSystem).Name) + @((Get-Partition).DriveLetter)
+    if ($used -contains $letter) { throw '目标盘符已被占用。' }
+}
+Assert-FreeLetter
+";
+        }
+
+        internal static string CreationScript(NewDataPartitionPlan plan)
+        {
+            return Header(plan.Gap.DiskNumber, plan.Gap.DiskId, plan.Gap.DevicePath, plan.Letter)
+                + Argument("start", plan.Gap.Offset) + Argument("length", plan.Bytes) + @"
+$end = $start + $length
+$prior = @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)
+if ($prior.Count -ne $disk.NumberOfPartitions -or $disk.LargestFreeExtent -lt $length -or $end -gt ($disk.Size - 1MB) -or
+    @($prior | Where-Object { $_.Offset -lt $end -and ($_.Offset + $_.Size) -gt $start }).Count -ne 0) {
+    throw '所选区域已不满足新建分区条件。'
+}
+$created = @(New-Partition -InputObject $disk -Offset $start -Alignment 1MB -Size $length -GptType $basicData -DriveLetter $letter)
+if ($created.Count -ne 1 -or -not $created[0].Guid -or @($prior.Guid) -contains $created[0].Guid) {
+    throw '无法核对 Windows 新建的分区。请刷新磁盘布局核对。'
+}
+$newPartition = @(Get-Partition -DiskNumber $disk.Number | Where-Object Guid -eq $created[0].Guid)
+if ($newPartition.Count -ne 1 -or $newPartition[0].DiskId -ne $devicePath -or $newPartition[0].Offset -ne $start -or
+    $newPartition[0].Size -ne $length -or $newPartition[0].GptType -ne $basicData -or $newPartition[0].DriveLetter -ne $letter) {
+    throw '新分区与预览不符，未格式化。请刷新磁盘布局核对。'
+}
+$newVolume = @(Get-Volume -Partition $newPartition[0])
+if ($newVolume.Count -ne 1 -or $newVolume[0].DriveLetter -ne $letter -or
+    [string]$newVolume[0].FileSystem -notin @('', 'RAW', 'Unknown') -or
+    [string]$newVolume[0].FileSystemType -notin @('', 'RAW', 'Unknown')) {
+    throw '无法确认新建分区仍为空白，已停止格式化。'
+}
+Format-Volume -InputObject $newVolume[0] -FileSystem NTFS -NewFileSystemLabel 'Data' -Confirm:$false | Out-Null
+$formatted = @(Get-Volume -Partition $newPartition[0])
+if ($formatted.Count -ne 1 -or $formatted[0].DriveLetter -ne $letter -or $formatted[0].FileSystem -ne 'NTFS') {
+    throw 'Windows 未返回可核对的格式化结果。请刷新磁盘布局。'
+}
+";
+        }
+
+        internal static string LetterScript(ChangeDriveLetterPlan plan)
+        {
+            return Header(plan.DiskNumber, plan.DiskId, plan.DevicePath, plan.Letter)
+                + Argument("partNumber", plan.PartitionNumber) + Argument("partId", plan.PartitionId)
+                + Argument("oldLetter", plan.OriginalLetter.TrimEnd(':')) + Argument("start", plan.Offset) + Argument("length", plan.Bytes) + @"
+$partition = @(Get-Partition -DiskNumber $disk.Number -PartitionNumber $partNumber)
+if ($partition.Count -ne 1) { throw 'Windows 无法唯一确认待调整分区。' }
+$current = $partition[0]
+if ($current.Guid -ne $partId -or $current.DiskId -ne $devicePath -or $current.DriveLetter -ne $oldLetter -or
+    $current.Offset -ne $start -or $current.Size -ne $length -or $current.GptType -ne $basicData -or
+    $current.IsBoot -or $current.IsSystem -or $current.IsHidden -or $current.IsReadOnly -or $current.IsOffline -or
+    $current.TransitionState -ne 1 -or $current.IsShadowCopy -or $current.IsDAX) { throw '分区与确认的预览不一致。' }
+$paging = @(Get-CimInstance -ClassName Win32_PageFileUsage) + @(Get-CimInstance -ClassName Win32_PageFileSetting)
+$prefix = $oldLetter + ':' + [IO.Path]::DirectorySeparatorChar
+if (@($paging | Where-Object { $_.Name -and $_.Name.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) }).Count -ne 0) {
+    throw '该卷正在使用或配置为分页文件位置。'
+}
+$volumes = @(Get-CimInstance -Namespace 'root/CIMV2/Security/MicrosoftVolumeEncryption' -ClassName Win32_EncryptableVolume |
+    Where-Object DriveLetter -eq ($oldLetter + ':'))
+if ($volumes.Count -ne 1) { throw '无法在执行前确认 BitLocker 状态。' }
+$conversion = Invoke-CimMethod -InputObject $volumes[0] -MethodName GetConversionStatus -Arguments @{PrecisionFactor=[uint32]0}
+if ($conversion.ReturnValue -ne 0 -or $null -eq $conversion.ConversionStatus -or $conversion.ConversionStatus -ne 0) {
+    throw '该卷的 BitLocker 状态不允许更改盘符。'
+}
+Set-Partition -InputObject $current -NewDriveLetter $letter -Confirm:$false
+$actual = @(Get-Partition -DiskNumber $disk.Number | Where-Object Guid -eq $partId)
+if ($actual.Count -ne 1 -or $actual[0].DriveLetter -ne $letter) { throw 'Windows 未确认新的盘符。' }
+";
+        }
+    }
+}

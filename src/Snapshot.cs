@@ -115,7 +115,8 @@ namespace DiskDesk
             ReadWmi("SELECT Name FROM Win32_Processor", "处理器", result, token, row => processors.Add(Text(row, "Name")));
             result.Cpu = String.Join("、", processors.Distinct());
             RecordDisks(result, token);
-            ReadApps(result, token);
+            result.Apps = ReadApps(token, result.Notes);
+            result.Notes = result.Notes.Distinct().ToList();
             return result;
         }
 
@@ -201,7 +202,7 @@ namespace DiskDesk
             catch (System.Runtime.InteropServices.COMException) { result.Notes.Add("系统查询未能完成：" + label + "。"); }
         }
 
-        private static void ReadApps(Snapshot result, CancellationToken token)
+        public static List<InstalledApp> ReadApps(CancellationToken token, List<string> notes = null)
         {
             var apps = new Dictionary<string, InstalledApp>(StringComparer.OrdinalIgnoreCase);
             var views = Environment.Is64BitOperatingSystem
@@ -238,16 +239,15 @@ namespace DiskDesk
                                     };
                                 }
                             }
-                            catch (UnauthorizedAccessException) { result.Notes.Add("有一条软件登记因权限无法读取。"); }
-                            catch (System.Security.SecurityException) { result.Notes.Add("有一条软件登记因权限无法读取。"); }
+                            catch (UnauthorizedAccessException) { if (notes != null) notes.Add("有一条软件登记因权限无法读取。"); }
+                            catch (System.Security.SecurityException) { if (notes != null) notes.Add("有一条软件登记因权限无法读取。"); }
                         }
                     }
                 }
-                catch (UnauthorizedAccessException) { result.Notes.Add("部分软件登记范围无法读取。"); }
-                catch (System.Security.SecurityException) { result.Notes.Add("部分软件登记范围无法读取。"); }
+                catch (UnauthorizedAccessException) { if (notes != null) notes.Add("部分软件登记范围无法读取。"); }
+                catch (System.Security.SecurityException) { if (notes != null) notes.Add("部分软件登记范围无法读取。"); }
             }
-            result.Notes = result.Notes.Distinct().ToList();
-            result.Apps = apps.Values.OrderBy(app => app.Name, StringComparer.CurrentCultureIgnoreCase).ThenBy(app => app.Key).ToList();
+            return apps.Values.OrderBy(app => app.Name, StringComparer.CurrentCultureIgnoreCase).ThenBy(app => app.Key).ToList();
         }
 
         private static string Text(ManagementBaseObject row, string field) { return Convert.ToString(row[field]).Trim(); }

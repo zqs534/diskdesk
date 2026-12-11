@@ -1,4 +1,4 @@
-﻿param([Parameter(Mandatory=$true)][string]$Program, [switch]$Expansion, [switch]$CleanupFixture, [switch]$PartitionPreview, [switch]$CacheFixture, [switch]$CachePreview, [switch]$DryRunFixture, [switch]$NativePreview)
+﻿param([Parameter(Mandatory=$true)][string]$Program, [switch]$Expansion, [switch]$CleanupFixture, [switch]$PartitionPreview, [switch]$CacheFixture, [switch]$CachePreview, [switch]$DryRunFixture, [switch]$NativePreview, [switch]$Win32PreviewFixture, [switch]$GeneralPartitionPreview)
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -88,6 +88,45 @@ function Open-CleaningOptions {
 try {
     $handle = Wait-Until { $process.Refresh(); if ($process.MainWindowHandle -ne [IntPtr]::Zero) { $process.MainWindowHandle } } 'window'
     $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+    if ($GeneralPartitionPreview) {
+        Invoke-Control '磁盘分区'
+        $null = Wait-Until { Find-Control '从未分配空间新建分区' } 'general partition creation controls'
+        $null = Wait-Until { Find-Control '更改数据分区盘符' } 'general drive-letter controls'
+        $used = @([IO.DriveInfo]::GetDrives() | ForEach-Object Name)
+        $empty = 68..90 | ForEach-Object { ([char]$_).ToString() + ':' } | Where-Object { $used -notcontains ($_ + '\') } | Select-Object -First 1
+        if (!$empty) { throw 'The read-only drive-letter test requires an available letter.' }
+        Select-Option '原盘符' 'F:'
+        Select-Option '目标盘符' $empty
+        Invoke-Control '预览更改盘符'
+        $null = Wait-Until { Find-Control '更改盘符需要确认卷未加密且没有分页文件。' } 'protect live paging drive'
+        if (Find-Control '确认更改盘符' ([System.Windows.Automation.ControlType]::Button)) { throw 'A protected data partition has an apply button.' }
+        Write-Output 'PASS: general partition controls appear independently of the F-to-C preview; drive-letter preview protects the live paging volume.'
+        return
+    }
+    if ($Win32PreviewFixture) {
+        $source = Join-Path $root 'Win32 Installed'
+        $target = Join-Path $root 'Win32 Destination'
+        New-Item -ItemType Directory -Path $source,$target | Out-Null
+        $file = Join-Path $source 'fake-app.exe'
+        [IO.File]::WriteAllText($file, 'test data only')
+        Invoke-Control '软件迁移'
+        Invoke-Control '读取 Win32 软件'
+        Select-Option '已安装的 Win32 软件' '测试 Win32 软件 1.0'
+        Set-Field 'Win32 目标父目录' $target
+        Invoke-Control '生成 Win32 预览'
+        $null = Wait-Until { Find-Control 'Win32 迁移预览已生成。' } 'Win32 preview'
+        Invoke-Control '校验 Win32 预览'
+        $null = Wait-Until { Find-Control 'Win32 只读校验通过。' } 'Win32 read-only validation'
+        if ((Get-Content -LiteralPath $file -Raw) -ne 'test data only' -or @(Get-ChildItem $target -Force).Count) {
+            throw 'Win32 validation modified the source or target fixture.'
+        }
+        [IO.File]::WriteAllText($file, 'fake data only')
+        Invoke-Control '校验 Win32 预览'
+        $null = Wait-Until { Find-Control 'Win32 检查未通过 · 安装目录内容已变化，请重新生成预览：fake-app.exe' } 'Win32 modified-file rejection'
+        if (@(Get-ChildItem $target -Force).Count) { throw 'Win32 preview created a target.' }
+        Write-Output 'PASS: Win32 UI lists fixture software, previews and verifies by reading only, and blocks changed content.'
+        return
+    }
     if ($NativePreview) {
         Invoke-Control '磁盘分区'
         $null = Wait-Until { Find-Control '调整单个分区' } 'partition adjustment UI'

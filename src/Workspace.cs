@@ -54,11 +54,13 @@ namespace DiskDesk
         private static readonly Brush BlueInk = BrushOf("#1B49B0");
         private static readonly Brush Pale = BrushOf("#EAF1FF");
 
-        public Workspace(Window window, string snapshots, DiskScanner scanner, CleanupEngine cleanupEngine)
+        public Workspace(Window window, string snapshots, DiskScanner scanner, CleanupEngine cleanupEngine,
+            Func<CancellationToken, IReadOnlyList<InstalledApp>> readWin32Apps = null)
         {
             this.window = window;
             this.scanner = scanner;
             this.cleanupEngine = cleanupEngine;
+            this.readWin32Apps = readWin32Apps ?? (token => Inventory.ReadApps(token));
             store = new SnapshotStore(snapshots);
             content = (StackPanel)window.FindName("Content");
             navigation = (StackPanel)window.FindName("Navigation");
@@ -75,6 +77,7 @@ namespace DiskDesk
                 if (migrationOperation != null) migrationOperation.Cancel();
                 if (layoutOperation != null) layoutOperation.Cancel();
                 if (cleanupOperation != null) cleanupOperation.Cancel();
+                if (win32Operation != null) win32Operation.Cancel();
             };
             Render();
             window.Loaded += async (sender, args) =>

@@ -34,7 +34,8 @@ namespace DiskDesk
         private void Migration()
         {
             migrationProgress = null;
-            Heading("软件迁移", "校验并复制绿色软件，或通过 Windows 移动受支持的商店应用。");
+            Heading("软件迁移", "预检 Win32 软件、复制绿色软件，或移动受支持的商店应用。");
+            content.Children.Add(Win32MigrationCard());
             var settings = new StackPanel();
             settings.Children.Add(Text("绿色软件复制", 17, Ink, true));
             var source = PathField(settings, "绿色软件目录", migrationSource, "请选择绿色软件目录");
@@ -83,7 +84,7 @@ namespace DiskDesk
 
         private bool ReadyToPrepare()
         {
-            return !nativeBusy && migrationOperation == null && scanOperation == null && cleanupOperation == null &&
+            return NativeIdle &&
                 !String.IsNullOrWhiteSpace(migrationSource) && !String.IsNullOrWhiteSpace(migrationParent);
         }
 
@@ -100,13 +101,13 @@ namespace DiskDesk
             check.IsEnabled = ReadyToPrepare();
         }
 
-        private TextBox PathField(StackPanel panel, string label, string value, string prompt)
+        private TextBox PathField(StackPanel panel, string label, string value, string prompt, bool editable = true)
         {
             LabelIn(panel, label, 13, Ink, new Thickness(0, 11, 0, 4), true);
             var field = new TextBox
             {
                 Text = value, Padding = new Thickness(9, 6, 9, 6), MinHeight = 38,
-                BorderBrush = Line, VerticalContentAlignment = VerticalAlignment.Center, IsReadOnly = migrationOperation != null
+                BorderBrush = Line, VerticalContentAlignment = VerticalAlignment.Center, IsReadOnly = !editable || migrationOperation != null
             };
             AutomationProperties.SetName(field, label);
             var row = new DockPanel();
@@ -121,7 +122,7 @@ namespace DiskDesk
                     var handle = new WindowInteropHelper(window).Handle;
                     if (picker.ShowDialog(new NativeOwner(handle)) == Forms.DialogResult.OK) field.Text = picker.SelectedPath;
                 }
-            }, available: migrationOperation == null);
+            }, available: editable && migrationOperation == null);
             AutomationProperties.SetName(browse, "浏览" + label);
             browse.Margin = new Thickness(9, 0, 0, 0);
             DockPanel.SetDock(browse, Dock.Right);
@@ -245,15 +246,19 @@ namespace DiskDesk
         private void Partitions()
         {
             var actions = new WrapPanel();
-            actions.Children.Add(Button("刷新磁盘布局", () => { resizePlan = null; resizeStatus = null; LoadLayout(); }, available: layoutOperation == null && !nativeBusy));
+            actions.Children.Add(Button("刷新磁盘布局", LoadLayout, available: layoutOperation == null && !nativeBusy));
             actions.Children.Add(Button("打开磁盘管理", OpenDiskManagement, primary: true, available: !nativeApplying));
-            Heading("磁盘分区", "按物理磁盘查看分区顺序、盘符和未分配空间。", actions);
+            Heading("磁盘分区", "按磁盘查看布局，预览新建分区、调整容量或更改盘符。", actions);
             if (layout == null)
             {
                 if (!String.IsNullOrEmpty(layoutStatus)) AddNote(layoutStatus);
                 return;
             }
             if (!String.IsNullOrEmpty(layoutStatus)) AddNote(layoutStatus);
+            var availableLetters = PartitionCommands.AvailableLetters(layout.Disks);
+            content.Children.Add(ResizeCard());
+            content.Children.Add(NewPartitionCard(availableLetters));
+            content.Children.Add(ChangeLetterCard(availableLetters));
             var advice = new StackPanel();
             var state = layout.CDrive.State;
             string label = state == ExtensionState.Supported ? "Windows 查询支持扩展" : state == ExtensionState.Blocked ? "当前无法直接扩展" : "需要在磁盘管理中确认";
@@ -264,9 +269,9 @@ namespace DiskDesk
             advice.Children.Add(Text(layout.CDrive.Detail, 13, Ink));
             foreach (var note in layout.Notes) LabelIn(advice, note, 12, Muted, new Thickness(0, 5, 0, 0));
             content.Children.Add(Card(advice));
-            content.Children.Add(ResizeCard());
-            content.Children.Add(TransferPreview());
             foreach (var disk in layout.Disks) content.Children.Add(DiskCard(disk));
+            if (layout.Disks.SelectMany(disk => disk.Partitions).Any(part => part.Letter == "F:"))
+                content.Children.Add(TransferPreview());
             if (layout.Disks.Count == 0) AddNote("Windows 未返回物理磁盘。");
             LabelIn(content, "读取于 " + layout.ReadAt.ToString("yyyy-MM-dd HH:mm:ss") + " · 未分配区域按分区边界估算，图中略去很小的对齐间隙。",
                 12, Muted, new Thickness(0, 0, 0, 0));
@@ -420,6 +425,9 @@ namespace DiskDesk
         private async void LoadLayout()
         {
             if (layoutOperation != null) return;
+            resizePlan = null;
+            createPlan = null;
+            letterPlan = null;
             var operation = new CancellationTokenSource();
             layoutOperation = operation;
             layoutStatus = "正在读取 Windows 分区布局…";

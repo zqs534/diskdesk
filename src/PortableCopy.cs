@@ -91,15 +91,60 @@ namespace DiskDesk
             return new CopyPlan(source, targetParent, destination, entries, new DriveInfo(Path.GetPathRoot(targetParent)));
         }
 
+        internal sealed class ReadStamp
+        {
+            private readonly CopyObject identity;
+            private readonly byte[] digest;
+
+            public ReadStamp(CopyObject identity, byte[] digest)
+            {
+                this.identity = identity;
+                this.digest = digest;
+            }
+
+            public bool Matches(ReadStamp other)
+            {
+                if (digest == null) return other.digest == null && identity.SameObject(other.identity);
+                return other.digest != null && identity.SameRevision(other.identity) && digest.SequenceEqual(other.digest);
+            }
+        }
+
+        internal static Dictionary<string, ReadStamp> ReadSourceStamps(CopyPlan plan, CancellationToken token)
+        {
+            var stamps = new Dictionary<string, ReadStamp>(StringComparer.Ordinal);
+            var bytes = new byte[ChunkSize];
+            foreach (var entry in plan.Entries)
+            {
+                token.ThrowIfCancellationRequested();
+                var path = Path.Combine(plan.Source, entry.Relative);
+                if (entry.IsFolder)
+                {
+                    stamps.Add(entry.Relative, new ReadStamp(CopyObject.ReadPath(path, true), null));
+                    continue;
+                }
+                RequireDirectory(Path.GetDirectoryName(path));
+                PlainAttributes(path);
+                using (var stream = Stream(path))
+                {
+                    var before = CopyObject.ReadStream(stream, path);
+                    if (stream.Length != entry.Bytes || File.GetLastWriteTimeUtc(path) != entry.Changed)
+                        throw new IOException("读取时文件已变化：" + entry.Relative);
+                    var digest = Hash(stream, token, bytes);
+                    if (!before.SameRevision(CopyObject.ReadStream(stream, path)))
+                        throw new IOException("读取时文件已变化：" + entry.Relative);
+                    stamps.Add(entry.Relative, new ReadStamp(before, digest));
+                }
+            }
+            ConfirmSource(plan, token);
+            return stamps;
+        }
+
         public static void Execute(CopyPlan plan, CancellationToken token, Action<string> report)
         {
             token.ThrowIfCancellationRequested();
             if (plan.Block != null) throw new IOException(plan.Block);
             RequireDirectory(plan.Source);
-            RequireDirectory(plan.Parent);
-            RequireAbsent(plan.Destination);
-            var drive = new DriveInfo(Path.GetPathRoot(plan.Parent));
-            if (drive.AvailableFreeSpace < plan.Bytes) throw new IOException("目标卷可用空间已不足。请重新检查。");
+            var drive = ConfirmDestination(plan);
             ConfirmSource(plan, token);
 
             var stage = Path.Combine(plan.Parent, ".DiskDesk-" + Guid.NewGuid().ToString("N"));
@@ -165,6 +210,15 @@ namespace DiskDesk
                     actual.Bytes != entry.Bytes || actual.Changed != entry.Changed)
                     throw new IOException("源目录已发生变化，请重新检查：" + entry.Relative);
             }
+        }
+
+        internal static DriveInfo ConfirmDestination(CopyPlan plan)
+        {
+            RequireDirectory(plan.Parent);
+            RequireAbsent(plan.Destination);
+            var drive = new DriveInfo(Path.GetPathRoot(plan.Parent));
+            if (drive.AvailableFreeSpace < plan.Bytes) throw new IOException("目标卷可用空间已不足。请重新检查。");
+            return drive;
         }
 
         private static List<CopyEntry> ReadTree(string root, CancellationToken token)
@@ -317,7 +371,7 @@ namespace DiskDesk
             return allRemoved;
         }
 
-        private static string LocalPath(string value)
+        internal static string LocalPath(string value)
         {
             if (String.IsNullOrWhiteSpace(value)) throw new IOException("请选择一个本地路径。");
             value = value.Trim().Replace('/', '\\');
@@ -330,7 +384,7 @@ namespace DiskDesk
             return path.Length > 3 ? path.TrimEnd('\\') : path;
         }
 
-        private static bool Within(string directory, string path)
+        internal static bool Within(string directory, string path)
         {
             return path.Equals(directory, StringComparison.OrdinalIgnoreCase) ||
                 path.StartsWith(directory.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);

@@ -95,7 +95,7 @@ namespace DiskDesk
                 Letter = letter, DiskNumber = disk.Number, PartitionNumber = part.Number, DiskId = disk.Identity,
                 PartitionId = part.Identity, DevicePath = disk.DevicePath, Offset = part.Offset, Bytes = part.Bytes, Boot = part.Boot,
                 AdjacentBytes = Adjacent(disk, part),
-                Eligible = disk.Style == 2 && part.BasicData && part.Stable && !part.Hidden && !part.System &&
+                Eligible = disk.Style == 2 && !disk.Clustered && part.BasicData && part.Stable && !part.Hidden && !part.System &&
                     !disk.Offline && !disk.ReadOnly && !part.Offline && !part.ReadOnly && !disk.Partitions.Any(item => item.Dynamic)
                     && volume != null && PartitionResizePlan.Same(volume.Format, "NTFS")
             };

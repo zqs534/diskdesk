@@ -72,8 +72,174 @@ internal static class ExpansionChecks
         TransferPreview();
         ResizeChecks();
         StoreMoveChecks();
+        Win32PreviewChecks(root, args.Length > 1 ? args[1] : null);
+        GeneralPartitionChecks();
         Console.WriteLine("PASS: partition resize bounds, adjacent space, encryption and paging gates, stale partition rejection, and frozen Store move preview.");
         Console.WriteLine("PASS: portable copy preview, cancellation, verified copy, collision protection, source integrity, junctions, and partition extension checks.");
+    }
+
+    private static void GeneralPartitionChecks()
+    {
+        var disk = new LayoutDisk
+        {
+            Number = 1, Identity = "disk-fixture", DevicePath = "device-fixture", Bytes = 500 * MiB, Style = 2, LargestFree = 100 * MiB,
+            Partitions = { new LayoutPartition { Identity = "already", Offset = MiB, Bytes = 100 * MiB } }
+        };
+        var gap = PartitionGap.Options(new[] { disk }).Single();
+        Require(gap.Offset == 101 * MiB && gap.Capacity == 100 * MiB, "A creation target must be aligned and bounded by the reported free extent.");
+        var plan = NewDataPartitionPlan.Create(gap, 80 * MiB, 'G', new[] { 'G' });
+        plan.Verify(new[] { disk }, new[] { 'G' });
+        Expect<InvalidOperationException>(() => plan.Verify(new[] { disk }, new[] { 'H' }), "A newly occupied letter must invalidate creation.");
+        disk.Partitions.Add(new LayoutPartition { Identity = "new", Offset = 130 * MiB, Bytes = 50 * MiB });
+        Expect<InvalidOperationException>(() => plan.Verify(new[] { disk }, new[] { 'G' }), "Never create a partition over changed allocation.");
+        disk.Partitions.RemoveAt(1);
+        Expect<InvalidOperationException>(() => NewDataPartitionPlan.Create(gap, 101 * MiB, 'G', new[] { 'G' }), "A size beyond the chosen extent must be rejected.");
+        var partition = new PartitionResizeState
+        {
+            DiskNumber = 1, PartitionNumber = 2, DiskId = "disk-fixture", DevicePath = "device-fixture", PartitionId = "partition-fixture", Letter = "F:",
+            Offset = MiB, Bytes = 100 * MiB, Eligible = true, Unencrypted = true, HasPaging = false
+        };
+        var letter = ChangeDriveLetterPlan.Create(partition, 'G', new[] { 'G' });
+        letter.Verify(partition, new[] { 'G' });
+        partition.Boot = true;
+        Expect<InvalidOperationException>(() => letter.Verify(partition, new[] { 'G' }), "Boot volumes must keep their drive letters.");
+        partition.Boot = false;
+        partition.HasPaging = true;
+        Expect<InvalidOperationException>(() => letter.Verify(partition, new[] { 'G' }), "Do not change the letter of a data volume with a pagefile.");
+        VerifyPartitionCommands(plan, letter);
+        Console.WriteLine("PASS: general partition plans bind disk identities, reject changed allocations, and protect boot/paging drive letters.");
+    }
+
+    private static void VerifyPartitionCommands(NewDataPartitionPlan create, ChangeDriveLetterPlan change)
+    {
+        const string fakeStorage = @"
+$script:steps = @()
+$script:mode = 'SCENARIO'
+$script:diskFixture = [pscustomobject]@{ Number=1; Path='device-fixture'; PartitionStyle='GPT'; Size=500MB; LargestFreeExtent=100MB; NumberOfPartitions=1 }
+$script:existing = [pscustomobject]@{ Guid='partition-fixture'; DiskId='device-fixture'; Offset=1MB; Size=100MB; DriveLetter='F';
+    GptType='{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'; TransitionState=1 }
+$script:fresh = $null
+$script:currentVolume = $null
+function Get-Disk { param($UniqueId) if ($UniqueId -ne 'disk-fixture') { throw 'Unexpected disk' }; $script:diskFixture }
+function Get-PSDrive {
+    param($PSProvider)
+    if ($script:mode -eq 'occupied') { [pscustomobject]@{Name='G'} }
+}
+function Get-Partition {
+    param($DiskNumber, $PartitionNumber, $ErrorAction)
+    if ($script:mode -eq 'overlap' -and $null -ne $DiskNumber) {
+        [pscustomobject]@{ Guid='unexpected'; Offset=150MB; Size=50MB; DriveLetter='X' }
+    }
+    $script:existing
+    if ($null -ne $script:fresh) { $script:fresh }
+}
+function New-Partition {
+    param($InputObject, $Offset, $Alignment, $Size, $GptType, $DriveLetter)
+    if ($InputObject -ne $script:diskFixture -or $Offset -ne 101MB -or $Alignment -ne 1MB -or $Size -ne 80MB -or $DriveLetter -ne 'G') {
+        throw 'Incorrect new-partition parameters'
+    }
+    $script:steps += 'create'
+    $script:fresh = [pscustomobject]@{ Guid='new-fixture'; DiskId='device-fixture'; Offset=$Offset; Size=$Size; GptType=$GptType; DriveLetter='G' }
+    $script:currentVolume = [pscustomobject]@{ DriveLetter='G'; FileSystem=''; FileSystemType='Unknown' }
+    if ($script:mode -eq 'already-formatted') { $script:currentVolume.FileSystem = 'NTFS' }
+    $script:fresh
+}
+function Get-Volume {
+    param($Partition)
+    if ($Partition.Guid -ne 'new-fixture') { throw 'Queried an existing volume' }
+    $script:currentVolume
+}
+function Format-Volume {
+    [CmdletBinding(SupportsShouldProcess=$true)]
+    param($InputObject, $FileSystem, $NewFileSystemLabel)
+    if ($InputObject -ne $script:currentVolume -or $InputObject.FileSystem -ne '' -or $InputObject.DriveLetter -ne 'G' -or $FileSystem -ne 'NTFS') {
+        throw 'Formatting was not limited to the expected new raw volume'
+    }
+    $script:steps += 'format'
+    $script:currentVolume.FileSystem = 'NTFS'
+}
+function Get-CimInstance {
+    param($Namespace, $ClassName)
+    if ($script:mode -eq 'paging' -and $ClassName -eq 'Win32_PageFileUsage') { [pscustomobject]@{Name='F:\pagefile.sys'} }
+    if ($ClassName -eq 'Win32_EncryptableVolume') { [pscustomobject]@{DriveLetter='F:'} }
+}
+function Invoke-CimMethod {
+    param($InputObject, $MethodName, $Arguments)
+    if ($MethodName -ne 'GetConversionStatus' -or $InputObject.DriveLetter -ne 'F:') { throw 'Unexpected encryption query' }
+    [pscustomobject]@{ReturnValue=0; ConversionStatus=[int]($script:mode -eq 'encrypted')}
+}
+function Set-Partition {
+    [CmdletBinding(SupportsShouldProcess=$true)]
+    param($InputObject, $NewDriveLetter)
+    if ($InputObject -ne $script:existing -or $InputObject.DriveLetter -ne 'F' -or $NewDriveLetter -ne 'G') {
+        throw 'Letter operation did not receive the approved partition'
+    }
+    $script:steps += 'change'
+    $InputObject.DriveLetter = $NewDriveLetter
+}
+";
+        var creating = PartitionCommands.CreationScript(create);
+        var changing = PartitionCommands.LetterScript(change);
+        CheckPartitionScript(fakeStorage, "normal", creating, "ok:create,format");
+        CheckPartitionScript(fakeStorage, "overlap", creating, "blocked:");
+        CheckPartitionScript(fakeStorage, "already-formatted", creating, "blocked:create");
+        CheckPartitionScript(fakeStorage, "occupied", creating, "blocked:");
+        CheckPartitionScript(fakeStorage, "normal", changing, "ok:change");
+        CheckPartitionScript(fakeStorage, "paging", changing, "blocked:");
+        CheckPartitionScript(fakeStorage, "encrypted", changing, "blocked:");
+        Console.WriteLine("PASS: native command scripts tested with simulated Storage commands only; format targets only the new raw fixture.");
+    }
+
+    private static void CheckPartitionScript(string fixture, string mode, string script, string expected)
+    {
+        var output = WindowsPowerShell.Run(fixture.Replace("SCENARIO", mode) + "\ntry {\n" + script
+            + "\n$outcome = 'ok'} catch { $outcome = 'blocked'; [Console]::Error.WriteLine($_.Exception.Message) }\n"
+            + "$outcome + ':' + ($script:steps -join ',')", 10000);
+        Require(output == expected, "Simulated partition script failed for " + mode + ": " + output);
+    }
+
+    private static void Win32PreviewChecks(string root, string junction)
+    {
+        var installed = Path.Combine(root, "Installed Win32 Fixture");
+        var target = Path.Combine(root, "Win32 Target");
+        Directory.CreateDirectory(Path.Combine(installed, "empty"));
+        Directory.CreateDirectory(target);
+        var file = Path.Combine(installed, "sample.exe");
+        File.WriteAllText(file, "test data only");
+        var app = new InstalledApp { Key = "fixture", Name = "Win32 Fixture", Version = "1.0", Location = installed };
+        var apps = new[] { app };
+        var plan = Win32MigrationPlan.Create(apps, app.Key, "", target, CancellationToken.None);
+        Require(plan.FileCount == 1 && plan.Bytes == new FileInfo(file).Length &&
+            plan.Destination == Path.Combine(target, Path.GetFileName(installed)), "Win32 preview must describe exactly the selected installation.");
+        plan.Verify(apps, CancellationToken.None);
+        Require(!Directory.EnumerateFileSystemEntries(target).Any() && File.ReadAllText(file) == "test data only",
+            "Preview and verification must leave source content and target untouched.");
+        Expect<OperationCanceledException>(() => plan.Verify(apps, new CancellationToken(true)), "Win32 validation must honor cancellation.");
+        Expect<IOException>(() => Win32MigrationPlan.Create(apps, app.Key, root, target, CancellationToken.None),
+            "An override cannot replace a registered installation path.");
+        Expect<IOException>(() => Win32MigrationPlan.Create(apps, app.Key, "", Path.Combine(installed, "empty"), CancellationToken.None),
+            "A target nested under the installation must be rejected.");
+        Directory.CreateDirectory(plan.Destination);
+        Expect<IOException>(() => plan.Verify(apps, CancellationToken.None), "A target created after preview must block verification.");
+        Directory.Delete(plan.Destination);
+        app.Version = "2.0";
+        Expect<IOException>(() => plan.Verify(apps, CancellationToken.None), "Changing the installation record must invalidate verification.");
+        app.Version = "1.0";
+        var timestamp = File.GetLastWriteTimeUtc(file);
+        File.WriteAllText(file, "fake data only");
+        File.SetLastWriteTimeUtc(file, timestamp);
+        Expect<IOException>(() => plan.Verify(apps, CancellationToken.None), "Same-length source content changed after preview must be rejected.");
+        var shared = new InstalledApp { Key = "shared", Name = "Other app", Location = installed };
+        Expect<IOException>(() => Win32MigrationPlan.Create(new[] { app, shared }, app.Key, "", target, CancellationToken.None),
+            "An overlapping registration must be blocked.");
+        app.Location = "";
+        var manual = Win32MigrationPlan.Create(apps, app.Key, installed, target, CancellationToken.None);
+        Require(manual.UsesManualPath, "Missing registration should allow only an explicit installation folder.");
+        manual.Verify(apps, CancellationToken.None);
+        if (junction != null)
+            Expect<IOException>(() => Win32MigrationPlan.Create(apps, app.Key, junction, target, CancellationToken.None),
+                "An explicit path through a junction must be rejected.");
+        Console.WriteLine("PASS: Win32 read-only preview and verification, registration and source changes, shared folders, and target collision.");
     }
 
     private static void StoreMoveChecks()

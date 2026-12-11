@@ -16,6 +16,7 @@ namespace DiskDesk
         public int Style;
         public bool Offline;
         public bool ReadOnly;
+        public bool Clustered;
         public string Name;
         public string Identity, DevicePath;
         public readonly List<LayoutPartition> Partitions = new List<LayoutPartition>();
@@ -85,14 +86,14 @@ namespace DiskDesk
         {
             var disks = new List<LayoutDisk>();
             var scope = new ManagementScope(Namespace);
-            ReadRows(scope, "SELECT Number,FriendlyName,UniqueId,Path,Size,PartitionStyle,LargestFreeExtent,IsOffline,IsReadOnly FROM MSFT_Disk", token, row =>
+            ReadRows(scope, "SELECT Number,FriendlyName,UniqueId,Path,Size,PartitionStyle,LargestFreeExtent,IsOffline,IsReadOnly,IsClustered FROM MSFT_Disk", token, row =>
             {
                 disks.Add(new LayoutDisk
                 {
                     Number = Int(row, "Number"), Name = Convert.ToString(row["FriendlyName"]), Bytes = Long(row, "Size"),
                     Identity = Convert.ToString(row["UniqueId"]), DevicePath = Convert.ToString(row["Path"]),
                     Style = Int(row, "PartitionStyle"), LargestFree = row["LargestFreeExtent"] == null ? (long?)null : Long(row, "LargestFreeExtent"),
-                    Offline = Bool(row, "IsOffline"), ReadOnly = Bool(row, "IsReadOnly")
+                    Offline = Bool(row, "IsOffline"), ReadOnly = Bool(row, "IsReadOnly"), Clustered = Bool(row, "IsClustered")
                 });
             });
             var diskMap = disks.ToDictionary(disk => disk.Number);

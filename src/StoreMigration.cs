@@ -1,10 +1,8 @@
 using System;
-using System.Diagnostics;
 using System.IO;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Text;
-using System.Threading.Tasks;
 
 namespace DiskDesk
 {
@@ -59,9 +57,6 @@ namespace DiskDesk
     internal static class StoreMigration
     {
         private const string Setup = @"
-$ErrorActionPreference = 'Stop'
-$WarningPreference = 'SilentlyContinue'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Import-Module (Join-Path $PSHOME 'Modules\Appx\Appx.psd1')
 function Get-MoveCandidates {
     Get-AppxPackage -PackageTypeFilter Main | Where-Object {
@@ -72,7 +67,7 @@ function Get-MoveCandidates {
 
         public static StoreInventory Read()
         {
-            var json = Invoke(@"
+            var json = WindowsPowerShell.Run(Setup + @"
 $result = @{
     Apps = @(Get-MoveCandidates | Sort-Object Name | ForEach-Object {
         @{ Name = $_.Name; FullName = $_.PackageFullName; Location = $_.InstallLocation }
@@ -82,15 +77,15 @@ $result = @{
     })
 }
 $result | ConvertTo-Json -Depth 4 -Compress
-", readOnly: true);
+", 30000);
             using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(json)))
                 return (StoreInventory)new DataContractJsonSerializer(typeof(StoreInventory)).ReadObject(stream);
         }
 
         public static string Move(StoreMovePlan plan)
         {
-            return Invoke("$full = " + Literal(plan.FullName) + "\n$source = " + Literal(plan.OriginalLocation)
-                + "\n$volumeId = " + Literal(plan.TargetId) + "\n$store = " + Literal(plan.TargetStore) + @"
+            return WindowsPowerShell.Run(Setup + "$full = " + WindowsPowerShell.Value(plan.FullName) + "\n$source = " + WindowsPowerShell.Value(plan.OriginalLocation)
+                + "\n$volumeId = " + WindowsPowerShell.Value(plan.TargetId) + "\n$store = " + WindowsPowerShell.Value(plan.TargetStore) + @"
 $app = @(Get-MoveCandidates | Where-Object { $_.PackageFullName -eq $full -and $_.InstallLocation -eq $source })
 $volume = @(Get-AppxVolume | Where-Object { -not $_.IsOffline -and $_.Name -eq $volumeId -and $_.PackageStorePath -eq $store })
 if ($app.Count -ne 1 -or $volume.Count -ne 1 -or [IO.Path]::GetPathRoot($source) -eq [IO.Path]::GetPathRoot($store)) {
@@ -102,42 +97,7 @@ if ($current.Count -ne 1 -or -not $current[0].InstallLocation -or [IO.Path]::Get
     throw 'Windows 未返回可复核的目标位置，请重新读取应用清单。'
 }
 $current[0].InstallLocation
-", readOnly: false);
-        }
-
-        private static string Literal(string value)
-        {
-            var payload = Convert.ToBase64String(Encoding.UTF8.GetBytes(value));
-            return "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + payload + "'))";
-        }
-
-        private static string Invoke(string script, bool readOnly)
-        {
-            string powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(Setup + script));
-            var start = new ProcessStartInfo(powershell, "-NoLogo -NoProfile -NonInteractive -EncodedCommand " + encoded)
-            {
-                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
-            };
-            using (var process = Process.Start(start))
-            {
-                Task<string> output = process.StandardOutput.ReadToEndAsync();
-                Task<string> error = process.StandardError.ReadToEndAsync();
-                if (readOnly && !process.WaitForExit(30000))
-                {
-                    if (!process.HasExited) process.Kill();
-                    throw new TimeoutException("Windows 应用清单读取超时。");
-                }
-                process.WaitForExit();
-                if (process.ExitCode != 0)
-                {
-                    string message = error.Result.Trim();
-                    if (message.Length > 1500) message = message.Substring(0, 1500);
-                    throw new InvalidOperationException("Windows 应用管理返回错误（" + process.ExitCode + "）。 " + message);
-                }
-                return output.Result.Trim();
-            }
+");
         }
     }
 }
