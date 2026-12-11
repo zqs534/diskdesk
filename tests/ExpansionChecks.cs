@@ -70,7 +70,53 @@ internal static class ExpansionChecks
         disk.ReadOnly = true;
         Require(DiskLayout.Assess(disk, c, "NTFS", 200 * MiB).State == ExtensionState.Blocked, "A read-only disk cannot be extended.");
         TransferPreview();
+        ResizeChecks();
+        StoreMoveChecks();
+        Console.WriteLine("PASS: partition resize bounds, adjacent space, encryption and paging gates, stale partition rejection, and frozen Store move preview.");
         Console.WriteLine("PASS: portable copy preview, cancellation, verified copy, collision protection, source integrity, junctions, and partition extension checks.");
+    }
+
+    private static void StoreMoveChecks()
+    {
+        var app = new StoreApp { Name = "Example.App", FullName = "Example.App_1.0.0.0_x64__sample", Location = @"C:\Program Files\WindowsApps\Example.App" };
+        var same = new StoreVolume { Id = "system", Store = @"C:\Program Files\WindowsApps" };
+        var target = new StoreVolume { Id = "other", Store = @"D:\WindowsApps" };
+        Expect<InvalidOperationException>(() => StoreMovePlan.Create(app, same), "Moving back onto the source volume must be rejected.");
+        var plan = StoreMovePlan.Create(app, target);
+        Require(plan.FullName == app.FullName && plan.OriginalLocation == app.Location &&
+            plan.TargetId == target.Id && plan.TargetStore == target.Store, "The preview must freeze app and volume identity.");
+        app.Location = @"E:\WindowsApps\Example.App";
+        target.Store = @"E:\WindowsApps";
+        Require(plan.OriginalLocation.StartsWith(@"C:\") && plan.TargetStore == @"D:\WindowsApps",
+            "Changing items after preview must not alter the approved move.");
+    }
+
+    private static void ResizeChecks()
+    {
+        var state = new PartitionResizeState
+        {
+            DiskId = "disk-A", DevicePath = "device-A", PartitionId = "partition-A", DiskNumber = 0, PartitionNumber = 4,
+            Letter = "F:", Offset = 200 * MiB, Bytes = 100 * MiB, Minimum = 60 * MiB, Maximum = 150 * MiB,
+            AdjacentBytes = 50 * MiB, Eligible = true, Unencrypted = true, HasPaging = false
+        };
+        var shrink = PartitionResizePlan.Create(state, 20 * MiB, false);
+        var extend = PartitionResizePlan.Create(state, 30 * MiB, true);
+        Require(shrink.TargetBytes == 80 * MiB && extend.TargetBytes == 130 * MiB, "Preview must calculate exact target sizes.");
+        shrink.Verify(state);
+        Expect<InvalidOperationException>(() => PartitionResizePlan.Create(state, 41 * MiB, false), "Windows minimum must be respected.");
+        state.AdjacentBytes = 0;
+        Expect<InvalidOperationException>(() => extend.Verify(state), "Space elsewhere on the disk cannot count as contiguous.");
+        state.HasPaging = true;
+        Expect<InvalidOperationException>(() => shrink.Verify(state), "Paging state must be rechecked when applying.");
+        state.HasPaging = false;
+        state.Unencrypted = null;
+        Expect<InvalidOperationException>(() => shrink.Verify(state), "Unknown encryption status must block the resize.");
+        state.Unencrypted = true;
+        state.PartitionId = "replacement";
+        Expect<InvalidOperationException>(() => shrink.Verify(state), "A different partition must invalidate an approved preview.");
+        state.PartitionId = "partition-A";
+        state.Bytes = 101 * MiB;
+        Expect<InvalidOperationException>(() => shrink.Verify(state), "A changed size must invalidate an approved preview.");
     }
 
     private static void MigrationStagingChecks(string source, string root)

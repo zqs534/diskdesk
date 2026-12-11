@@ -34,9 +34,9 @@ namespace DiskDesk
         private void Migration()
         {
             migrationProgress = null;
-            Heading("软件迁移", "把绿色软件完整复制到新位置。关闭软件后再复制，完成后从目标文件夹试运行。");
+            Heading("软件迁移", "校验并复制绿色软件，或通过 Windows 移动受支持的商店应用。");
             var settings = new StackPanel();
-            settings.Children.Add(Text("选择文件夹", 17, Ink, true));
+            settings.Children.Add(Text("绿色软件复制", 17, Ink, true));
             var source = PathField(settings, "绿色软件目录", migrationSource, "请选择绿色软件目录");
             var parent = PathField(settings, "目标父目录", migrationParent, "请选择目标父目录");
             LabelIn(settings, "将在目标父目录下创建同名文件夹。源目录和现有快捷方式会保留。", 12, Muted, new Thickness(0, 9, 0, 0));
@@ -68,6 +68,7 @@ namespace DiskDesk
                 content.Children.Add(Card(done));
             }
 
+            content.Children.Add(StoreMigrationCard());
             source.TextChanged += (sender, args) =>
             {
                 migrationSource = source.Text;
@@ -82,7 +83,7 @@ namespace DiskDesk
 
         private bool ReadyToPrepare()
         {
-            return migrationOperation == null && scanOperation == null && cleanupOperation == null &&
+            return !nativeBusy && migrationOperation == null && scanOperation == null && cleanupOperation == null &&
                 !String.IsNullOrWhiteSpace(migrationSource) && !String.IsNullOrWhiteSpace(migrationParent);
         }
 
@@ -139,7 +140,7 @@ namespace DiskDesk
                 13, Muted, new Thickness(0, 4, 0, 6));
             body.Children.Add(Text(plan.Block ?? "复制后会逐个校验文件内容，校验通过后才生成目标文件夹。", 13, Muted));
             var actions = Actions();
-            actions.Children.Add(Button("复制并校验", BeginCopy, primary: true, available: plan.Block == null && migrationOperation == null && scanOperation == null && cleanupOperation == null));
+            actions.Children.Add(Button("复制并校验", BeginCopy, primary: true, available: plan.Block == null && NativeIdle));
             body.Children.Add(actions);
             return Card(body);
         }
@@ -175,7 +176,7 @@ namespace DiskDesk
         private async void BeginCopy()
         {
             var plan = migrationPlan;
-            if (plan == null || plan.Block != null || migrationOperation != null || scanOperation != null || cleanupOperation != null) return;
+            if (plan == null || plan.Block != null || !NativeIdle) return;
             var operation = new CancellationTokenSource();
             migrationOperation = operation;
             copying = true;
@@ -244,8 +245,8 @@ namespace DiskDesk
         private void Partitions()
         {
             var actions = new WrapPanel();
-            actions.Children.Add(Button("刷新磁盘布局", LoadLayout, available: layoutOperation == null));
-            actions.Children.Add(Button("打开磁盘管理", OpenDiskManagement, primary: true));
+            actions.Children.Add(Button("刷新磁盘布局", () => { resizePlan = null; resizeStatus = null; LoadLayout(); }, available: layoutOperation == null && !nativeBusy));
+            actions.Children.Add(Button("打开磁盘管理", OpenDiskManagement, primary: true, available: !nativeApplying));
             Heading("磁盘分区", "按物理磁盘查看分区顺序、盘符和未分配空间。", actions);
             if (layout == null)
             {
@@ -263,6 +264,7 @@ namespace DiskDesk
             advice.Children.Add(Text(layout.CDrive.Detail, 13, Ink));
             foreach (var note in layout.Notes) LabelIn(advice, note, 12, Muted, new Thickness(0, 5, 0, 0));
             content.Children.Add(Card(advice));
+            content.Children.Add(ResizeCard());
             content.Children.Add(TransferPreview());
             foreach (var disk in layout.Disks) content.Children.Add(DiskCard(disk));
             if (layout.Disks.Count == 0) AddNote("Windows 未返回物理磁盘。");

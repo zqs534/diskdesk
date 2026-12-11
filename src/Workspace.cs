@@ -66,6 +66,7 @@ namespace DiskDesk
             breadcrumb = (TextBlock)window.FindName("Breadcrumb");
             window.Closing += CancelCopyBeforeClosing;
             window.Closing += CancelCleanupBeforeClosing;
+            window.Closing += (sender, args) => { if (nativeApplying) args.Cancel = true; };
             window.Closed += (sender, args) =>
             {
                 closed = true;
@@ -88,7 +89,7 @@ namespace DiskDesk
 
         private void Show(string target, string resultTab = null)
         {
-            if (cleaning) return;
+            if (cleaning || nativeApplying) return;
             if (page == "清理预览" && target != page)
             {
                 if (cleanupOperation != null) cleanupOperation.Cancel();
@@ -130,7 +131,7 @@ namespace DiskDesk
 
         private void Nav(string label, string glyph, Action action, bool active)
         {
-            var button = Button(label, action, "Nav", available: !cleaning);
+            var button = Button(label, action, "Nav", available: !cleaning && !nativeApplying);
             AutomationProperties.SetName(button, label);
             if (active) AutomationProperties.SetItemStatus(button, "当前页面");
             var row = new DockPanel();

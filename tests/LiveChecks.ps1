@@ -1,4 +1,4 @@
-﻿param([Parameter(Mandatory=$true)][string]$Program, [switch]$Expansion, [switch]$CleanupFixture, [switch]$PartitionPreview, [switch]$CacheFixture, [switch]$CachePreview, [switch]$DryRunFixture)
+﻿param([Parameter(Mandatory=$true)][string]$Program, [switch]$Expansion, [switch]$CleanupFixture, [switch]$PartitionPreview, [switch]$CacheFixture, [switch]$CachePreview, [switch]$DryRunFixture, [switch]$NativePreview)
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -52,6 +52,18 @@ function Get-Checkbox([string]$Name) {
     $control.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
 }
 
+function Select-Option([string]$Combo, [string]$Option) {
+    $control = Wait-Until { Find-Control $Combo ([System.Windows.Automation.ControlType]::ComboBox) } $Combo
+    $dropdown = $control.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+    $dropdown.Expand()
+    $name = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, $Option)
+    $selectable = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::IsSelectionItemPatternAvailableProperty, $true)
+    $condition = [System.Windows.Automation.AndCondition]::new($name, $selectable)
+    $item = Wait-Until { $control.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition) } "option for $Combo"
+    $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    if ($dropdown.Current.ExpandCollapseState -eq 'Expanded') { $dropdown.Collapse() }
+}
+
 function Snapshot-Files {
     $directory = Join-Path $root 'data/snapshots'
     if (Test-Path -LiteralPath $directory) { Get-ChildItem -LiteralPath $directory -Filter 'snapshot-*.json' }
@@ -76,6 +88,42 @@ function Open-CleaningOptions {
 try {
     $handle = Wait-Until { $process.Refresh(); if ($process.MainWindowHandle -ne [IntPtr]::Zero) { $process.MainWindowHandle } } 'window'
     $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+    if ($NativePreview) {
+        Invoke-Control '磁盘分区'
+        $null = Wait-Until { Find-Control '调整单个分区' } 'partition adjustment UI'
+        Select-Option '要调整的盘符' 'C:'
+        Select-Option '调整方式' '扩展'
+        Invoke-Control '核对调整方案'
+        $null = Wait-Until {
+            $texts = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+            $texts | Where-Object { $_.Current.Name.StartsWith('扩展空间必须在该分区右侧紧邻。') } | Select-Object -First 1
+        } 'noncontiguous space blocked'
+        if (Find-Control '确认扩展') { throw 'An invalid layout offers a resize confirmation.' }
+        Select-Option '要调整的盘符' 'F:'
+        Select-Option '调整方式' '压缩'
+        Invoke-Control '核对调整方案'
+        $null = Wait-Until {
+            $texts = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+            $texts | Where-Object { $_.Current.Name.Contains('分页文件 存在') } | Select-Object -First 1
+        } 'active page file on F'
+        if (Find-Control '确认压缩') { throw 'A volume with an active page file offers a shrink confirmation.' }
+        Invoke-Control '软件迁移'
+        Invoke-Control '读取商店应用'
+        $null = Wait-Until { Find-Control '商店应用' ([System.Windows.Automation.ControlType]::ComboBox) } 'Windows Store inventory'
+        $localApp = Get-AppxPackage -PackageTypeFilter Main | Where-Object {
+            -not $_.NonRemovable -and $_.SignatureKind -eq 'Store' -and $_.InstallLocation -like 'C:\*'
+        } | Sort-Object Name | Select-Object -First 1
+        $target = Get-AppxVolume | Where-Object { -not $_.IsOffline -and $_.PackageStorePath -like 'D:\*' } | Select-Object -First 1
+        if (!$localApp -or !$target) { throw 'This live test requires a Store app on C: and a registered application volume on D:.' }
+        Select-Option '商店应用' $localApp.Name
+        Select-Option '目标应用卷' $target.PackageStorePath
+        Invoke-Control '预览应用迁移'
+        $null = Wait-Until { Find-Control '确认移动应用' ([System.Windows.Automation.ControlType]::Button) } 'approved store move preview'
+        $stillInstalled = Get-AppxPackage -Name $localApp.Name | Where-Object PackageFullName -eq $localApp.PackageFullName
+        if ($stillInstalled.InstallLocation -ne $localApp.InstallLocation) { throw 'Preview changed the installed application location.' }
+        Write-Output 'PASS: native previews block noncontiguous expansion and shrink with paging, and preserve the Store app install location.'
+        return
+    }
     if ($CacheFixture -or $CachePreview) {
         if ($CacheFixture) {
             $dir = Join-Path $root 'FakeLocalAppData/Google/Chrome/User Data/Default/Cache/Cache_Data'

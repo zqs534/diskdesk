@@ -15,7 +15,8 @@ try {
 
     $workspace = Split-Path -Parent $PSScriptRoot
     $sources = @('src/DiskScanner.cs', 'src/Snapshot.cs', 'src/PortableCopy.cs', 'src/CopyObject.cs', 'src/DiskLayout.cs', 'src/TransferPlan.cs',
-        'src/CleanupEngine.cs', 'src/ChromiumCache.cs', 'src/RecycleItems.cs', 'tests/ReadOnlyChecks.cs', 'tests/ExpansionChecks.cs', 'tests/CleanupChecks.cs') |
+        'src/CleanupEngine.cs', 'src/ChromiumCache.cs', 'src/RecycleItems.cs', 'src/PartitionResize.cs', 'src/StoreMigration.cs',
+        'tests/ReadOnlyChecks.cs', 'tests/ExpansionChecks.cs', 'tests/CleanupChecks.cs') |
         ForEach-Object { Join-Path $workspace $_ }
     $runtime = if ([Environment]::Is64BitOperatingSystem) { 'Framework64' } else { 'Framework' }
     $compiler = Join-Path $env:WINDIR "Microsoft.NET/$runtime/v4.0.30319/csc.exe"

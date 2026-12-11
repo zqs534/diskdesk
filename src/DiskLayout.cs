@@ -17,6 +17,7 @@ namespace DiskDesk
         public bool Offline;
         public bool ReadOnly;
         public string Name;
+        public string Identity, DevicePath;
         public readonly List<LayoutPartition> Partitions = new List<LayoutPartition>();
         public string StyleName { get { return Style == 2 ? "GPT" : Style == 1 ? "MBR" : "未初始化"; } }
     }
@@ -32,6 +33,8 @@ namespace DiskDesk
         public bool Offline;
         public bool ReadOnly;
         public bool Dynamic;
+        public string Identity;
+        public bool Boot, System, Hidden, BasicData, Stable;
         public string Label { get { return String.IsNullOrEmpty(Letter) ? Type : Letter; } }
     }
 
@@ -64,7 +67,7 @@ namespace DiskDesk
         public DateTime ReadAt;
     }
 
-    internal static class DiskLayout
+    internal static partial class DiskLayout
     {
         private const long MinimumGap = 2L * 1024 * 1024;
         private const string Namespace = @"\\.\root\Microsoft\Windows\Storage";
@@ -82,11 +85,12 @@ namespace DiskDesk
         {
             var disks = new List<LayoutDisk>();
             var scope = new ManagementScope(Namespace);
-            ReadRows(scope, "SELECT Number,FriendlyName,Size,PartitionStyle,LargestFreeExtent,IsOffline,IsReadOnly FROM MSFT_Disk", token, row =>
+            ReadRows(scope, "SELECT Number,FriendlyName,UniqueId,Path,Size,PartitionStyle,LargestFreeExtent,IsOffline,IsReadOnly FROM MSFT_Disk", token, row =>
             {
                 disks.Add(new LayoutDisk
                 {
                     Number = Int(row, "Number"), Name = Convert.ToString(row["FriendlyName"]), Bytes = Long(row, "Size"),
+                    Identity = Convert.ToString(row["UniqueId"]), DevicePath = Convert.ToString(row["Path"]),
                     Style = Int(row, "PartitionStyle"), LargestFree = row["LargestFreeExtent"] == null ? (long?)null : Long(row, "LargestFreeExtent"),
                     Offline = Bool(row, "IsOffline"), ReadOnly = Bool(row, "IsReadOnly")
                 });
@@ -113,6 +117,9 @@ namespace DiskDesk
                 {
                     Number = Int(row, "PartitionNumber"), Letter = letters.FirstOrDefault(),
                     Letters = String.Join(", ", letters.Distinct(StringComparer.OrdinalIgnoreCase)),
+                    Identity = Convert.ToString(row["Guid"]), BasicData = gpt.Equals("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", StringComparison.OrdinalIgnoreCase),
+                    Boot = Bool(row, "IsBoot"), System = Bool(row, "IsSystem"), Hidden = Bool(row, "IsHidden"),
+                    Stable = Int(row, "TransitionState") == 1 && !Bool(row, "IsShadowCopy") && !Bool(row, "IsDAX"),
                     Type = type, Offset = Long(row, "Offset"), Bytes = Long(row, "Size"), ReadOnly = Bool(row, "IsReadOnly"),
                     Offline = Bool(row, "IsOffline"), Dynamic = mbr == 0x42 || type.StartsWith("动态磁盘", StringComparison.Ordinal)
                 };
