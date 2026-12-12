@@ -39,6 +39,13 @@ internal static class CleanupChecks
         var engine = new CleanupEngine(new DiskScanner(), Path.GetPathRoot(root), new[] { picked, ignored }, false);
         var plan = engine.Prepare(new[] { picked.Id }, CancellationToken.None);
         Require(plan.Files.Count == 5, "Only the selected category and its eligible files should enter the plan.");
+        var actualRoot = Path.GetPathRoot(root);
+        var alternateRoot = actualRoot.Equals(@"Z:\", StringComparison.OrdinalIgnoreCase) ? @"Y:\" : @"Z:\";
+        var otherEngine = new CleanupEngine(new DiskScanner(), alternateRoot, new[] { picked }, false);
+        bool rejected = false;
+        try { otherEngine.Execute(plan, CancellationToken.None, null, plan.Files); }
+        catch (InvalidOperationException) { rejected = true; }
+        Require(rejected && plan.Files.All(file => File.Exists(file.Path)), "Switching drive engines cannot authorize a previous volume's cleanup plan.");
         Require(File.Exists(delete), "Preview should not delete anything.");
         File.Move(replace, replace + ".old");
         File.WriteAllBytes(replace, new byte[128]);
@@ -47,7 +54,7 @@ internal static class CleanupChecks
         var added = OldFile(picked.Path, "added-after-preview.bin");
         var checkFiles = plan.Files.Where(file => file.Path != uncheckedFile && file.Path != locked).ToArray();
         var rehearsal = engine.DryRun(plan, checkFiles, CancellationToken.None);
-        Require(rehearsal.Selected == 3 && rehearsal.Eligible == 1 && rehearsal.Skipped == 2
+        Require(rehearsal.Drive == actualRoot.TrimEnd('\\') && rehearsal.Selected == 3 && rehearsal.Eligible == 1 && rehearsal.Skipped == 2
             && rehearsal.EligibleBytes == 2 * 1024 * 1024, "Dry run must count only approved, unchanged files.");
         Require(rehearsal.Details.Count == 2 && new[] { delete, replace, modified, added, uncheckedFile }.All(File.Exists),
             "Dry run must report changes without removing any files or consuming the plan.");

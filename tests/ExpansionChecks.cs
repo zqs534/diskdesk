@@ -70,6 +70,9 @@ internal static class ExpansionChecks
         disk.ReadOnly = true;
         Require(DiskLayout.Assess(disk, c, "NTFS", 200 * MiB).State == ExtensionState.Blocked, "A read-only disk cannot be extended.");
         TransferPreview();
+        Require(DiskLayout.SystemDriveRoot(" m: ") == @"M:\" && DiskLayout.SystemDriveRoot(@"n:\") == @"N:\" &&
+            DiskLayout.SystemDriveRoot(null) == @"C:\" && DiskLayout.SystemDriveRoot(@"N:\Data") == @"C:\",
+            "The system root must follow a valid SystemDrive value and reject non-root paths.");
         ResizeChecks();
         StoreMoveChecks();
         Win32PreviewChecks(root, args.Length > 1 ? args[1] : null);
@@ -82,7 +85,7 @@ internal static class ExpansionChecks
     {
         var disk = new LayoutDisk
         {
-            Number = 1, Identity = "disk-fixture", DevicePath = "device-fixture", Bytes = 500 * MiB, Style = 2, LargestFree = 100 * MiB,
+            Number = 1, Identity = "disk-fixture", DevicePath = @"\\?\SCSI#device-fixture", Bytes = 500 * MiB, Style = 2, LargestFree = 100 * MiB,
             Partitions = { new LayoutPartition { Identity = "already", Offset = MiB, Bytes = 100 * MiB } }
         };
         var gap = PartitionGap.Options(new[] { disk }).Single();
@@ -96,7 +99,7 @@ internal static class ExpansionChecks
         Expect<InvalidOperationException>(() => NewDataPartitionPlan.Create(gap, 101 * MiB, 'G', new[] { 'G' }), "A size beyond the chosen extent must be rejected.");
         var partition = new PartitionResizeState
         {
-            DiskNumber = 1, PartitionNumber = 2, DiskId = "disk-fixture", DevicePath = "device-fixture", PartitionId = "partition-fixture", Letter = "F:",
+            DiskNumber = 1, PartitionNumber = 2, DiskId = "disk-fixture", DevicePath = @"\\?\SCSI#device-fixture", PartitionId = "{72db293b-7b20-4449-8ec0-29852655a498}", Letter = "F:",
             Offset = MiB, Bytes = 100 * MiB, Eligible = true, Unencrypted = true, HasPaging = false
         };
         var letter = ChangeDriveLetterPlan.Create(partition, 'G', new[] { 'G' });
@@ -115,8 +118,8 @@ internal static class ExpansionChecks
         const string fakeStorage = @"
 $script:steps = @()
 $script:mode = 'SCENARIO'
-$script:diskFixture = [pscustomobject]@{ Number=1; Path='device-fixture'; PartitionStyle='GPT'; Size=500MB; LargestFreeExtent=100MB; NumberOfPartitions=1 }
-$script:existing = [pscustomobject]@{ Guid='partition-fixture'; DiskId='device-fixture'; Offset=1MB; Size=100MB; DriveLetter='F';
+$script:diskFixture = [pscustomobject]@{ Number=1; Path='\\?\SCSI#device-fixture'; UniqueId='disk-fixture'; PartitionStyle='GPT'; Size=500MB; LargestFreeExtent=100MB; NumberOfPartitions=1 }
+$script:existing = [pscustomobject]@{ Guid='{72db293b-7b20-4449-8ec0-29852655a498}'; DiskId='\\?\SCSI#device-fixture'; Offset=1MB; Size=100MB; DriveLetter='F';
     GptType='{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'; TransitionState=1 }
 $script:fresh = $null
 $script:currentVolume = $null
@@ -139,20 +142,21 @@ function New-Partition {
         throw 'Incorrect new-partition parameters'
     }
     $script:steps += 'create'
-    $script:fresh = [pscustomobject]@{ Guid='new-fixture'; DiskId='device-fixture'; Offset=$Offset; Size=$Size; GptType=$GptType; DriveLetter='G' }
+    $script:fresh = [pscustomobject]@{ Guid='{32580d0a-702e-4b52-bb29-6dd8b737fb2b}'; DiskId='\\?\SCSI#device-fixture'; Offset=$Offset; Size=$Size; GptType=$GptType; DriveLetter='G' }
     $script:currentVolume = [pscustomobject]@{ DriveLetter='G'; FileSystem=''; FileSystemType='Unknown' }
     if ($script:mode -eq 'already-formatted') { $script:currentVolume.FileSystem = 'NTFS' }
     $script:fresh
 }
 function Get-Volume {
     param($Partition)
-    if ($Partition.Guid -ne 'new-fixture') { throw 'Queried an existing volume' }
+    if ($Partition.Guid -ne '{32580d0a-702e-4b52-bb29-6dd8b737fb2b}') { throw 'Queried an existing volume' }
     $script:currentVolume
 }
 function Format-Volume {
     [CmdletBinding(SupportsShouldProcess=$true)]
     param($InputObject, $FileSystem, $NewFileSystemLabel)
-    if ($InputObject -ne $script:currentVolume -or $InputObject.FileSystem -ne '' -or $InputObject.DriveLetter -ne 'G' -or $FileSystem -ne 'NTFS') {
+    if ($InputObject -ne $script:currentVolume -or $InputObject.FileSystem -ne '' -or $InputObject.DriveLetter -ne 'G' -or
+        $FileSystem -ne 'NTFS' -or $NewFileSystemLabel -ne 'Data') {
         throw 'Formatting was not limited to the expected new raw volume'
     }
     $script:steps += 'format'
@@ -178,23 +182,38 @@ function Set-Partition {
     $InputObject.DriveLetter = $NewDriveLetter
 }
 ";
-        var creating = PartitionCommands.CreationScript(create);
-        var changing = PartitionCommands.LetterScript(change);
-        CheckPartitionScript(fakeStorage, "normal", creating, "ok:create,format");
-        CheckPartitionScript(fakeStorage, "overlap", creating, "blocked:");
-        CheckPartitionScript(fakeStorage, "already-formatted", creating, "blocked:create");
-        CheckPartitionScript(fakeStorage, "occupied", creating, "blocked:");
-        CheckPartitionScript(fakeStorage, "normal", changing, "ok:change");
-        CheckPartitionScript(fakeStorage, "paging", changing, "blocked:");
-        CheckPartitionScript(fakeStorage, "encrypted", changing, "blocked:");
+        var creating = PartitionCommands.CreationParameters(create);
+        var changing = PartitionCommands.LetterParameters(change);
+        CheckPartitionScript(fakeStorage, "normal", PartitionCommands.CreationScript, creating, "ok:create,format");
+        CheckPartitionScript(fakeStorage, "overlap", PartitionCommands.CreationScript, creating, "blocked:");
+        CheckPartitionScript(fakeStorage, "already-formatted", PartitionCommands.CreationScript, creating, "blocked:create");
+        CheckPartitionScript(fakeStorage, "occupied", PartitionCommands.CreationScript, creating, "blocked:");
+        CheckPartitionScript(fakeStorage, "normal", PartitionCommands.LetterScript, changing, "ok:change");
+        CheckPartitionScript(fakeStorage, "paging", PartitionCommands.LetterScript, changing, "blocked:");
+        CheckPartitionScript(fakeStorage, "encrypted", PartitionCommands.LetterScript, changing, "blocked:");
+        Require(PartitionCommands.Describe(create).Contains(creating["DISKDESK_BYTES"]) &&
+            PartitionCommands.Describe(change).Contains(changing["DISKDESK_PARTITION_ID"]), "Confirmation details must describe the validated command inputs.");
+        Require(!PartitionCommands.CreationScript.Contains(creating["DISKDESK_DISK_ID"]), "Disk identifiers must remain outside the fixed script.");
+        Expect<InvalidOperationException>(() => PartitionInput.Disk(-1, create.Gap.DiskId, create.Gap.DevicePath), "Reject a negative disk number.");
+        Expect<InvalidOperationException>(() => PartitionInput.Disk(1, "id';bad", create.Gap.DevicePath), "Reject script characters in disk identifiers.");
+        Expect<InvalidOperationException>(() => PartitionInput.Disk(1, create.Gap.DiskId, @"C:\sample"), "Reject a file path as a device path.");
+        Expect<InvalidOperationException>(() => PartitionInput.Partition(2, "not-a-guid", "F:"), "Reject malformed GUIDs.");
+        Expect<InvalidOperationException>(() => PartitionInput.Partition(2, change.PartitionId, "FA:"), "Reject malformed source letters.");
+        Expect<InvalidOperationException>(() => PartitionInput.Range(Int64.MaxValue, 1), "Reject overflowing end offsets.");
+        Expect<InvalidOperationException>(() => PartitionInput.Label("Data;bad"), "Reject script punctuation in volume labels.");
+        var value = "literal ' ; $()";
+        var echoed = WindowsPowerShell.Run("[Console]::Write($env:DISKDESK_TEST)", 10000,
+            new System.Collections.Generic.Dictionary<string, string> { { "DISKDESK_TEST", value } });
+        Require(echoed == value, "Environment arguments must round-trip as data.");
         Console.WriteLine("PASS: native command scripts tested with simulated Storage commands only; format targets only the new raw fixture.");
     }
 
-    private static void CheckPartitionScript(string fixture, string mode, string script, string expected)
+    private static void CheckPartitionScript(string fixture, string mode, string script,
+        System.Collections.Generic.IReadOnlyDictionary<string, string> parameters, string expected)
     {
         var output = WindowsPowerShell.Run(fixture.Replace("SCENARIO", mode) + "\ntry {\n" + script
             + "\n$outcome = 'ok'} catch { $outcome = 'blocked'; [Console]::Error.WriteLine($_.Exception.Message) }\n"
-            + "$outcome + ':' + ($script:steps -join ',')", 10000);
+            + "$outcome + ':' + ($script:steps -join ',')", 10000, parameters);
         Require(output == expected, "Simulated partition script failed for " + mode + ": " + output);
     }
 
@@ -244,9 +263,9 @@ function Set-Partition {
 
     private static void StoreMoveChecks()
     {
-        var app = new StoreApp { Name = "Example.App", FullName = "Example.App_1.0.0.0_x64__sample", Location = @"C:\Program Files\WindowsApps\Example.App" };
-        var same = new StoreVolume { Id = "system", Store = @"C:\Program Files\WindowsApps" };
-        var target = new StoreVolume { Id = "other", Store = @"D:\WindowsApps" };
+        var app = new StoreApp { Name = "Example.App", FullName = "Example.App_1.0.0.0_x64__abcdefghijk12", Location = @"C:\Program Files\WindowsApps\Example.App" };
+        var same = new StoreVolume { Id = @"\\?\Volume{365f6063-018f-4f30-b49a-1c9bd7814375}", Store = @"C:\Program Files\WindowsApps" };
+        var target = new StoreVolume { Id = @"\\?\Volume{e87d19a2-e439-4f49-80a7-3982afa0388a}", Store = @"D:\WindowsApps" };
         Expect<InvalidOperationException>(() => StoreMovePlan.Create(app, same), "Moving back onto the source volume must be rejected.");
         var plan = StoreMovePlan.Create(app, target);
         Require(plan.FullName == app.FullName && plan.OriginalLocation == app.Location &&
@@ -261,12 +280,14 @@ function Set-Partition {
     {
         var state = new PartitionResizeState
         {
-            DiskId = "disk-A", DevicePath = "device-A", PartitionId = "partition-A", DiskNumber = 0, PartitionNumber = 4,
+            DiskId = "disk-A", DevicePath = @"\\?\SCSI#device-A", PartitionId = "{a2cd5d52-ef00-4b08-925a-5999cb4b697d}", DiskNumber = 0, PartitionNumber = 4,
             Letter = "F:", Offset = 200 * MiB, Bytes = 100 * MiB, Minimum = 60 * MiB, Maximum = 150 * MiB,
             AdjacentBytes = 50 * MiB, Eligible = true, Unencrypted = true, HasPaging = false
         };
         var shrink = PartitionResizePlan.Create(state, 20 * MiB, false);
         var extend = PartitionResizePlan.Create(state, 30 * MiB, true);
+        Require(extend.Describe().Contains("MSFT_Partition.Resize(Size = 136314880)"),
+            "Resize confirmation must describe the exact native target size.");
         Require(shrink.TargetBytes == 80 * MiB && extend.TargetBytes == 130 * MiB, "Preview must calculate exact target sizes.");
         shrink.Verify(state);
         Expect<InvalidOperationException>(() => PartitionResizePlan.Create(state, 41 * MiB, false), "Windows minimum must be respected.");
@@ -280,7 +301,7 @@ function Set-Partition {
         state.Unencrypted = true;
         state.PartitionId = "replacement";
         Expect<InvalidOperationException>(() => shrink.Verify(state), "A different partition must invalidate an approved preview.");
-        state.PartitionId = "partition-A";
+        state.PartitionId = "{a2cd5d52-ef00-4b08-925a-5999cb4b697d}";
         state.Bytes = 101 * MiB;
         Expect<InvalidOperationException>(() => shrink.Verify(state), "A changed size must invalidate an approved preview.");
     }
@@ -336,36 +357,43 @@ function Set-Partition {
     private static void TransferPreview()
     {
         long g = 1024 * MiB;
-        var c = new LayoutPartition { Letter = "C:", Offset = MiB, Bytes = 200 * g };
-        var f = new LayoutPartition { Letter = "F:", Offset = MiB + 200 * g, Bytes = 100 * g };
-        var d = new LayoutPartition { Letter = "D:", Offset = MiB + 300 * g, Bytes = 600 * g };
+        var c = new LayoutPartition { Letter = "M:", Offset = MiB, Bytes = 200 * g };
+        var f = new LayoutPartition { Letter = "R:", Offset = MiB + 200 * g, Bytes = 100 * g };
+        var d = new LayoutPartition { Letter = "J:", Offset = MiB + 300 * g, Bytes = 600 * g };
         var view = new LayoutView
         {
             Disks = { new LayoutDisk { Number = 0, Style = 2, Bytes = MiB + 900 * g, Partitions = { c, f, d } } },
             Volumes =
             {
-                new VolumeInfo { Root = @"C:\", Format = "NTFS", Total = 200 * g, Free = 80 * g },
-                new VolumeInfo { Root = @"F:\", Format = "NTFS", Total = 100 * g, Free = 76 * g }
-            },
-            FMinimumBytes = 80 * g, FPageFile = true, FPageFileBytes = 24 * g
+                new VolumeInfo { Root = @"M:\", Format = "NTFS", Total = 200 * g, Free = 80 * g },
+                new VolumeInfo { Root = @"R:\", Format = "NTFS", Total = 100 * g, Free = 76 * g }
+            }
         };
-        var plan = TransferPlan.Create(view, 30 * g);
+        var info = new PartitionMeasurements { Minimum = 80 * g, Paging = new PagingStatus { Active = true, Allocated = 24 * g } };
+        var plan = TransferPlan.Create(view, "m:", @"r:\", 30 * g);
+        plan.ApplyMeasurements(info);
         Require(plan.Error == null && plan.TargetCap == 230 * g && plan.DonorCap == 70 * g, "A transfer preview must conserve partition capacities.");
         Require(plan.TargetFree == 110 * g && plan.DonorFree == 46 * g, "Remaining-space estimates must use the corresponding starting volume.");
         Require(plan.TargetFreeDeltaWithPageFile == 6 * g, "Moving the same pagefile to C must reduce the free-space gain, not the capacity gain.");
         Require(plan.ShrinkLimit == 20 * g && plan.Amount > plan.ShrinkLimit && plan.HasPageFile == true, "Separate the Windows shrink cap and active pagefile from the desired layout.");
         Require(plan.ShrinkOnly.Single(segment => segment.IsGap).Offset == f.Offset + f.Bytes - 30 * g && plan.ShrinkOnly[0].Bytes == c.Bytes,
             "Shrinking F from its end cannot extend C.");
-        Require(plan.Target.Single(segment => segment.Label == "F:").Offset == f.Offset + 30 * g, "Target F begins after the expanded C.");
-        Require(plan.Target.Single(segment => segment.Label == "D:").Offset == d.Offset && f.Bytes == 100 * g,
+        Require(plan.Target.Single(segment => segment.Label == "R:").Offset == f.Offset + 30 * g, "The donor begins after the expanded recipient.");
+        Require(plan.Target.Single(segment => segment.Label == "J:").Offset == d.Offset && f.Bytes == 100 * g,
             "The preview should preserve other offsets and leave the original layout intact.");
-        Require(TransferPlan.Create(view, 77 * g).Error != null, "A request above donor free space should fail.");
-        Require(TransferPlan.Create(view, 0).Error != null, "A zero-sized transfer should fail.");
-        Require(TransferPlan.Create(view, -g).Error != null, "A negative transfer should fail.");
-        view.FMinimumBytes = null;
-        Require(!TransferPlan.Create(view, 30 * g).ShrinkLimit.HasValue, "An unreadable shrink limit must remain unknown.");
+        Require(TransferPlan.Create(view, "M:", "R:", 77 * g).Error != null, "A request above donor free space should fail.");
+        Require(TransferPlan.Create(view, "M:", "R:", 0).Error != null, "A zero-sized transfer should fail.");
+        Require(TransferPlan.Create(view, "M:", "R:", -g).Error != null, "A negative transfer should fail.");
+        Require(TransferPlan.Create(view, "M:", "M:", g).Error != null, "The same volume cannot both donate and receive.");
+        Require(!TransferPlan.Create(view, "M:", "R:", 30 * g).ShrinkLimit.HasValue, "An unreadable shrink limit must remain unknown.");
+        Require(DiskLayout.PageFileOnVolume(@"r:\pagefile.sys", new[] { @"R:\" }) &&
+            !DiskLayout.PageFileOnVolume(@"M:\pagefile.sys", new[] { @"R:\" }), "Pagefile paths must match only the requested volume.");
+        Require(new PagingStatus { Active = null, Configured = true }.Present == true &&
+            new PagingStatus { Active = false, Configured = null }.Present == null &&
+            new PagingStatus { Active = false, Configured = false }.Present == false,
+            "Resize needs to distinguish configured, unknown and absent pagefile states.");
         view.Disks[0].Partitions.Remove(f);
         view.Disks.Add(new LayoutDisk { Number = 1, Style = 2, Bytes = 128 * g, Partitions = { f } });
-        Require(TransferPlan.Create(view, 30 * g).Error != null, "A transfer across physical disks is invalid.");
+        Require(TransferPlan.Create(view, "M:", "R:", 30 * g).Error != null, "A transfer across physical disks is invalid.");
     }
 }

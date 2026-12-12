@@ -20,7 +20,7 @@ namespace DiskDesk
                 var window = (Window)XamlReader.Load(reader);
                 var scanner = new DiskScanner();
                 new Workspace(window, Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "data", "snapshots"),
-                    scanner, CleanupEngine.ForDrive(scanner, Workspace.Drive));
+                    scanner);
                 app.Run(window);
             }
         }

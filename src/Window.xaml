@@ -5,6 +5,30 @@
         FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="14" Foreground="#152339"
         UseLayoutRounding="True" SnapsToDevicePixels="True">
   <Window.Resources>
+    <SolidColorBrush x:Key="Ink" Color="#152339"/>
+    <SolidColorBrush x:Key="Muted" Color="#52627A"/>
+    <SolidColorBrush x:Key="White" Color="White"/>
+    <SolidColorBrush x:Key="Line" Color="#E2E8F1"/>
+    <SolidColorBrush x:Key="Blue" Color="#245BD7"/>
+    <SolidColorBrush x:Key="BlueInk" Color="#1B49B0"/>
+    <SolidColorBrush x:Key="Pale" Color="#EAF1FF"/>
+    <SolidColorBrush x:Key="Danger" Color="#A52431"/>
+    <Color x:Key="HeroStart">#10274E</Color>
+    <Color x:Key="HeroEnd">#1B4691</Color>
+    <SolidColorBrush x:Key="HeroSubtitle" Color="#DEE9FF"/>
+    <SolidColorBrush x:Key="HeroDetail" Color="#C9DBFB"/>
+    <SolidColorBrush x:Key="HeroAction" Color="#264A85"/>
+    <SolidColorBrush x:Key="HeroActionBorder" Color="#5F81BC"/>
+    <SolidColorBrush x:Key="HeroBorder" Color="#153875"/>
+    <SolidColorBrush x:Key="GaugeTrack" Color="#426CAB"/>
+    <SolidColorBrush x:Key="GaugeStroke" Color="#91B9FF"/>
+    <SolidColorBrush x:Key="GaugeCaption" Color="#CCDCFC"/>
+    <SolidColorBrush x:Key="BarTrack" Color="#EAF0F8"/>
+    <SolidColorBrush x:Key="PartitionGap" Color="#FFE7B8"/>
+    <SolidColorBrush x:Key="PartitionDonor" Color="#D4E2FE"/>
+    <SolidColorBrush x:Key="BadgeInfoText" Color="#24539D"/>
+    <SolidColorBrush x:Key="BadgeSuccessText" Color="#17674D"/>
+    <SolidColorBrush x:Key="BadgeWarningText" Color="#774509"/>
     <SolidColorBrush x:Key="NavigationSurface" Color="#F7F9FC"/>
     <SolidColorBrush x:Key="NavigationHover" Color="#EBF0F7"/>
     <Style x:Key="Action" TargetType="Button">
@@ -14,6 +38,7 @@
       <Setter Property="BorderThickness" Value="1"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="Padding" Value="15,8"/>
+      <Setter Property="Margin" Value="0,0,7,0"/>
       <Setter Property="MinHeight" Value="38"/>
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Template">
@@ -38,6 +63,16 @@
         </Setter.Value>
       </Setter>
     </Style>
+    <Style x:Key="PrimaryAction" TargetType="Button" BasedOn="{StaticResource Action}">
+      <Setter Property="Background" Value="{StaticResource Blue}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource Blue}"/>
+      <Setter Property="Foreground" Value="{StaticResource White}"/>
+    </Style>
+    <Style x:Key="DangerAction" TargetType="Button" BasedOn="{StaticResource Action}">
+      <Setter Property="Background" Value="{StaticResource Danger}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource Danger}"/>
+      <Setter Property="Foreground" Value="{StaticResource White}"/>
+    </Style>
     <Style x:Key="Nav" TargetType="Button" BasedOn="{StaticResource Action}">
       <Setter Property="Background" Value="Transparent"/>
       <Setter Property="BorderBrush" Value="Transparent"/>
@@ -52,7 +87,61 @@
         </Trigger>
       </Style.Triggers>
     </Style>
+    <Style x:Key="CardSurface" TargetType="Border">
+      <Setter Property="Background" Value="{StaticResource White}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource Line}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="15"/>
+      <Setter Property="Padding" Value="18"/>
+      <Setter Property="Margin" Value="0,0,0,15"/>
+    </Style>
+    <Style x:Key="NoticeCard" TargetType="Border" BasedOn="{StaticResource CardSurface}">
+      <Setter Property="Background" Value="{StaticResource Pale}"/>
+      <Setter Property="Padding" Value="11"/>
+    </Style>
+    <Style x:Key="LabeledField" TargetType="StackPanel">
+      <Setter Property="Margin" Value="0,0,12,0"/>
+    </Style>
+    <Style x:Key="DetailRow" TargetType="Border">
+      <Setter Property="BorderBrush" Value="{StaticResource Line}"/>
+      <Setter Property="BorderThickness" Value="0,1,0,0"/>
+      <Setter Property="Padding" Value="0,9,0,9"/>
+    </Style>
+    <Style x:Key="ActionRow" TargetType="WrapPanel">
+      <Setter Property="Margin" Value="0,12,0,0"/>
+    </Style>
+    <Style x:Key="DetailsList" TargetType="ListBox">
+      <Setter Property="Margin" Value="0,6,0,0"/>
+      <Setter Property="BorderBrush" Value="{StaticResource Line}"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Auto"/>
+    </Style>
+    <Style x:Key="Badge" TargetType="Border">
+      <Setter Property="CornerRadius" Value="6"/>
+      <Setter Property="Padding" Value="8,4,8,4"/>
+      <Setter Property="HorizontalAlignment" Value="Left"/>
+    </Style>
+    <Style x:Key="BadgeInfo" TargetType="Border" BasedOn="{StaticResource Badge}">
+      <Setter Property="Background" Value="{StaticResource Pale}"/>
+    </Style>
+    <Style x:Key="BadgeSuccess" TargetType="Border" BasedOn="{StaticResource Badge}">
+      <Setter Property="Background" Value="#E8F5EE"/>
+    </Style>
+    <Style x:Key="BadgeWarning" TargetType="Border" BasedOn="{StaticResource Badge}">
+      <Setter Property="Background" Value="#FFF2DF"/>
+    </Style>
+    <Style x:Key="CommandSummary" TargetType="TextBox">
+      <Setter Property="IsReadOnly" Value="True"/>
+      <Setter Property="BorderBrush" Value="{StaticResource Line}"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="Padding" Value="10,8"/>
+      <Setter Property="Margin" Value="0,6,0,0"/>
+      <Setter Property="MinHeight" Value="90"/>
+      <Setter Property="MaxHeight" Value="245"/>
+      <Setter Property="VerticalScrollBarVisibility" Value="Auto"/>
+    </Style>
     <Style TargetType="DataGrid">
+      <Setter Property="MaxHeight" Value="412"/>
       <Setter Property="Background" Value="White"/>
       <Setter Property="Foreground" Value="#152339"/>
       <Setter Property="BorderBrush" Value="#E3EAF3"/>

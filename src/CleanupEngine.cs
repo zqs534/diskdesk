@@ -106,15 +106,17 @@ namespace DiskDesk
     internal sealed class CleanupRehearsal
     {
         public DateTime CompletedAt { get; private set; }
+        public string Drive { get; private set; }
         public int Selected { get; private set; }
         public int Eligible { get; private set; }
         public readonly long EligibleBytes;
         public readonly IReadOnlyList<string> Details;
         public int Skipped { get { return Selected - Eligible; } }
 
-        public CleanupRehearsal(int selected, int eligible, long eligibleBytes, List<string> details)
+        public CleanupRehearsal(string drive, int selected, int eligible, long eligibleBytes, List<string> details)
         {
             CompletedAt = DateTime.Now;
+            Drive = drive.TrimEnd('\\');
             Selected = selected;
             Eligible = eligible;
             EligibleBytes = eligibleBytes;
@@ -139,12 +141,14 @@ namespace DiskDesk
             this.sources = sources.ToArray();
             this.localCaches = localCaches;
             this.browserRunning = browserRunning ?? ChromiumCache.IsBrowserRunning;
-            if (includeRecycle) recycle = new CleanupSource("recycle", "C 盘回收站", Path.Combine(drive, "$Recycle.Bin"));
+            if (includeRecycle) recycle = new CleanupSource("recycle", DiskLayout.DriveName(drive) + "回收站", Path.Combine(drive, "$Recycle.Bin"));
         }
 
         public static CleanupEngine ForDrive(DiskScanner scanner, string drive)
         {
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!String.IsNullOrWhiteSpace(local) && !String.Equals(Path.GetPathRoot(local), drive, StringComparison.OrdinalIgnoreCase))
+                local = null;
             var folders = new List<CleanupSource>();
             if (!String.IsNullOrWhiteSpace(local))
             {
@@ -199,7 +203,7 @@ namespace DiskDesk
                         Id = recycle.Id, Name = recycle.Name, Path = recycle.Path, Count = bin.ItemCount, Bytes = bin.Size,
                         Rule = "Windows 统计，确认时复核普通文件。回收站中的文件夹不在本次清理范围内。"
                     });
-                else if (bin.ItemCount < 0) preview.Notes.Add("Windows 未提供 C 盘回收站统计。");
+                else if (bin.ItemCount < 0) preview.Notes.Add("Windows 未提供 " + DiskLayout.DriveName(drive) + "回收站统计。");
             }
             return preview;
         }
@@ -282,7 +286,7 @@ namespace DiskDesk
                     details.Add(reason + " · " + file.Location);
             }
             token.ThrowIfCancellationRequested();
-            return new CleanupRehearsal(files.Count, eligible, bytes, details);
+            return new CleanupRehearsal(drive, files.Count, eligible, bytes, details);
         }
 
         public CleanupOutcome Execute(CleanupPlan plan, CancellationToken token, Action<int, int> progress, IEnumerable<CleanupFile> approved)

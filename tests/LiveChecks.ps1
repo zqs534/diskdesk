@@ -1,6 +1,9 @@
-﻿param([Parameter(Mandatory=$true)][string]$Program, [switch]$Expansion, [switch]$CleanupFixture, [switch]$PartitionPreview, [switch]$CacheFixture, [switch]$CachePreview, [switch]$DryRunFixture, [switch]$NativePreview, [switch]$Win32PreviewFixture, [switch]$GeneralPartitionPreview)
+﻿param([Parameter(Mandatory=$true)][string]$Program, [switch]$Expansion, [switch]$CleanupFixture, [switch]$PartitionPreview, [switch]$CacheFixture, [switch]$CachePreview, [switch]$DryRunFixture, [switch]$NativePreview, [switch]$Win32PreviewFixture, [switch]$GeneralPartitionPreview, [switch]$ScanTargetFixture, [switch]$ElevationPreview)
 
 $ErrorActionPreference = 'Stop'
+$configuredSystemDrive = ([string]$env:SystemDrive).Trim()
+$systemLetter = if ($configuredSystemDrive -match '^[a-z]:[\\/]?$') { $configuredSystemDrive.ToUpperInvariant().Substring(0, 2) } else { 'C:' }
+$systemName = $systemLetter.Substring(0, 1) + ' 盘'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $root = Join-Path $env:TEMP ('DiskDeskLive-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $root | Out-Null
@@ -61,7 +64,8 @@ function Select-Option([string]$Combo, [string]$Option) {
     $condition = [System.Windows.Automation.AndCondition]::new($name, $selectable)
     $item = Wait-Until { $control.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition) } "option for $Combo"
     $item.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
-    if ($dropdown.Current.ExpandCollapseState -eq 'Expanded') { $dropdown.Collapse() }
+    try { if ($dropdown.Current.ExpandCollapseState -eq 'Expanded') { $dropdown.Collapse() } }
+    catch [System.Windows.Automation.ElementNotAvailableException] { }
 }
 
 function Snapshot-Files {
@@ -80,27 +84,108 @@ function Write-TestCacheBlock([string]$Directory, [byte]$Index) {
 }
 
 function Open-CleaningOptions {
-    Invoke-Control '扫描 C 盘'
+    Invoke-Control "扫描 $systemName"
     $null = Wait-Until { $button = Find-Control '深度扫描'; if ($button -and $button.Current.IsEnabled) { $button } } 'cache scan' 60
     Invoke-Control '可清理项'
+}
+
+function Read-Partitions {
+    Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_Partition
+}
+
+function Read-PagingVolumes {
+    Get-CimInstance -ClassName Win32_PageFileUsage | ForEach-Object { [IO.Path]::GetPathRoot($_.Name).TrimEnd('\') } | Select-Object -Unique
+}
+
+function Find-PagingDataPartition($Partitions, $PagingVolumes) {
+    $Partitions | Where-Object { "$($_.DriveLetter):" -in $PagingVolumes -and -not ($_.IsBoot -or $_.IsSystem -or $_.IsHidden -or $_.IsOffline -or $_.IsReadOnly) -and
+        $_.TransitionState -eq 1 -and $_.GptType -eq '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' } | Select-Object -First 1
+}
+
+function Format-Size([long]$Bytes) {
+    if ($Bytes -ge 1TB) { return '{0:N1} TiB' -f ($Bytes / 1TB) }
+    if ($Bytes -ge 1GB) { return '{0:N1} GiB' -f ($Bytes / 1GB) }
+    if ($Bytes -ge 1MB) { return '{0:N1} MiB' -f ($Bytes / 1MB) }
+    if ($Bytes -ge 1KB) { return '{0:N1} KiB' -f ($Bytes / 1KB) }
+    return '{0:N0} B' -f $Bytes
 }
 
 try {
     $handle = Wait-Until { $process.Refresh(); if ($process.MainWindowHandle -ne [IntPtr]::Zero) { $process.MainWindowHandle } } 'window'
     $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+    if ($ElevationPreview) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class DiskDeskTestWindow {
+    [DllImport("user32.dll", EntryPoint = "FindWindowW", CharSet = CharSet.Unicode)]
+    public static extern IntPtr Find(IntPtr windowClass, string title);
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+}
+'@
+        Invoke-Control '磁盘分区'
+        Invoke-Control '以管理员身份启动'
+        $dialog = Wait-Until {
+            $ownedHandle = [DiskDeskTestWindow]::Find([IntPtr]::Zero, '请求管理员权限')
+            [uint32]$ownerId = 0
+            if ($ownedHandle -ne [IntPtr]::Zero) {
+                $null = [DiskDeskTestWindow]::GetWindowThreadProcessId($ownedHandle, [ref]$ownerId)
+                if ($ownerId -eq $process.Id) { [System.Windows.Automation.AutomationElement]::FromHandle($ownedHandle) }
+            }
+        } 'pre-UAC confirmation'
+        $owner = $window
+        $window = $dialog
+        $field = Wait-Until {
+            Find-Control '将要执行的命令 / 变更摘要' ([System.Windows.Automation.ControlType]::Edit)
+        } 'plain-text elevation summary'
+        $value = $field.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current
+        if (!$value.IsReadOnly -or !$value.Value.Contains($exe) -or !$value.Value.Contains('启动动作：打开程序。')) {
+            throw 'The elevation dialog does not expose the exact launch path and planned action.'
+        }
+        Invoke-Control '取消'
+        $null = Wait-Until { [DiskDeskTestWindow]::Find([IntPtr]::Zero, '请求管理员权限') -eq [IntPtr]::Zero } 'cancel before UAC'
+        $window = $owner
+        Write-Output 'PASS: pre-UAC dialog shows a read-only summary and cancels without requesting elevation.'
+        return
+    }
+    if ($ScanTargetFixture) {
+        $a = Join-Path $root 'CandidateA'
+        New-Item -ItemType Directory -Path $a | Out-Null
+        $file = Join-Path $a 'scan-target-fixture.bin'
+        [IO.File]::WriteAllText($file, 'fixture only')
+        (Get-Item -LiteralPath $file).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-10)
+        Open-CleaningOptions
+        (Get-Checkbox '待选测试目录').Toggle()
+        $other = [IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady -and $_.Name.TrimEnd('\') -ne $systemLetter } | Select-Object -First 1
+        if (!$other) { throw 'The scan target check needs a second accessible fixed volume.' }
+        Select-Option '扫描目标盘' $other.Name.TrimEnd('\')
+        $null = Wait-Until { Find-Control '完成扫描后，将显示所选卷内符合规则的清理候选项。' } 'clear old cleanup selection'
+        $scan = Find-Control '深度扫描' ([System.Windows.Automation.ControlType]::Button)
+        $quick = Find-Control '快速扫描' ([System.Windows.Automation.ControlType]::Button)
+        if (!$scan.Current.IsEnabled -or $quick.Current.IsEnabled) { throw 'Use deep scan on a secondary volume.' }
+        Select-Option '扫描目标盘' $systemLetter
+        $null = Wait-Until { Find-Control '完成扫描后，将显示所选卷内符合规则的清理候选项。' } 'no stale selection after switching back'
+        if ((Get-Content -LiteralPath $file -Raw) -ne 'fixture only') { throw 'Switching scan targets changed the fixture.' }
+        Write-Output 'PASS: system volume is the default, secondary volume is selectable, and switching discards stale cleanup selections.'
+        return
+    }
     if ($GeneralPartitionPreview) {
         Invoke-Control '磁盘分区'
         $null = Wait-Until { Find-Control '从未分配空间新建分区' } 'general partition creation controls'
         $null = Wait-Until { Find-Control '更改数据分区盘符' } 'general drive-letter controls'
         $used = @([IO.DriveInfo]::GetDrives() | ForEach-Object Name)
         $empty = 68..90 | ForEach-Object { ([char]$_).ToString() + ':' } | Where-Object { $used -notcontains ($_ + '\') } | Select-Object -First 1
-        if (!$empty) { throw 'The read-only drive-letter test requires an available letter.' }
-        Select-Option '原盘符' 'F:'
-        Select-Option '目标盘符' $empty
-        Invoke-Control '预览更改盘符'
-        $null = Wait-Until { Find-Control '更改盘符需要确认卷未加密且没有分页文件。' } 'protect live paging drive'
-        if (Find-Control '确认更改盘符' ([System.Windows.Automation.ControlType]::Button)) { throw 'A protected data partition has an apply button.' }
-        Write-Output 'PASS: general partition controls appear independently of the F-to-C preview; drive-letter preview protects the live paging volume.'
+        $pagingPartition = Find-PagingDataPartition (Read-Partitions) (Read-PagingVolumes)
+        if ($empty -and $pagingPartition) {
+            Select-Option '原盘符' "$($pagingPartition.DriveLetter):"
+            Select-Option '目标盘符' $empty
+            Invoke-Control '预览更改盘符'
+            $null = Wait-Until { Find-Control '更改盘符需要确认卷未加密且没有分页文件。' } 'protect live paging drive'
+            if (Find-Control '确认更改盘符' ([System.Windows.Automation.ControlType]::Button)) { throw 'A protected data partition has an apply button.' }
+            Write-Output 'PASS: drive-letter preview protects the live paging volume.'
+        }
+        Write-Output 'PASS: general partition controls appear independently of the transfer preview.'
         return
     }
     if ($Win32PreviewFixture) {
@@ -130,30 +215,41 @@ try {
     if ($NativePreview) {
         Invoke-Control '磁盘分区'
         $null = Wait-Until { Find-Control '调整单个分区' } 'partition adjustment UI'
-        Select-Option '要调整的盘符' 'C:'
-        Select-Option '调整方式' '扩展'
-        Invoke-Control '核对调整方案'
-        $null = Wait-Until {
-            $texts = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-            $texts | Where-Object { $_.Current.Name.StartsWith('扩展空间必须在该分区右侧紧邻。') } | Select-Object -First 1
-        } 'noncontiguous space blocked'
-        if (Find-Control '确认扩展') { throw 'An invalid layout offers a resize confirmation.' }
-        Select-Option '要调整的盘符' 'F:'
-        Select-Option '调整方式' '压缩'
-        Invoke-Control '核对调整方案'
-        $null = Wait-Until {
-            $texts = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-            $texts | Where-Object { $_.Current.Name.Contains('分页文件 存在') } | Select-Object -First 1
-        } 'active page file on F'
-        if (Find-Control '确认压缩') { throw 'A volume with an active page file offers a shrink confirmation.' }
+        $parts = @(Read-Partitions)
+        $systemPart = $parts | Where-Object { "$($_.DriveLetter):" -eq $systemLetter } | Select-Object -First 1
+        if ($systemPart -and ($parts | Where-Object { $_.DiskNumber -eq $systemPart.DiskNumber -and $_.Offset -eq ($systemPart.Offset + $systemPart.Size) })) {
+            Select-Option '要调整的盘符' $systemLetter
+            Select-Option '调整方式' '扩展'
+            Invoke-Control '核对调整方案'
+            $null = Wait-Until {
+                $texts = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+                $texts | Where-Object { $_.Current.Name.StartsWith('扩展空间必须在该分区右侧紧邻。') } | Select-Object -First 1
+            } 'noncontiguous space blocked'
+            if (Find-Control '确认扩展') { throw 'An invalid layout offers a resize confirmation.' }
+        }
+        $pagingPartition = Find-PagingDataPartition $parts (Read-PagingVolumes)
+        if ($pagingPartition) {
+            Select-Option '要调整的盘符' "$($pagingPartition.DriveLetter):"
+            Select-Option '调整方式' '压缩'
+            Invoke-Control '核对调整方案'
+            $null = Wait-Until {
+                $texts = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+                $texts | Where-Object { $_.Current.Name.Contains('分页文件 存在') } | Select-Object -First 1
+            } 'active page file on selected data partition'
+            if (Find-Control '确认压缩') { throw 'A volume with an active page file offers a shrink confirmation.' }
+        }
         Invoke-Control '软件迁移'
         Invoke-Control '读取商店应用'
         $null = Wait-Until { Find-Control '商店应用' ([System.Windows.Automation.ControlType]::ComboBox) } 'Windows Store inventory'
+        $targets = @(Get-AppxVolume | Where-Object { -not $_.IsOffline -and $_.PackageStorePath })
+        $target = $null
         $localApp = Get-AppxPackage -PackageTypeFilter Main | Where-Object {
-            -not $_.NonRemovable -and $_.SignatureKind -eq 'Store' -and $_.InstallLocation -like 'C:\*'
+            if ($_.NonRemovable -or $_.SignatureKind -ne 'Store' -or !$_.InstallLocation) { return $false }
+            $sourceRoot = [IO.Path]::GetPathRoot($_.InstallLocation)
+            @($targets | Where-Object { [IO.Path]::GetPathRoot($_.PackageStorePath) -ne $sourceRoot }).Count -ne 0
         } | Sort-Object Name | Select-Object -First 1
-        $target = Get-AppxVolume | Where-Object { -not $_.IsOffline -and $_.PackageStorePath -like 'D:\*' } | Select-Object -First 1
-        if (!$localApp -or !$target) { throw 'This live test requires a Store app on C: and a registered application volume on D:.' }
+        if (!$localApp) { Write-Output 'PASS: read-only partition and Store inventory checks; no cross-volume Store candidate available.'; return }
+        $target = $targets | Where-Object { [IO.Path]::GetPathRoot($_.PackageStorePath) -ne [IO.Path]::GetPathRoot($localApp.InstallLocation) } | Select-Object -First 1
         Select-Option '商店应用' $localApp.Name
         Select-Option '目标应用卷' $target.PackageStorePath
         Invoke-Control '预览应用迁移'
@@ -189,7 +285,7 @@ try {
             Move-Item -LiteralPath $replace -Destination (Join-Path $root 'previewed-cache-block.dat')
             $null = Write-TestCacheBlock $dir 2
             Invoke-Control '确认清理'
-            $null = Wait-Until { Find-Control 'C 盘实际可用空间变化' } 'cache cleanup result'
+            $null = Wait-Until { Find-Control "${systemName}实际可用空间变化" } 'cache cleanup result'
             if ((Test-Path -LiteralPath $remove) -or -not (Test-Path -LiteralPath $keep) -or
                 -not (Test-Path -LiteralPath $replace) -or -not (Test-Path -LiteralPath $unknown)) {
                 throw 'Cache confirmation deleted a file outside the still-checked and unchanged set.'
@@ -197,24 +293,43 @@ try {
             Write-Output 'PASS: native cache confirmation deletes only explicitly checked and still-identical Cache_Data fixture files.'
         } else {
             Invoke-Control '返回选择'
-            Write-Output 'PASS: released EXE shows an unchecked pure-cache category after a live C: scan and can preview recognized files without deleting them.'
+            Write-Output 'PASS: released EXE shows an unchecked pure-cache category after scanning the system volume and previews recognized files without deleting them.'
         }
         return
     }
     if ($PartitionPreview) {
         Invoke-Control '磁盘分区'
-        $null = Wait-Until { Find-Control 'C 盘容量  200.0 GiB → 230.0 GiB（+30.0 GiB）' } 'default F-to-C preview'
-        $null = Wait-Until { Find-Control '目标布局（移动或重建 F 盘后）' } 'target preview geometry'
-        $null = Wait-Until { Find-Control '橙色空间在 F 盘右侧。只压缩 F 盘，C 盘增加 0 GiB。' } 'native shrink limitation'
-        $null = Wait-Until { Find-Control 'F 盘上有正在使用的 Windows 分页文件，实际调整前需要处理。' } 'active F page file'
-        $null = Wait-Until { Find-Control '若把同样大小的分页文件（24.0 GiB）移到 C 盘，C 盘预计可用空间比现在增加 6.0 GiB。' } 'page-file effect on usable space'
-        Set-Field '划出容量 GiB' '20'
-        Invoke-Control '更新预览'
-        $null = Wait-Until { Find-Control 'C 盘容量  200.0 GiB → 220.0 GiB（+20.0 GiB）' } 'updated preview size'
+        $null = Wait-Until { Find-Control "${systemName}扩展条件" } 'system volume extension card'
+        $parts = @(Read-Partitions)
+        $ntfs = @(Get-Volume | Where-Object { $_.DriveLetter -and $_.FileSystem -eq 'NTFS' })
+        $eligible = @($parts | Where-Object { $_.DriveLetter -in $ntfs.DriveLetter -and -not ($_.IsReadOnly -or $_.IsOffline) })
+        $pair = foreach ($receiver in $eligible) {
+            $following = $eligible | Where-Object { $_.DiskNumber -eq $receiver.DiskNumber -and $_.Offset -eq ($receiver.Offset + $receiver.Size) } | Select-Object -First 1
+            if ($following -and ($ntfs | Where-Object { $_.DriveLetter -eq $following.DriveLetter -and $_.SizeRemaining -gt 2GB })) {
+                [pscustomobject]@{Receiver = $receiver; Donor = $following}
+                break
+            }
+        }
+        if (!$pair) { Write-Output 'PASS: only read the live layout; no eligible adjacent pair for the transfer preview.'; return }
+        $receiverName = "$($pair.Receiver.DriveLetter) 盘"
+        $donorName = "$($pair.Donor.DriveLetter) 盘"
+        Select-Option '接收卷' "$($pair.Receiver.DriveLetter):"
+        Select-Option '划出卷' "$($pair.Donor.DriveLetter):"
+        foreach ($size in 1,2) {
+            Set-Field '划出容量 GiB' "$size"
+            Invoke-Control '更新预览'
+            $expected = "${receiverName}容量  $(Format-Size $pair.Receiver.Size) → $(Format-Size ($pair.Receiver.Size + $size * 1GB))（+$(Format-Size ($size * 1GB))）"
+            $null = Wait-Until { Find-Control $expected } 'transfer capacity'
+        }
+        $null = Wait-Until { Find-Control "目标布局（移动或重建 ${donorName}后）" } 'target preview geometry'
+        $null = Wait-Until { Find-Control "橙色空间在 ${donorName}右侧。只压缩 $donorName，${receiverName}增加 0 GiB。" } 'native shrink limitation'
+        if ("$($pair.Donor.DriveLetter):" -in @(Read-PagingVolumes)) {
+            $null = Wait-Until { Find-Control "${donorName}上有正在使用的 Windows 分页文件，实际调整前需要处理。" } 'active donor page file'
+        }
         Set-Field '划出容量 GiB' '0'
         Invoke-Control '更新预览'
         $null = Wait-Until { Find-Control '请输入大于 0 的整 GiB 数。' } 'invalid transfer size'
-        Write-Output 'PASS: live read-only F-to-C preview, 30 and 20 GiB, native limitation, active F page file and input validation.'
+        Write-Output 'PASS: selected volume pair produces a read-only transfer preview with editable size and the native adjacency limit.'
         return
     }
     if ($CleanupFixture -or $DryRunFixture) {
@@ -229,7 +344,7 @@ try {
             [IO.File]::WriteAllBytes($file,[byte[]]::new(65536))
             (Get-Item -LiteralPath $file).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-10)
         }
-        Invoke-Control '扫描 C 盘'
+        Invoke-Control "扫描 $systemName"
         $null = Wait-Until { $button = Find-Control '深度扫描'; if ($button -and $button.Current.IsEnabled) { $button } } 'fixture scan' 60
         Invoke-Control '可清理项'
         if ((Get-Checkbox '不选测试目录').Current.ToggleState -ne 'Off') { throw 'Cleanup categories should start unchecked.' }
@@ -259,7 +374,7 @@ try {
             return
         }
         Invoke-Control '确认清理'
-        $null = Wait-Until { Find-Control 'C 盘实际可用空间变化' } 'cleanup result'
+        $null = Wait-Until { Find-Control "${systemName}实际可用空间变化" } 'cleanup result'
         if (Test-Path -LiteralPath $remove) { throw 'The approved file was not deleted.' }
         foreach ($file in $keep,$outside,$late) {
             if (-not (Test-Path -LiteralPath $file)) { throw 'An unselected or newly added file was removed.' }
@@ -269,7 +384,7 @@ try {
     }
     if ($Expansion) {
         Invoke-Control '磁盘分区'
-        $null = Wait-Until { Find-Control 'C 盘扩展条件' } 'real partition layout'
+        $null = Wait-Until { Find-Control "${systemName}扩展条件" } 'real partition layout'
         $null = Wait-Until { Find-Control '打开磁盘管理' } 'system disk management entry'
         $advice = @('当前无法直接扩展','Windows 查询支持扩展','需要在磁盘管理中确认') | Where-Object { Find-Control $_ }
         if (-not $advice) { throw 'No read-only extension advice.' }
@@ -294,7 +409,7 @@ try {
         Write-Output ('PASS: read-only live partition layout and extension advice ({0}), native migration preview, verified copy, and preserved original.' -f ($advice -join ', '))
         return
     }
-    Invoke-Control '扫描 C 盘'
+    Invoke-Control "扫描 $systemName"
     $null = Wait-Until { $button = Find-Control '深度扫描'; if ($button -and $button.Current.IsEnabled) { $button } } 'quick scan completion' 60
     Invoke-Control '可清理项'
     if (Find-Control '用户临时文件' ([System.Windows.Automation.ControlType]::CheckBox)) {
@@ -319,7 +434,7 @@ try {
     $snapshot = Get-Content -LiteralPath $first.FullName -Raw -Encoding utf8 | ConvertFrom-Json
     if (-not $snapshot.Windows -or -not $snapshot.Build -or -not $snapshot.Cpu -or $snapshot.MemoryBytes -le 0) { throw 'Missing live OS/hardware values.' }
     if (-not $snapshot.Volumes -or -not $snapshot.Disks -or -not $snapshot.Apps) { throw 'Missing live inventory data.' }
-    if (-not ($snapshot.Disks.Partitions.Letters -contains 'C:')) { throw 'No physical partition linked to C:.' }
+    if (-not ($snapshot.Disks.Partitions.Letters -split ', ' -contains $systemLetter)) { throw 'No physical partition records the system drive.' }
     $nativePartitions = @(Get-CimInstance -Namespace 'root/Microsoft/Windows/Storage' -ClassName MSFT_Partition)
     if ($nativePartitions.Count -gt 0) {
         if (-not $snapshot.DiskLayoutComplete) { throw 'Windows Storage was available but the snapshot used the compatibility layout.' }

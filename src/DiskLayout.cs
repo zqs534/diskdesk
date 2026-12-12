@@ -28,6 +28,7 @@ namespace DiskDesk
         public int Number;
         public string Letter;
         public string Letters;
+        public string[] AccessPaths = new string[0];
         public string Type;
         public long Offset;
         public long Bytes;
@@ -37,6 +38,12 @@ namespace DiskDesk
         public string Identity;
         public bool Boot, System, Hidden, BasicData, Stable;
         public string Label { get { return String.IsNullOrEmpty(Letter) ? Type : Letter; } }
+
+        public bool HasDrive(string root)
+        {
+            return root != null && (String.Equals(DiskLayout.DriveRoot(Letter), root, StringComparison.OrdinalIgnoreCase) ||
+                AccessPaths.Any(path => String.Equals(DiskLayout.DriveRoot(path), root, StringComparison.OrdinalIgnoreCase)));
+        }
     }
 
     internal sealed class LayoutSegment
@@ -61,11 +68,34 @@ namespace DiskDesk
         public readonly List<LayoutDisk> Disks = new List<LayoutDisk>();
         public readonly List<VolumeInfo> Volumes = new List<VolumeInfo>();
         public readonly List<string> Notes = new List<string>();
-        public ExtensionAdvice CDrive;
-        public long? FMinimumBytes;
-        public bool? FPageFile;
-        public long? FPageFileBytes;
+        public ExtensionAdvice SystemExtension;
         public DateTime ReadAt;
+
+        public VolumeInfo Volume(string drive)
+        {
+            var root = DiskLayout.DriveRoot(drive);
+            return Volumes.FirstOrDefault(volume => String.Equals(volume.Root, root, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    internal sealed class PagingStatus
+    {
+        public bool? Active, Configured;
+        public long? Allocated;
+        public bool? Present
+        {
+            get
+            {
+                if (Active == true || Configured == true) return true;
+                return Active == false && Configured == false ? (bool?)false : null;
+            }
+        }
+    }
+
+    internal sealed class PartitionMeasurements
+    {
+        public long? Minimum, Maximum;
+        public PagingStatus Paging = new PagingStatus();
     }
 
     internal static partial class DiskLayout
@@ -81,6 +111,30 @@ namespace DiskDesk
             { "5808c8aa-7e8f-42e0-85d2-e1e90434cfb3", "动态磁盘元数据" },
             { "af9b60a0-1431-4f62-bc68-3311714a69ad", "动态磁盘数据" }
         };
+
+        public static string DriveRoot(string value)
+        {
+            if (String.IsNullOrWhiteSpace(value)) return null;
+            value = value.Trim().Replace('/', '\\');
+            if ((value.Length != 2 && value.Length != 3) || value[1] != ':' || (value.Length == 3 && value[2] != '\\'))
+                return null;
+            char letter = Char.ToUpperInvariant(value[0]);
+            return letter >= 'A' && letter <= 'Z' ? letter + @":\" : null;
+        }
+
+        public static string SystemDriveRoot(string value) { return DriveRoot(value) ?? @"C:\"; }
+
+        public static string DriveName(string drive) { return drive.TrimEnd('\\', ':') + " 盘"; }
+
+        public static bool FindPartition(IEnumerable<LayoutDisk> disks, string drive, out LayoutDisk disk, out LayoutPartition partition)
+        {
+            var root = DriveRoot(drive);
+            var matches = disks.SelectMany(item => item.Partitions.Where(part => part.HasDrive(root))
+                .Select(part => new { Disk = item, Partition = part })).Take(2).ToArray();
+            disk = matches.Length == 1 ? matches[0].Disk : null;
+            partition = matches.Length == 1 ? matches[0].Partition : null;
+            return partition != null;
+        }
 
         public static List<LayoutDisk> ReadDisks(CancellationToken token)
         {
@@ -117,6 +171,7 @@ namespace DiskDesk
                 var part = new LayoutPartition
                 {
                     Number = Int(row, "PartitionNumber"), Letter = letters.FirstOrDefault(),
+                    AccessPaths = paths,
                     Letters = String.Join(", ", letters.Distinct(StringComparer.OrdinalIgnoreCase)),
                     Identity = Convert.ToString(row["Guid"]), BasicData = gpt.Equals("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", StringComparison.OrdinalIgnoreCase),
                     Boot = Bool(row, "IsBoot"), System = Bool(row, "IsSystem"), Hidden = Bool(row, "IsHidden"),
@@ -131,78 +186,99 @@ namespace DiskDesk
             return disks;
         }
 
-        public static LayoutView Read(CancellationToken token)
+        public static LayoutView Read(string systemDrive, CancellationToken token)
         {
             var view = new LayoutView();
-            var scope = new ManagementScope(Namespace);
             view.Volumes.AddRange(Inventory.Volumes());
             view.Disks.AddRange(ReadDisks(token));
-            var cDisk = view.Disks.FirstOrDefault(disk => disk.Partitions.Any(part => part.Letter == "C:"));
-            var cPart = cDisk == null ? null : cDisk.Partitions.First(part => part.Letter == "C:");
-            var cVolume = view.Volumes.FirstOrDefault(volume => volume.Root.Equals(@"C:\", StringComparison.OrdinalIgnoreCase));
-            var format = cVolume == null ? null : cVolume.Format;
-            var advice = Assess(cDisk, cPart, format, null);
-            if (cPart != null && advice.State == ExtensionState.Unknown && Adjacent(cDisk, cPart) >= MinimumGap)
+            LayoutDisk disk;
+            LayoutPartition part;
+            FindPartition(view.Disks, systemDrive, out disk, out part);
+            var volume = view.Volume(systemDrive);
+            var format = volume == null ? null : volume.Format;
+            var advice = Assess(disk, part, format, null);
+            if (part != null && advice.State == ExtensionState.Unknown && Adjacent(disk, part) >= MinimumGap)
             {
-                var supported = SupportedSizes(scope, cDisk, cPart, token).Item2;
-                if (!supported.HasValue) view.Notes.Add("Windows 未返回 C 盘可扩展上限。可在系统磁盘管理中进一步核对。");
-                advice = Assess(cDisk, cPart, format, supported);
+                var supported = ReadSupportedSizes(disk, part, token).Maximum;
+                if (!supported.HasValue) view.Notes.Add("Windows 未返回 " + DriveName(systemDrive) + "可扩展上限。可在系统磁盘管理中进一步核对。");
+                advice = Assess(disk, part, format, supported);
             }
-            view.CDrive = advice;
-            var fPart = cDisk == null ? null : cDisk.Partitions.FirstOrDefault(part => part.Letter == "F:");
-            if (fPart != null)
-            {
-                view.FMinimumBytes = SupportedSizes(scope, cDisk, fPart, token).Item1;
-                ReadFPageFile(view, token);
-            }
+            view.SystemExtension = advice;
             view.ReadAt = DateTime.Now;
             return view;
         }
 
-        private static Tuple<long?, long?> SupportedSizes(ManagementScope scope, LayoutDisk disk, LayoutPartition partition, CancellationToken token)
+        public static PartitionMeasurements ReadMeasurements(LayoutDisk disk, LayoutPartition partition, CancellationToken token)
         {
-            long? minimum = null, maximum = null;
+            var result = ReadSupportedSizes(disk, partition, token);
+            var paths = partition.AccessPaths.Concat(new[] { DriveRoot(partition.Letter) }).Where(path => !String.IsNullOrWhiteSpace(path));
+            result.Paging = ReadPaging(paths.ToArray(), token);
+            return result;
+        }
+
+        private static PartitionMeasurements ReadSupportedSizes(LayoutDisk disk, LayoutPartition partition, CancellationToken token)
+        {
+            var result = new PartitionMeasurements();
             try
             {
-                ReadRows(scope, "SELECT * FROM MSFT_Partition WHERE DiskNumber=" + disk.Number.ToString(CultureInfo.InvariantCulture)
+                ReadRows(new ManagementScope(Namespace), "SELECT * FROM MSFT_Partition WHERE DiskNumber=" + disk.Number.ToString(CultureInfo.InvariantCulture)
                     + " AND PartitionNumber=" + partition.Number.ToString(CultureInfo.InvariantCulture), token, row =>
                 {
                     var instance = (ManagementObject)row;
                     using (var size = instance.InvokeMethod("GetSupportedSize", null, new InvokeMethodOptions(null, TimeSpan.FromSeconds(8))))
                     {
                         if (size == null || Int(size, "ReturnValue") != 0) return;
-                        if (size["SizeMin"] != null) minimum = Long(size, "SizeMin");
-                        if (size["SizeMax"] != null) maximum = Long(size, "SizeMax");
+                        if (size["SizeMin"] != null) result.Minimum = Long(size, "SizeMin");
+                        if (size["SizeMax"] != null) result.Maximum = Long(size, "SizeMax");
                     }
                 });
             }
             catch (ManagementException) { }
             catch (UnauthorizedAccessException) { }
             catch (COMException) { }
-            return Tuple.Create(minimum, maximum);
+            return result;
         }
 
-        private static void ReadFPageFile(LayoutView view, CancellationToken token)
+        internal static bool PageFileOnVolume(string name, IEnumerable<string> paths)
         {
-            bool found = false;
-            long? allocated = 0;
+            return !String.IsNullOrEmpty(name) && paths.Any(path => name.StartsWith(path.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static PagingStatus ReadPaging(string[] paths, CancellationToken token)
+        {
+            var paging = new PagingStatus();
+            if (paths.Length == 0) return paging;
+            var scope = new ManagementScope(@"\\.\root\cimv2");
             try
             {
-                ReadRows(new ManagementScope(@"\\.\root\cimv2"), "SELECT Name,AllocatedBaseSize FROM Win32_PageFileUsage", token, row =>
+                bool found = false;
+                long? allocated = 0;
+                ReadRows(scope, "SELECT Name,AllocatedBaseSize FROM Win32_PageFileUsage", token, row =>
                 {
-                    var name = Convert.ToString(row["Name"]);
-                    if (!name.StartsWith(@"F:\", StringComparison.OrdinalIgnoreCase)) return;
+                    if (!PageFileOnVolume(Convert.ToString(row["Name"]), paths)) return;
                     found = true;
                     var size = Long(row, "AllocatedBaseSize");
                     if (size <= 0) allocated = null;
                     else allocated += size * 1024L * 1024;
                 });
-                view.FPageFile = found;
-                view.FPageFileBytes = allocated;
+                paging.Active = found;
+                paging.Allocated = allocated;
             }
             catch (ManagementException) { }
             catch (UnauthorizedAccessException) { }
             catch (COMException) { }
+            if (paging.Active == true) return paging;
+            try
+            {
+                bool configured = false;
+                ReadRows(scope, "SELECT Name FROM Win32_PageFileSetting", token,
+                    row => configured |= PageFileOnVolume(Convert.ToString(row["Name"]), paths));
+                paging.Configured = configured;
+            }
+            catch (ManagementException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (COMException) { }
+            return paging;
         }
 
         public static List<LayoutSegment> Segments(LayoutDisk disk)
@@ -226,8 +302,8 @@ namespace DiskDesk
         public static ExtensionAdvice Assess(LayoutDisk disk, LayoutPartition partition, string format, long? maximum)
         {
             if (disk == null || partition == null)
-                return Advice(ExtensionState.Unknown, "Windows 未返回 C 盘与物理分区的对应关系。");
-            var found = "C: 位于磁盘 " + disk.Number + "。";
+                return Advice(ExtensionState.Unknown, "Windows 未返回所选卷与物理分区的对应关系。");
+            var found = partition.Label + " 位于磁盘 " + disk.Number + "。";
             if (disk.Offline || disk.ReadOnly || partition.Offline || partition.ReadOnly)
                 return Advice(ExtensionState.Blocked, found + " 磁盘或分区处于脱机或只读状态。");
             if (!String.IsNullOrWhiteSpace(format) && !format.Equals("NTFS", StringComparison.OrdinalIgnoreCase) && !format.Equals("ReFS", StringComparison.OrdinalIgnoreCase))

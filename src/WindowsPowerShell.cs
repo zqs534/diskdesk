@@ -1,31 +1,18 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 
 namespace DiskDesk
 {
     internal static class WindowsPowerShell
     {
-        public static string Value(string value)
+        public static string Run(string script, int? timeoutMilliseconds = null, IReadOnlyDictionary<string, string> parameters = null)
         {
-            return "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" +
-                Convert.ToBase64String(Encoding.UTF8.GetBytes(value)) + "'))";
-        }
-
-        public static string Run(string script, int? timeoutMilliseconds = null)
-        {
-            const string setup = "$ErrorActionPreference = 'Stop'\n$WarningPreference = 'SilentlyContinue'\n" +
-                "$ProgressPreference = 'SilentlyContinue'\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n";
-            var shell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-            var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(setup + script));
-            var start = new ProcessStartInfo(shell, "-NoLogo -NoProfile -NonInteractive -EncodedCommand " + encoded)
-            {
-                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8, WorkingDirectory = Environment.SystemDirectory
-            };
-            using (var process = Process.Start(start))
+            using (var process = Process.Start(Prepare(script, parameters)))
             {
                 Task<string> output = process.StandardOutput.ReadToEndAsync();
                 Task<string> error = process.StandardError.ReadToEndAsync();
@@ -43,6 +30,38 @@ namespace DiskDesk
                 }
                 return output.Result.Trim();
             }
+        }
+
+        internal static ProcessStartInfo Prepare(string script, IReadOnlyDictionary<string, string> parameters)
+        {
+            const string setup = "$ErrorActionPreference = 'Stop'\n$WarningPreference = 'SilentlyContinue'\n" +
+                "$ProgressPreference = 'SilentlyContinue'\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n" +
+                "$env:PSModulePath = Join-Path $PSHOME 'Modules'\n";
+            var shell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+            var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(setup + script));
+            var start = new ProcessStartInfo(shell, "-NoLogo -NoProfile -NonInteractive -EncodedCommand " + encoded)
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8, WorkingDirectory = Environment.SystemDirectory
+            };
+            var inherited = new List<string>();
+            start.EnvironmentVariables["PSModulePath"] = Path.Combine(Path.GetDirectoryName(shell), "Modules");
+            foreach (string key in start.EnvironmentVariables.Keys)
+                if (key.StartsWith("DISKDESK_", StringComparison.OrdinalIgnoreCase)) inherited.Add(key);
+            foreach (var key in inherited) start.EnvironmentVariables.Remove(key);
+            if (parameters != null)
+            {
+                foreach (var parameter in parameters)
+                {
+                    if (!Regex.IsMatch(parameter.Key, @"\ADISKDESK_[A-Z][A-Z0-9_]{0,47}\z", RegexOptions.CultureInvariant) ||
+                        parameter.Value == null || parameter.Value.Length > 1024)
+                        throw new ArgumentException("无效的 Windows 命令参数。");
+                    foreach (var character in parameter.Value)
+                        if (Char.IsControl(character)) throw new ArgumentException("Windows 命令参数包含控制字符。");
+                    start.EnvironmentVariables.Add(parameter.Key, parameter.Value);
+                }
+            }
+            return start;
         }
     }
 }

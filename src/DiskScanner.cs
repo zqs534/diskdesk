@@ -102,14 +102,14 @@ namespace DiskDesk
             return result;
         }
 
-        public string[] QuickFolders(string root)
+        public string[] QuickFolders()
         {
             return new[]
             {
                 Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                Path.Combine(root, "Program Files"),
-                Path.Combine(root, "Program Files (x86)"),
-                Path.Combine(root, "ProgramData")
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)
             };
         }
 
@@ -128,7 +128,7 @@ namespace DiskDesk
             var measurement = new CandidateMeasurement();
             if (!IsWithin(root, path))
             {
-                measurement.Note = "目录位于 C 盘扫描范围之外。";
+                measurement.Note = "目录位于所选卷的扫描范围之外。";
                 return measurement;
             }
             if (!Reachable(path, scan, true))

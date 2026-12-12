@@ -25,6 +25,14 @@ namespace DiskDesk
         public readonly long Offset, OriginalBytes, TargetBytes;
         public bool Extend { get { return TargetBytes > OriginalBytes; } }
 
+        public string Describe()
+        {
+            return String.Format(CultureInfo.InvariantCulture,
+                "磁盘 {0}  {1}\n设备 {2}\n分区 {3}  {4}  {5}\n起始偏移 {6} 字节\n当前容量 {7} 字节 → 目标容量 {8} 字节\n"
+                + "MSFT_Partition.Resize(Size = {8})",
+                DiskNumber, DiskId, DevicePath, PartitionNumber, PartitionId, Letter, Offset, OriginalBytes, TargetBytes);
+        }
+
         private PartitionResizePlan(PartitionResizeState state, long target)
         {
             Letter = state.Letter;
@@ -56,7 +64,12 @@ namespace DiskDesk
             long available = extend ? state.Maximum.Value - state.Bytes : state.Bytes - state.Minimum.Value;
             if (amount > available)
                 throw new InvalidOperationException("超出 Windows 当前允许的调整量 " + Units.Size(available) + "。");
-            return new PartitionResizePlan(state, extend ? state.Bytes + amount : state.Bytes - amount);
+            var target = extend ? state.Bytes + amount : state.Bytes - amount;
+            PartitionInput.Disk(state.DiskNumber, state.DiskId, state.DevicePath);
+            PartitionInput.Partition(state.PartitionNumber, state.PartitionId, state.Letter);
+            PartitionInput.Range(state.Offset, state.Bytes);
+            PartitionInput.Range(state.Offset, target);
+            return new PartitionResizePlan(state, target);
         }
 
         public void Verify(PartitionResizeState state)
@@ -85,14 +98,14 @@ namespace DiskDesk
         public static PartitionResizeState ReadResizeState(string letter, CancellationToken token)
         {
             var disks = ReadDisks(token);
-            var disksWithLetter = disks.Where(candidate => candidate.Partitions.Any(item => PartitionResizePlan.Same(item.Letter, letter))).ToArray();
-            if (disksWithLetter.Length != 1) throw new InvalidOperationException("无法唯一定位该盘符。");
-            var disk = disksWithLetter[0];
-            var part = disk.Partitions.Single(candidate => PartitionResizePlan.Same(candidate.Letter, letter));
-            var volume = Inventory.Volumes().FirstOrDefault(item => PartitionResizePlan.Same(item.Root, letter + "\\"));
+            LayoutDisk disk;
+            LayoutPartition part;
+            if (!FindPartition(disks, letter, out disk, out part)) throw new InvalidOperationException("无法唯一定位该盘符。");
+            var root = DriveRoot(letter);
+            var volume = Inventory.Volumes().FirstOrDefault(item => PartitionResizePlan.Same(item.Root, root));
             var state = new PartitionResizeState
             {
-                Letter = letter, DiskNumber = disk.Number, PartitionNumber = part.Number, DiskId = disk.Identity,
+                Letter = root.TrimEnd('\\'), DiskNumber = disk.Number, PartitionNumber = part.Number, DiskId = disk.Identity,
                 PartitionId = part.Identity, DevicePath = disk.DevicePath, Offset = part.Offset, Bytes = part.Bytes, Boot = part.Boot,
                 AdjacentBytes = Adjacent(disk, part),
                 Eligible = disk.Style == 2 && !disk.Clustered && part.BasicData && part.Stable && !part.Hidden && !part.System &&
@@ -100,11 +113,11 @@ namespace DiskDesk
                     && volume != null && PartitionResizePlan.Same(volume.Format, "NTFS")
             };
             if (!state.Eligible) return state;
-            var bounds = SupportedSizes(new ManagementScope(Namespace), disk, part, token);
-            state.Minimum = bounds.Item1;
-            state.Maximum = bounds.Item2;
-            state.Unencrypted = ReadUnencrypted(letter, token);
-            state.HasPaging = ReadPagingForResize(letter, token);
+            var measurements = ReadMeasurements(disk, part, token);
+            state.Minimum = measurements.Minimum;
+            state.Maximum = measurements.Maximum;
+            state.Unencrypted = ReadUnencrypted(state.Letter, token);
+            state.HasPaging = measurements.Paging.Present;
             return state;
         }
 
@@ -168,22 +181,5 @@ namespace DiskDesk
             return unencrypted;
         }
 
-        private static bool? ReadPagingForResize(string letter, CancellationToken token)
-        {
-            bool found = false;
-            string root = letter + "\\";
-            try
-            {
-                var scope = new ManagementScope(@"\\.\root\cimv2");
-                Action<ManagementBaseObject> check = row => found |= Convert.ToString(row["Name"]).StartsWith(root, StringComparison.OrdinalIgnoreCase);
-                ReadRows(scope, "SELECT Name FROM Win32_PageFileUsage", token, check);
-                if (found) return true;
-                ReadRows(scope, "SELECT Name FROM Win32_PageFileSetting", token, check);
-            }
-            catch (ManagementException) { return null; }
-            catch (UnauthorizedAccessException) { return null; }
-            catch (COMException) { return null; }
-            return found;
-        }
     }
 }

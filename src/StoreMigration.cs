@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace DiskDesk
 {
@@ -48,6 +50,7 @@ namespace DiskDesk
             if (app == null || target == null || String.IsNullOrWhiteSpace(app.FullName) ||
                 String.IsNullOrWhiteSpace(app.Location) || String.IsNullOrWhiteSpace(target.Id) || String.IsNullOrWhiteSpace(target.Store))
                 throw new InvalidOperationException("请选择应用和 Windows 已注册的目标卷。");
+            StoreMigration.Validate(app.FullName, app.Location, target.Id, target.Store);
             if (String.Equals(Path.GetPathRoot(app.Location), Path.GetPathRoot(target.Store), StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("请选择不同于当前安装位置的目标卷。");
             return new StoreMovePlan(app, target);
@@ -56,6 +59,30 @@ namespace DiskDesk
 
     internal static class StoreMigration
     {
+        private static readonly Regex PackageName = new Regex(
+            @"\A[A-Za-z0-9.-]{1,50}_(?:[0-9]{1,5}\.){3}[0-9]{1,5}_(?:x86|x64|arm|arm64|neutral|x86a64)_[A-Za-z0-9.~\-]{0,30}_[a-z0-9]{13}\z",
+            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+        private static readonly Regex VolumeId = new Regex(
+            @"\A(?:\\\\\?\\Volume)?\{[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\}\\?\z",
+            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+        internal static void Validate(string package, string source, string volume, string store)
+        {
+            if (!PackageName.IsMatch(package) || !VolumeId.IsMatch(volume) || !LocalDirectoryPath(source) || !LocalDirectoryPath(store))
+                throw new InvalidOperationException("应用标识、目标卷标识或安装路径不符合 Windows 应用管理要求。");
+        }
+
+        private static bool LocalDirectoryPath(string path)
+        {
+            if (path.Length < 4 || path.Length > 1024 || DiskLayout.DriveRoot(path.Substring(0, 3)) == null ||
+                path[2] != '\\' || path.Substring(3).IndexOfAny(new[] { ':', '<', '>', '"', '|', '?', '*', '/' }) >= 0) return false;
+            foreach (char character in path) if (Char.IsControl(character)) return false;
+            try { return Path.GetFullPath(path).TrimEnd('\\').Equals(path.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase); }
+            catch (ArgumentException) { return false; }
+            catch (NotSupportedException) { return false; }
+            catch (PathTooLongException) { return false; }
+        }
+
         private const string Setup = @"
 Import-Module (Join-Path $PSHOME 'Modules\Appx\Appx.psd1')
 function Get-MoveCandidates {
@@ -84,8 +111,12 @@ $result | ConvertTo-Json -Depth 4 -Compress
 
         public static string Move(StoreMovePlan plan)
         {
-            return WindowsPowerShell.Run(Setup + "$full = " + WindowsPowerShell.Value(plan.FullName) + "\n$source = " + WindowsPowerShell.Value(plan.OriginalLocation)
-                + "\n$volumeId = " + WindowsPowerShell.Value(plan.TargetId) + "\n$store = " + WindowsPowerShell.Value(plan.TargetStore) + @"
+            Validate(plan.FullName, plan.OriginalLocation, plan.TargetId, plan.TargetStore);
+            return WindowsPowerShell.Run(Setup + @"
+$full = $env:DISKDESK_PACKAGE
+$source = $env:DISKDESK_SOURCE
+$volumeId = $env:DISKDESK_STORE_VOLUME
+$store = $env:DISKDESK_STORE_PATH
 $app = @(Get-MoveCandidates | Where-Object { $_.PackageFullName -eq $full -and $_.InstallLocation -eq $source })
 $volume = @(Get-AppxVolume | Where-Object { -not $_.IsOffline -and $_.Name -eq $volumeId -and $_.PackageStorePath -eq $store })
 if ($app.Count -ne 1 -or $volume.Count -ne 1 -or [IO.Path]::GetPathRoot($source) -eq [IO.Path]::GetPathRoot($store)) {
@@ -97,7 +128,11 @@ if ($current.Count -ne 1 -or -not $current[0].InstallLocation -or [IO.Path]::Get
     throw 'Windows 未返回可复核的目标位置，请重新读取应用清单。'
 }
 $current[0].InstallLocation
-");
+", parameters: new Dictionary<string, string>
+            {
+                { "DISKDESK_PACKAGE", plan.FullName }, { "DISKDESK_SOURCE", plan.OriginalLocation },
+                { "DISKDESK_STORE_VOLUME", plan.TargetId }, { "DISKDESK_STORE_PATH", plan.TargetStore }
+            });
         }
     }
 }

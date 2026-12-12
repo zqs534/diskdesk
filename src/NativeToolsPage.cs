@@ -26,8 +26,8 @@ namespace DiskDesk
         private Border ResizeCard()
         {
             var panel = new StackPanel();
-            panel.Children.Add(Text("调整单个分区", 17, Ink, true));
-            LabelIn(panel, "选择盘符和调整量，先读取 Windows 的容量范围。压缩产生的空间位于该分区右侧。", 13, Muted, new Thickness(0, 5, 0, 8));
+            panel.Children.Add(ui.Text("调整单个分区", 17, ui.Ink, true));
+            ui.LabelIn(panel, "选择盘符和调整量，先读取 Windows 的容量范围。压缩产生的空间位于该分区右侧。", 13, ui.Muted, new Thickness(0, 5, 0, 8));
             bool idle = NativeIdle && layoutOperation == null;
             var drives = new ComboBox
             {
@@ -41,26 +41,25 @@ namespace DiskDesk
             AutomationProperties.SetName(modes, "调整方式");
             AutomationProperties.SetName(amount, "调整量 GiB");
             var fields = new WrapPanel();
-            fields.Children.Add(WithLabel("要调整的盘符", drives));
-            fields.Children.Add(WithLabel("调整方式", modes));
-            fields.Children.Add(WithLabel("调整量 GiB", amount));
+            fields.Children.Add(ui.WithLabel("要调整的盘符", drives));
+            fields.Children.Add(ui.WithLabel("调整方式", modes));
+            fields.Children.Add(ui.WithLabel("调整量 GiB", amount));
             panel.Children.Add(fields);
-            var actions = Actions();
-            var previewButton = Button("核对调整方案", PreviewResize, primary: true, available: idle && drives.SelectedItem != null);
+            var actions = ui.Actions();
+            var previewButton = ui.Button("核对调整方案", PreviewResize, primary: true, available: idle && drives.SelectedItem != null);
             actions.Children.Add(previewButton);
             bool admin = DiskLayout.IsElevated();
-            if (!admin) actions.Children.Add(Button("以管理员身份启动", StartElevated, available: idle));
+            if (!admin) actions.Children.Add(ui.Button("以管理员身份启动", StartElevated, available: idle));
             panel.Children.Add(actions);
-            if (!admin) LabelIn(panel, "执行分区调整需要以管理员身份启动，在新窗口中重新预览并确认。", 12, Muted, new Thickness(0, 8, 0, 0));
-            var status = Text(resizeStatus ?? "", 13, BlueInk);
+            if (!admin) ui.LabelIn(panel, "执行分区调整需要以管理员身份启动，在新窗口中重新预览并确认。", 12, ui.Muted, new Thickness(0, 8, 0, 0));
+            var status = ui.Text(resizeStatus ?? "", 13, ui.BlueInk);
             status.Margin = new Thickness(0, 7, 0, 0);
             status.Visibility = String.IsNullOrEmpty(resizeStatus) ? Visibility.Collapsed : Visibility.Visible;
             panel.Children.Add(status);
             Button apply = null;
-            if (resizePlan != null && admin)
+            if (resizePlan != null)
             {
-                apply = Button(resizePlan.Extend ? "确认扩展" : "确认压缩", ApplyResize, available: idle);
-                SetDestructiveAppearance(apply);
+                apply = ui.Button(resizePlan.Extend ? "确认扩展" : "确认压缩", ApplyResize, "DangerAction", available: idle);
                 apply.Margin = new Thickness(0, 9, 0, 0);
                 apply.HorizontalAlignment = HorizontalAlignment.Left;
                 panel.Children.Add(apply);
@@ -79,7 +78,7 @@ namespace DiskDesk
             drives.SelectionChanged += (sender, args) => changed();
             modes.SelectionChanged += (sender, args) => changed();
             amount.TextChanged += (sender, args) => changed();
-            return Card(panel);
+            return ui.Card(panel);
         }
 
         private async void PreviewResize()
@@ -124,12 +123,9 @@ namespace DiskDesk
         private async void ApplyResize()
         {
             var plan = resizePlan;
-            if (!NativeIdle || layoutOperation != null || plan == null || !DiskLayout.IsElevated()) return;
+            if (!NativeIdle || layoutOperation != null || plan == null) return;
             var verb = plan.Extend ? "扩展" : "压缩";
-            var message = verb + "磁盘 " + plan.DiskNumber + " 上的 " + plan.Letter + " 分区？\n\n"
-                + "当前 " + Value(plan.OriginalBytes) + "\n目标 " + Value(plan.TargetBytes) + "\n\n请确认已有备份，操作期间保持供电。";
-            if (MessageBox.Show(window, message, "确认" + verb + "分区", MessageBoxButton.YesNo, MessageBoxImage.Warning,
-                MessageBoxResult.No) != MessageBoxResult.Yes) return;
+            if (!ConfirmPartitionCommand("确认" + verb + "分区", "请确认已有备份，操作期间保持供电。", plan.Describe())) return;
             resizePlan = null;
             nativeBusy = nativeApplying = true;
             resizeStatus = "Windows 正在复核并调整 " + plan.Letter + "。";
@@ -150,14 +146,14 @@ namespace DiskDesk
         private Border StoreMigrationCard()
         {
             var panel = new StackPanel();
-            panel.Children.Add(Text("商店应用迁移", 17, Ink, true));
-            LabelIn(panel, "由 Windows 移动支持迁移的商店应用及其应用数据。目标盘须已在 Windows 登记。", 13, Muted, new Thickness(0, 5, 0, 8));
-            var actions = Actions();
+            panel.Children.Add(ui.Text("商店应用迁移", 17, ui.Ink, true));
+            ui.LabelIn(panel, "由 Windows 移动支持迁移的商店应用及其应用数据。目标盘须已在 Windows 登记。", 13, ui.Muted, new Thickness(0, 5, 0, 8));
+            var actions = ui.Actions();
             bool idle = NativeIdle;
-            actions.Children.Add(Button("读取商店应用", ReadStoreApps, primary: storeInventory == null, available: idle));
-            actions.Children.Add(Button("打开 Windows 已安装应用", () => OpenWindowsSettings("ms-settings:appsfeatures"), available: idle));
+            actions.Children.Add(ui.Button("读取商店应用", ReadStoreApps, primary: storeInventory == null, available: idle));
+            actions.Children.Add(ui.Button("打开 Windows 已安装应用", () => OpenWindowsSettings("ms-settings:appsfeatures"), available: idle));
             panel.Children.Add(actions);
-            var status = Text(storeStatus ?? "", 13, BlueInk);
+            var status = ui.Text(storeStatus ?? "", 13, ui.BlueInk);
             status.Margin = new Thickness(0, 7, 0, 0);
             status.Visibility = String.IsNullOrEmpty(storeStatus) ? Visibility.Collapsed : Visibility.Visible;
             panel.Children.Add(status);
@@ -174,17 +170,16 @@ namespace DiskDesk
                 AutomationProperties.SetName(apps, "商店应用");
                 AutomationProperties.SetName(targets, "目标应用卷");
                 var fields = new WrapPanel { Margin = new Thickness(0, 10, 0, 0) };
-                fields.Children.Add(WithLabel("商店应用", apps));
-                fields.Children.Add(WithLabel("目标应用卷", targets));
+                fields.Children.Add(ui.WithLabel("商店应用", apps));
+                fields.Children.Add(ui.WithLabel("目标应用卷", targets));
                 panel.Children.Add(fields);
-                var buttons = Actions();
-                var previewButton = Button("预览应用迁移", PreviewStoreMove, primary: true, available: idle && storeApp != null && storeVolume != null);
+                var buttons = ui.Actions();
+                var previewButton = ui.Button("预览应用迁移", PreviewStoreMove, primary: true, available: idle && storeApp != null && storeVolume != null);
                 buttons.Children.Add(previewButton);
                 Button apply = null;
                 if (storeMove != null)
                 {
-                    apply = Button("确认移动应用", ApplyStoreMove, available: idle);
-                    SetDestructiveAppearance(apply);
+                    apply = ui.Button("确认移动应用", ApplyStoreMove, "DangerAction", available: idle);
                     buttons.Children.Add(apply);
                 }
                 panel.Children.Add(buttons);
@@ -202,8 +197,8 @@ namespace DiskDesk
                 apps.SelectionChanged += (sender, args) => changed();
                 targets.SelectionChanged += (sender, args) => changed();
             }
-            LabelIn(panel, "传统安装程序的迁移或重装位置由软件厂商提供。", 12, Muted, new Thickness(0, 9, 0, 0));
-            return Card(panel);
+            ui.LabelIn(panel, "传统安装程序的迁移或重装位置由软件厂商提供。", 12, ui.Muted, new Thickness(0, 9, 0, 0));
+            return ui.Card(panel);
         }
 
         private async void ReadStoreApps()
@@ -270,9 +265,27 @@ namespace DiskDesk
 
         private void StartElevated()
         {
+            if (!NativeIdle) return;
+            RequestElevation(null);
+        }
+
+        private bool ConfirmPartitionCommand(string title, string description, string summary)
+        {
+            if (DiskLayout.IsElevated()) return ui.ConfirmCommand(title, description, summary, "确认执行");
+            RequestElevation(summary);
+            return false;
+        }
+
+        private void RequestElevation(string preview)
+        {
+            var executable = typeof(Program).Assembly.Location;
+            var summary = "以管理员身份启动\n" + executable + "\n启动动作：打开程序。";
+            if (preview != null) summary += "\n\n本次预览的分区变更\n" + preview;
+            if (!ui.ConfirmCommand("请求管理员权限", "在管理员窗口重新预览并确认后，才会执行分区变更。", summary, "继续请求 UAC"))
+                return;
             try
             {
-                Process.Start(new ProcessStartInfo(typeof(Program).Assembly.Location)
+                Process.Start(new ProcessStartInfo(executable)
                 {
                     UseShellExecute = true, Verb = "runas", WorkingDirectory = Environment.SystemDirectory
                 });
@@ -289,11 +302,5 @@ namespace DiskDesk
             catch (Win32Exception error) { MessageBox.Show(window, error.Message, "无法打开 Windows 设置"); }
         }
 
-        private static void SetDestructiveAppearance(Button button)
-        {
-            button.Background = BrushOf("#A52431");
-            button.BorderBrush = button.Background;
-            button.Foreground = White;
-        }
     }
 }

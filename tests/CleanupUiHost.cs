@@ -26,8 +26,8 @@ internal static class CleanupUiHost
                 new CleanupSource("fixtureA", "待选测试目录", Path.Combine(root, "CandidateA")),
                 new CleanupSource("fixtureB", "不选测试目录", Path.Combine(root, "CandidateB"))
             };
-            var engine = new CleanupEngine(scanner, Path.GetPathRoot(root), sources, false, Path.Combine(root, "FakeLocalAppData"), name => false);
-            new Workspace(window, Path.Combine(root, "data", "snapshots"), scanner, engine, token =>
+            new Workspace(window, Path.Combine(root, "data", "snapshots"), scanner,
+                drive => new CleanupEngine(scanner, drive, sources, false, Path.Combine(root, "FakeLocalAppData"), name => false), token =>
             {
                 token.ThrowIfCancellationRequested();
                 return new[]

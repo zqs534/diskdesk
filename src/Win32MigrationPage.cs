@@ -21,57 +21,57 @@ namespace DiskDesk
         private Border Win32MigrationCard()
         {
             var panel = new StackPanel();
-            panel.Children.Add(Text("Win32 软件迁移预览", 17, Ink, true));
-            LabelIn(panel, "核对安装目录、目标容量和文件内容。这个入口只进行预览与校验。", 13, Muted, new Thickness(0, 5, 0, 0));
-            var actions = Actions();
-            actions.Children.Add(Button("读取 Win32 软件", LoadWin32Apps, primary: win32Apps == null, available: NativeIdle));
+            panel.Children.Add(ui.Text("Win32 软件迁移预览", 17, ui.Ink, true));
+            ui.LabelIn(panel, "核对安装目录、目标容量和文件内容。这个入口只进行预览与校验。", 13, ui.Muted, new Thickness(0, 5, 0, 0));
+            var actions = ui.Actions();
+            actions.Children.Add(ui.Button("读取 Win32 软件", LoadWin32Apps, primary: win32Apps == null, available: NativeIdle));
             if (win32Operation != null)
             {
                 var operation = win32Operation;
-                actions.Children.Add(Button("取消 Win32 检查", () => operation.Cancel()));
+                actions.Children.Add(ui.Button("取消 Win32 检查", () => operation.Cancel()));
             }
             panel.Children.Add(actions);
-            var status = Text(win32Status ?? "", 13, BlueInk, true);
+            var status = ui.Text(win32Status ?? "", 13, ui.BlueInk, true);
             AutomationProperties.SetLiveSetting(status, AutomationLiveSetting.Polite);
             status.Margin = new Thickness(0, 7, 0, 0);
             status.Visibility = String.IsNullOrEmpty(win32Status) ? Visibility.Collapsed : Visibility.Visible;
             panel.Children.Add(status);
-            if (win32Apps == null || win32Apps.Count == 0) return Card(panel);
+            if (win32Apps == null || win32Apps.Count == 0) return ui.Card(panel);
 
             var software = new ComboBox
             {
                 ItemsSource = win32Apps, SelectedItem = selectedWin32App, IsEnabled = NativeIdle,
                 MinHeight = 36, Margin = new Thickness(0, 4, 0, 0)
             };
-            LabelIn(panel, "已安装的 Win32 软件", 13, Ink, new Thickness(0, 9, 0, 0), true);
+            ui.LabelIn(panel, "已安装的 Win32 软件", 13, ui.Ink, new Thickness(0, 9, 0, 0), true);
             AutomationProperties.SetName(software, "已安装的 Win32 软件");
             panel.Children.Add(software);
             if (selectedWin32App == null)
             {
                 software.SelectionChanged += (sender, args) => SelectWin32App(software.SelectedItem as Win32Choice);
-                return Card(panel);
+                return ui.Card(panel);
             }
 
             var app = selectedWin32App.App;
             bool manual = String.IsNullOrWhiteSpace(app.Location);
-            LabelIn(panel, manual ? "该安装登记没有提供目录，可手动选择软件专用文件夹。" : "安装登记目录  " + app.Location,
-                13, Muted, new Thickness(0, 8, 0, 0));
+            ui.LabelIn(panel, manual ? "该安装登记没有提供目录，可手动选择软件专用文件夹。" : "安装登记目录  " + app.Location,
+                13, ui.Muted, new Thickness(0, 8, 0, 0));
             TextBox source = manual ? PathField(panel, "Win32 安装目录", win32Source, "请选择软件的专用安装目录", NativeIdle) : null;
             var target = PathField(panel, "Win32 目标父目录", win32Target, "请选择目标父目录", NativeIdle);
-            var controls = Actions();
-            var previewButton = Button("生成 Win32 预览", PrepareWin32, primary: true, available: CanPrepareWin32());
+            var controls = ui.Actions();
+            var previewButton = ui.Button("生成 Win32 预览", PrepareWin32, primary: true, available: CanPrepareWin32());
             controls.Children.Add(previewButton);
             panel.Children.Add(controls);
             var preview = new StackPanel();
             panel.Children.Add(preview);
             if (win32Plan != null)
             {
-                LabelIn(preview, "安装目录  " + win32Plan.Source + "\n拟迁移到  " + win32Plan.Destination, 13, Ink, new Thickness(0, 10, 0, 5));
-                LabelIn(preview, "预览到 " + win32Plan.FileCount.ToString("N0") + " 个文件和 " + win32Plan.DirectoryCount.ToString("N0")
-                    + " 个子目录 · " + Units.Size(win32Plan.Bytes) + " · 目标可用 " + Units.Size(win32Plan.Available), 13, Ink, new Thickness(0, 0, 0, 5), true);
-                LabelIn(preview, win32Plan.Block ?? "校验会对比文件的 SHA-256。服务、驱动、许可证和路径依赖需另行验证。",
-                    12, Muted, new Thickness(0, 0, 0, 8));
-                var validate = Button("校验 Win32 预览", ValidateWin32, available: NativeIdle && win32Plan.Block == null);
+                ui.LabelIn(preview, "安装目录  " + win32Plan.Source + "\n拟迁移到  " + win32Plan.Destination, 13, ui.Ink, new Thickness(0, 10, 0, 5));
+                ui.LabelIn(preview, "预览到 " + win32Plan.FileCount.ToString("N0") + " 个文件和 " + win32Plan.DirectoryCount.ToString("N0")
+                    + " 个子目录 · " + Units.Size(win32Plan.Bytes) + " · 目标可用 " + Units.Size(win32Plan.Available), 13, ui.Ink, new Thickness(0, 0, 0, 5), true);
+                ui.LabelIn(preview, win32Plan.Block ?? "校验会对比文件的 SHA-256。服务、驱动、许可证和路径依赖需另行验证。",
+                    12, ui.Muted, new Thickness(0, 0, 0, 8));
+                var validate = ui.Button("校验 Win32 预览", ValidateWin32, available: NativeIdle && win32Plan.Block == null);
                 validate.HorizontalAlignment = HorizontalAlignment.Left;
                 preview.Children.Add(validate);
             }
@@ -87,7 +87,7 @@ namespace DiskDesk
             };
             if (source != null) source.TextChanged += (sender, args) => pathsChanged();
             target.TextChanged += (sender, args) => pathsChanged();
-            return Card(panel);
+            return ui.Card(panel);
         }
 
         private void SelectWin32App(Win32Choice choice)
