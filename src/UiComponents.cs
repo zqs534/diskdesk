@@ -34,7 +34,7 @@ namespace DiskDesk
             return new LinearGradientBrush((Color)window.FindResource("HeroStart"), (Color)window.FindResource("HeroEnd"), 24);
         }
 
-        public bool ConfirmCommand(string title, string description, string summary, string confirmText)
+        public bool ConfirmCommand(string title, string description, string summary, string confirmText, bool danger = true)
         {
             var dialog = new Window
             {
@@ -54,7 +54,7 @@ namespace DiskDesk
             var cancel = Button("取消", () => dialog.DialogResult = false);
             cancel.IsCancel = true;
             actions.Children.Add(cancel);
-            actions.Children.Add(Button(confirmText, () => dialog.DialogResult = true, "DangerAction"));
+            actions.Children.Add(Button(confirmText, () => dialog.DialogResult = true, danger ? "DangerAction" : "PrimaryAction"));
             panel.Children.Add(actions);
             dialog.Content = panel;
             dialog.Loaded += (sender, args) => cancel.Focus();

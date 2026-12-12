@@ -1,4 +1,4 @@
-﻿param([Parameter(Mandatory=$true)][string]$Program, [switch]$Expansion, [switch]$CleanupFixture, [switch]$PartitionPreview, [switch]$CacheFixture, [switch]$CachePreview, [switch]$DryRunFixture, [switch]$NativePreview, [switch]$Win32PreviewFixture, [switch]$GeneralPartitionPreview, [switch]$ScanTargetFixture, [switch]$ElevationPreview, [switch]$Win32ExecutionFixture)
+﻿param([Parameter(Mandatory=$true)][string]$Program, [switch]$Expansion, [switch]$CleanupFixture, [switch]$PartitionPreview, [switch]$CacheFixture, [switch]$CachePreview, [switch]$DryRunFixture, [switch]$NativePreview, [switch]$Win32PreviewFixture, [switch]$GeneralPartitionPreview, [switch]$ScanTargetFixture, [switch]$ElevationPreview, [switch]$Win32ExecutionFixture, [switch]$Win32BackupCleanupFixture)
 
 $ErrorActionPreference = 'Stop'
 $configuredSystemDrive = ([string]$env:SystemDrive).Trim()
@@ -194,8 +194,8 @@ try {
         Write-Output 'PASS: general partition controls appear independently of the transfer preview.'
         return
     }
-    if ($Win32PreviewFixture -or $Win32ExecutionFixture) {
-        if ($Win32ExecutionFixture) {
+    if ($Win32PreviewFixture -or $Win32ExecutionFixture -or $Win32BackupCleanupFixture) {
+        if ($Win32ExecutionFixture -or $Win32BackupCleanupFixture) {
             $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
             $security = [Security.AccessControl.DirectorySecurity]::new()
             $security.SetAccessRuleProtection($true, $false)
@@ -220,7 +220,7 @@ try {
         if ((Get-Content -LiteralPath $file -Raw) -ne 'test data only' -or @(Get-ChildItem $target -Force).Count) {
             throw 'Win32 validation modified the source or target fixture.'
         }
-        if ($Win32ExecutionFixture) {
+        if ($Win32ExecutionFixture -or $Win32BackupCleanupFixture) {
             Invoke-Control '执行 Win32 迁移'
             $owner = $window
             $window = Get-OwnedDialog '确认 Win32 迁移'
@@ -230,6 +230,40 @@ try {
             $destination = Join-Path $target 'Win32 Installed/fake-app.exe'
             if (-not ((Get-Item -LiteralPath $source).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                 (Get-Content -LiteralPath $destination -Raw) -ne 'test data only') { throw 'Execution did not switch the fixture installation path.' }
+            if ($Win32BackupCleanupFixture) {
+                $backup = @(Get-ChildItem -LiteralPath $root -Directory -Force -Filter '.DiskDesk-*-backup')
+                if ($backup.Count -ne 1) { throw 'Expected a single temporary rollback directory.' }
+                $backupFile = Join-Path $backup[0].FullName 'fake-app.exe'
+                Invoke-Control '清理回滚副本'
+                $window = Get-OwnedDialog '确认软件可用'
+                Invoke-Control '取消'
+                $null = Wait-Until { [DiskDeskTestWindow]::Find([IntPtr]::Zero, '确认软件可用') -eq [IntPtr]::Zero } 'cancel usability confirmation'
+                $window = $owner
+                if ((Find-Control '回滚副本清理预览') -or !(Test-Path -LiteralPath $backupFile)) {
+                    throw 'Canceling the first confirmation must leave the fixture intact without showing a preview.'
+                }
+                Invoke-Control '清理回滚副本'
+                $window = Get-OwnedDialog '确认软件可用'
+                Invoke-Control '已验证可用，预览清理'
+                $window = $owner
+                $null = Wait-Until { Find-Control '回滚副本清理预览' } 'backup cleanup preview'
+                if (!(Test-Path -LiteralPath $backupFile)) { throw 'Preview removed a backup file.' }
+                Invoke-Control '确认永久删除副本'
+                $window = Get-OwnedDialog '永久删除回滚副本'
+                Invoke-Control '取消'
+                $null = Wait-Until { [DiskDeskTestWindow]::Find([IntPtr]::Zero, '永久删除回滚副本') -eq [IntPtr]::Zero } 'cancel deletion confirmation'
+                $window = $owner
+                if (!(Test-Path -LiteralPath $backupFile)) { throw 'Canceling the second confirmation removed a backup file.' }
+                Invoke-Control '确认永久删除副本'
+                $window = Get-OwnedDialog '永久删除回滚副本'
+                Invoke-Control '永久删除'
+                $window = $owner
+                $null = Wait-Until { Find-Control '暂无保留的回滚副本。' } 'completed backup cleanup'
+                if ((Test-Path -LiteralPath $backup[0].FullName) -or (Get-Content -LiteralPath $destination -Raw) -ne 'test data only' -or
+                    (Get-Content -LiteralPath $file -Raw) -ne 'test data only') { throw 'Backup cleanup changed the fixture app or failed to remove the approved backup.' }
+                Write-Output 'PASS: both Win32 cleanup confirmation cancellations preserve the fixture, and confirmed cleanup deletes only its backup.'
+                return
+            }
             Invoke-Control '回滚 Win32 迁移'
             $window = Get-OwnedDialog '确认 Win32 迁移回滚'
             Invoke-Control '恢复原目录'

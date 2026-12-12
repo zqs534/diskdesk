@@ -16,7 +16,7 @@ try {
     $workspace = Split-Path -Parent $PSScriptRoot
     $sources = @('src/DiskScanner.cs', 'src/Snapshot.cs', 'src/PortableCopy.cs', 'src/CopyObject.cs', 'src/DiskLayout.cs', 'src/TransferPlan.cs',
         'src/CleanupEngine.cs', 'src/ChromiumCache.cs', 'src/RecycleItems.cs', 'src/PartitionResize.cs', 'src/StoreMigration.cs', 'src/Win32Migration.cs',
-        'src/PartitionCommands.cs', 'src/PartitionInput.cs', 'src/WindowsPowerShell.cs', 'src/MigrationJunction.cs', 'src/Win32Execution.cs',
+        'src/PartitionCommands.cs', 'src/PartitionInput.cs', 'src/WindowsPowerShell.cs', 'src/MigrationJunction.cs', 'src/Win32Execution.cs', 'src/Win32BackupCleanup.cs',
         'tests/ReadOnlyChecks.cs', 'tests/ExpansionChecks.cs', 'tests/CleanupChecks.cs') |
         ForEach-Object { Join-Path $workspace $_ }
     $runtime = if ([Environment]::Is64BitOperatingSystem) { 'Framework64' } else { 'Framework' }

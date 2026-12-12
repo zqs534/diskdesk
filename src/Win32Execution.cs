@@ -24,6 +24,8 @@ namespace DiskDesk
         [DataMember] internal string DestinationKey { get; private set; }
         [DataMember] internal string LinkKey { get; private set; }
         public string Backup { get { return WorkPath(Source, Id, "-backup"); } }
+        internal string CleaningBackup { get { return WorkPath(Source, Id, "-cleanup"); } }
+        public bool CleanupStarted { get; internal set; }
         internal string ParkedLink { get { return WorkPath(Source, Id, "-link"); } }
 
         public Win32MigrationReceipt(Guid id, Win32MigrationPlan plan, string destinationKey, string linkKey)
@@ -46,7 +48,7 @@ namespace DiskDesk
         public override string ToString() { return Name + " · " + Source; }
     }
 
-    internal sealed class Win32Migration
+    internal sealed partial class Win32Migration
     {
         private readonly string journal, sourceScope;
         private readonly Action<string> requireClosed;
@@ -143,7 +145,8 @@ namespace DiskDesk
                 try
                 {
                     var receipt = Read(id);
-                    if (Exists(receipt.Backup)) results.Add(receipt);
+                    receipt.CleanupStarted = Exists(receipt.CleaningBackup);
+                    if (receipt.CleanupStarted || Exists(receipt.Backup)) results.Add(receipt);
                 }
                 catch (SerializationException) { }
                 catch (IOException) { }
@@ -159,15 +162,22 @@ namespace DiskDesk
             using (LockJournal())
             {
                 var saved = Read(receipt.Id);
-                var current = apps(token).Where(app => String.Equals(app.Key, saved.AppKey, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
-                if (current.Length != 1 || !SamePath(Win32MigrationPlan.Normalize(current[0].Location), saved.Source))
-                    throw new IOException("当前安装登记与回滚记录不一致。原始副本和目标副本已保留。");
+                CheckRegistration(saved, apps(token));
+                if (Exists(saved.CleaningBackup))
+                    throw new IOException("回滚副本已进入永久清理，不能再用于恢复软件。");
                 RequirePrivateDirectory(Path.GetDirectoryName(saved.Source));
                 requireClosed(saved.Source);
                 requireClosed(saved.Destination);
                 token.ThrowIfCancellationRequested();
                 Restore(saved);
             }
+        }
+
+        private static void CheckRegistration(Win32MigrationReceipt receipt, IReadOnlyList<InstalledApp> installed)
+        {
+            var matches = installed.Where(app => String.Equals(app.Key, receipt.AppKey, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+            if (matches.Length != 1 || !SamePath(Win32MigrationPlan.Normalize(matches[0].Location), receipt.Source))
+                throw new IOException("当前安装登记与迁移记录不一致。");
         }
 
         private static void Restore(Win32MigrationReceipt receipt)

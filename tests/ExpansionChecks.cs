@@ -163,7 +163,84 @@ internal static class ExpansionChecks
         var blocked = new Win32Migration(journal, fixture, path => { throw new IOException("fixture software in use"); });
         Expect<IOException>(() => blocked.Execute(cancelledPlan, apps, CancellationToken.None, null), "Running software must prevent cutover.");
         Require(!Directory.Exists(cancelledPlan.Destination), "An occupied installation must not be published.");
+        var cleanupTarget = Directory.CreateDirectory(Path.Combine(fixture, "cleanup-target")).FullName;
+        var nested = Directory.CreateDirectory(Path.Combine(original, "details")).FullName;
+        File.WriteAllBytes(Path.Combine(nested, "allocated.dat"), new byte[64 * 1024]);
+        var cleanupPlan = Win32MigrationPlan.Create(registration, app.Key, "", cleanupTarget, CancellationToken.None);
+        var toClean = migration.Execute(cleanupPlan, apps, CancellationToken.None, null);
+        var outside = Path.Combine(fixture, "outside.dat");
+        File.WriteAllText(outside, "keep outside");
+        Expect<InvalidOperationException>(() => migration.PreviewBackupCleanup(toClean, apps, false, CancellationToken.None),
+            "Usability confirmation must precede backup preview.");
+        var preview = migration.PreviewBackupCleanup(toClean, apps, true, CancellationToken.None);
+        Require(preview.FileCount == 2 && preview.AllocatedBytes >= 65536 &&
+            preview.Entries.Any(entry => entry.Relative == @"details\allocated.dat"),
+            "The backup preview must report the exact files and their allocated size.");
+        var backupFile = Path.Combine(toClean.Backup, "app.dat");
+        Expect<InvalidOperationException>(() => migration.CleanBackup(preview, apps, false, CancellationToken.None),
+            "Cleanup must require a separate deletion confirmation.");
+        var createdLater = Path.Combine(toClean.Backup, "extra.dat");
+        File.WriteAllText(createdLater, "created after preview");
+        Expect<IOException>(() => migration.CleanBackup(preview, apps, true, CancellationToken.None),
+            "A stale preview must be rejected before retiring the backup.");
+        Require(File.Exists(backupFile) && File.Exists(createdLater), "Rejecting stale scope must leave the backup intact.");
+        File.Delete(createdLater);
+        var staleCopy = migration.PreviewBackupCleanup(toClean, apps, true, CancellationToken.None);
+        var originalWrite = File.GetLastWriteTimeUtc(backupFile);
+        File.WriteAllText(backupFile, "modified test data");
+        File.SetLastWriteTimeUtc(backupFile, originalWrite);
+        Expect<IOException>(() => migration.CleanBackup(staleCopy, apps, true, CancellationToken.None),
+            "Even a same-size file edit with the original timestamp must invalidate the approval.");
+        Require(File.ReadAllText(backupFile) == "modified test data", "A file edited since preview must be preserved.");
+        var junction = Path.Combine(toClean.Backup, "unexpected-link");
+        MigrationJunction.Create(junction, toClean.Destination);
+        Expect<IOException>(() => migration.PreviewBackupCleanup(toClean, apps, true, CancellationToken.None),
+            "The preview must refuse a junction in the backup tree.");
+        Directory.Delete(junction);
+        var beforeReplacement = migration.PreviewBackupCleanup(toClean, apps, true, CancellationToken.None);
+        Directory.Move(toClean.Destination, toClean.Destination + "-old");
+        Directory.CreateDirectory(toClean.Destination);
+        Expect<IOException>(() => migration.CleanBackup(beforeReplacement, apps, true, CancellationToken.None),
+            "A different active destination must never authorize deleting the only original.");
+        Require(File.Exists(backupFile), "Changing the active destination must preserve the backup.");
+        Directory.Delete(toClean.Destination);
+        Directory.Move(toClean.Destination + "-old", toClean.Destination);
+        var ready = migration.PreviewBackupCleanup(toClean, apps, true, CancellationToken.None);
+        var cleanup = migration.CleanBackup(ready, apps, true, CancellationToken.None);
+        Require(cleanup.Completed && cleanup.DeletedFiles == 2 && !Directory.Exists(toClean.Backup) &&
+            File.ReadAllText(payload) == "approved test data" && File.ReadAllText(outside) == "keep outside" &&
+            File.Exists(Path.Combine(toClean.Destination, @"details\allocated.dat")),
+            "Confirmed cleanup must remove only the backup and must not alter the active destination.");
+        Require(!migration.List().Any(record => record.Id == toClean.Id), "A removed backup must no longer appear as restorable.");
+        Expect<IOException>(() => migration.Rollback(toClean, apps, CancellationToken.None), "A cleaned backup cannot be restored.");
+
+        var pendingSource = Directory.CreateDirectory(Path.Combine(fixture, "pending-app")).FullName;
+        var pendingTarget = Directory.CreateDirectory(Path.Combine(fixture, "pending-target")).FullName;
+        File.WriteAllText(Path.Combine(pendingSource, "remove-this-approved-payload-first.dat"), "approved");
+        File.WriteAllText(Path.Combine(pendingSource, "lock.dat"), "locked fixture");
+        var pendingApp = new InstalledApp { Key = "CurrentUser|pending-fixture", Name = "Pending fixture", Location = pendingSource };
+        Func<CancellationToken, System.Collections.Generic.IReadOnlyList<InstalledApp>> pendingApps = token => new[] { pendingApp };
+        var pendingPlan = Win32MigrationPlan.Create(pendingApps(CancellationToken.None), pendingApp.Key, "", pendingTarget, CancellationToken.None);
+        var pending = migration.Execute(pendingPlan, pendingApps, CancellationToken.None, null);
+        CopyObject.RenameOwnedDirectory(pending.Backup, pending.CleaningBackup, pending.SourceKey);
+        Win32BackupCleanupResult stopped;
+        using (File.Open(Path.Combine(pending.CleaningBackup, "lock.dat"), FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var pendingPreview = migration.PreviewBackupCleanup(pending, pendingApps, true, CancellationToken.None);
+            stopped = migration.CleanBackup(pendingPreview, pendingApps, true, CancellationToken.None);
+        }
+        Require(!stopped.Completed && stopped.DeletedFiles == 1 && !Directory.Exists(pending.Backup) &&
+            File.Exists(Path.Combine(stopped.RemainingFolder, "lock.dat")), "A partial cleanup must preserve locked files and retire the rollback backup.");
+        var interruptedCleanup = restarted.List().Single(record => record.Id == pending.Id);
+        Require(interruptedCleanup.CleanupStarted, "Incomplete cleanup must remain recoverable as cleanup after restarting.");
+        Expect<IOException>(() => restarted.Rollback(interruptedCleanup, pendingApps, CancellationToken.None),
+            "Rolling back from a partially deleted backup must be blocked.");
+        var resume = restarted.PreviewBackupCleanup(interruptedCleanup, pendingApps, true, CancellationToken.None);
+        Require(resume.FileCount == 1 && restarted.CleanBackup(resume, pendingApps, true, CancellationToken.None).Completed &&
+            File.ReadAllText(Path.Combine(pendingSource, "lock.dat")) == "locked fixture",
+            "Retry must preview and delete only the remaining backup files and preserve the live app.");
         Console.WriteLine("PASS: actual Win32 migration of fixture files, persisted rollback, post-rename failure recovery, and cancellation.");
+        Console.WriteLine("PASS: separate backup cleanup confirmations, preview size, stale/new data and junction protection, and verified deletion.");
     }
 
     private static void GeneralPartitionChecks()

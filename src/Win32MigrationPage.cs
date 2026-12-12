@@ -14,6 +14,8 @@ namespace DiskDesk
         private readonly Func<CancellationToken, IReadOnlyList<InstalledApp>> readWin32Apps;
         private readonly Win32Migration win32Migration;
         private IReadOnlyList<Win32MigrationReceipt> win32Receipts;
+        private Guid? selectedReceiptId;
+        private Win32BackupCleanupPlan win32CleanupPlan;
         private bool win32Applying;
         private TextBlock win32StatusView;
         private IReadOnlyList<Win32Choice> win32Apps;
@@ -33,7 +35,7 @@ namespace DiskDesk
             if (win32Operation != null)
             {
                 var operation = win32Operation;
-                actions.Children.Add(ui.Button(win32Applying ? "请求停止复制" : "取消 Win32 检查", () => operation.Cancel()));
+                actions.Children.Add(ui.Button(win32Applying ? "请求停止 Win32 操作" : "取消 Win32 检查", () => operation.Cancel()));
             }
             panel.Children.Add(actions);
             var status = ui.Text(win32Status ?? "", 13, ui.BlueInk, true);
@@ -110,24 +112,98 @@ namespace DiskDesk
         private void AddRecoveryOptions(StackPanel panel)
         {
             if (win32Receipts == null) return;
-            ui.LabelIn(panel, "可回滚的迁移", 14, ui.Ink, new Thickness(0, 12, 0, 4), true);
+            ui.LabelIn(panel, "迁移与回滚副本", 14, ui.Ink, new Thickness(0, 12, 0, 4), true);
             if (win32Receipts.Count == 0)
             {
-                panel.Children.Add(ui.Text("暂无可回滚的迁移。", 13, ui.Muted));
+                panel.Children.Add(ui.Text("暂无保留的回滚副本。", 13, ui.Muted));
                 return;
             }
-            var history = new ComboBox { ItemsSource = win32Receipts, SelectedIndex = 0, IsEnabled = NativeIdle, MinHeight = 34 };
-            AutomationProperties.SetName(history, "可回滚的 Win32 软件");
+            var item = win32Receipts.FirstOrDefault(record => record.Id == selectedReceiptId) ?? win32Receipts[0];
+            var history = new ComboBox { ItemsSource = win32Receipts, SelectedItem = item, IsEnabled = NativeIdle, MinHeight = 34 };
+            AutomationProperties.SetName(history, "Win32 回滚副本");
             panel.Children.Add(history);
             var actions = ui.Actions();
-            actions.Children.Add(ui.Button("回滚 Win32 迁移", () => RollbackWin32(history.SelectedItem as Win32MigrationReceipt),
-                "DangerAction", available: NativeIdle));
+            var rollback = ui.Button("回滚 Win32 迁移", () => RollbackWin32(history.SelectedItem as Win32MigrationReceipt),
+                "DangerAction", available: NativeIdle && !item.CleanupStarted);
+            actions.Children.Add(rollback);
+            actions.Children.Add(ui.Button("清理回滚副本", () => PrepareWin32BackupCleanup(history.SelectedItem as Win32MigrationReceipt),
+                available: NativeIdle));
             panel.Children.Add(actions);
+            var preview = new StackPanel();
+            panel.Children.Add(preview);
+            RenderWin32BackupPreview(preview, item);
+            history.SelectionChanged += (sender, args) =>
+            {
+                var selection = history.SelectedItem as Win32MigrationReceipt;
+                if (selection == null) return;
+                selectedReceiptId = selection.Id;
+                win32CleanupPlan = null;
+                rollback.IsEnabled = NativeIdle && !selection.CleanupStarted;
+                RenderWin32BackupPreview(preview, selection);
+            };
+        }
+
+        private void RenderWin32BackupPreview(StackPanel panel, Win32MigrationReceipt item)
+        {
+            panel.Children.Clear();
+            if (item.CleanupStarted)
+                ui.LabelIn(panel, "此副本的永久清理已开始。剩余内容可重新预览后继续清理。", 13, ui.Muted, new Thickness(0, 8, 0, 0));
+            var plan = win32CleanupPlan;
+            if (plan == null || plan.Receipt.Id != item.Id) return;
+            ui.LabelIn(panel, "回滚副本清理预览", 15, ui.Ink, new Thickness(0, 12, 0, 4), true);
+            panel.Children.Add(ui.Text(plan.Folder, 13, ui.Muted));
+            ui.LabelIn(panel, plan.FileCount.ToString("N0") + " 个文件 · 预计可释放 " + Value(plan.AllocatedBytes),
+                14, ui.BlueInk, new Thickness(0, 7, 0, 4), true);
+            panel.Children.Add(ui.Text("估算按文件分配大小汇总。卷的实际可用空间也会受同期读写影响。", 12, ui.Muted));
+            var grid = ui.Table(plan.Entries, "相对路径", "Relative", "类型", "Kind", "分配大小", "Size");
+            grid.Margin = new Thickness(0, 8, 0, 0);
+            grid.Columns[0].Width = new DataGridLength(3, DataGridLengthUnitType.Star);
+            panel.Children.Add(grid);
+            var actions = ui.Actions();
+            actions.Children.Add(ui.Button("确认永久删除副本", StartWin32BackupCleanup, "DangerAction", available: NativeIdle));
+            panel.Children.Add(actions);
+        }
+
+        private async void PrepareWin32BackupCleanup(Win32MigrationReceipt receipt)
+        {
+            if (!NativeIdle || receipt == null) return;
+            if (!ui.ConfirmCommand("确认软件可用", "请先在新位置打开软件并核对需要保留的数据。确认后只生成副本清单。",
+                "软件\n" + receipt.Name + "\n\n新位置\n" + receipt.Destination, "已验证可用，预览清理", danger: false)) return;
+            win32CleanupPlan = null;
+            selectedReceiptId = receipt.Id;
+            await RunWin32Check("正在读取回滚副本的文件清单和分配大小…", async token =>
+            {
+                win32CleanupPlan = await Task.Run(() => win32Migration.PreviewBackupCleanup(receipt, readWin32Apps, true, token), token);
+                return "回滚副本清理预览已生成。";
+            });
+        }
+
+        private async void StartWin32BackupCleanup()
+        {
+            var plan = win32CleanupPlan;
+            if (!NativeIdle || plan == null) return;
+            if (!ui.ConfirmCommand("永久删除回滚副本", "删除后将失去这份回滚副本。请确认清单里没有仍需要保留的文件。",
+                "回滚副本\n" + plan.Folder + "\n\n确认删除 " + plan.FileCount.ToString("N0") + " 个文件及清单中的目录"
+                + "\n预计释放 " + Value(plan.AllocatedBytes), "永久删除")) return;
+            win32CleanupPlan = null;
+            await RunWin32Check("正在重新核对并清理回滚副本…", async token =>
+            {
+                var result = await Task.Run(() => win32Migration.CleanBackup(plan, readWin32Apps, true, token), token);
+                var text = result.Completed ? "回滚副本已清理。" : result.Problem + "\n剩余目录  " + result.RemainingFolder;
+                text += "\n已删除 " + result.DeletedFiles.ToString("N0") + " 个文件。";
+                if (result.FreeSpaceChange.HasValue)
+                {
+                    long difference = result.FreeSpaceChange.Value;
+                    text += " 原卷可用空间实测变化 " + (difference < 0 ? "−" : "+") + Value(Math.Abs(difference)) + "。";
+                }
+                return text;
+            }, applying: true);
         }
 
         private async void LoadWin32Receipts()
         {
             if (!NativeIdle) return;
+            win32CleanupPlan = null;
             await RunWin32Check("正在读取 Win32 回滚记录…", async token =>
             {
                 win32Receipts = await Task.Run(() => win32Migration.List(), token);
@@ -143,6 +219,7 @@ namespace DiskDesk
                 "原安装路径\n" + plan.Source + "\n\n目标目录\n" + plan.Destination + "\n\n原盘回滚副本保留，占用空间暂不会释放。",
                 "开始迁移")) return;
             win32Plan = null;
+            win32CleanupPlan = null;
             var progress = new Progress<string>(value =>
             {
                 if (!win32Applying || win32StatusView == null) return;
@@ -162,6 +239,7 @@ namespace DiskDesk
                 "恢复路径\n" + receipt.Source + "\n\n回滚副本\n" + receipt.Backup + "\n\n保留的目标目录\n" + receipt.Destination,
                 "恢复原目录")) return;
             win32Plan = null;
+            win32CleanupPlan = null;
             await RunWin32Check("正在恢复原安装目录…", async token =>
             {
                 await Task.Run(() => win32Migration.Rollback(receipt, readWin32Apps, token), token);

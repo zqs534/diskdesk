@@ -84,6 +84,55 @@ namespace DiskDesk
                 return ReadOwnedDirectory(handle, path, target).Key;
         }
 
+        internal static SafeFileHandle PinDirectory(string path, string key = null, string junctionTarget = null)
+        {
+            var handle = Open(path, ReadAttributes, 3);
+            try
+            {
+                var owned = ReadOwnedDirectory(handle, path, junctionTarget);
+                if (key != null && owned.Key != key)
+                    throw new IOException("目录身份已改变：" + path);
+                return handle;
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
+        }
+
+        internal static CopyObject ReadBackupEntry(string path, bool directory, out long allocated)
+        {
+            allocated = 0;
+            using (var handle = Open(path, ReadAttributes, 7))
+            {
+                CopyObject stamp;
+                if (!ReadHandle(handle, directory, out stamp) || !HasPath(handle, path) ||
+                    (!directory && (stamp.links != 1 || stamp.changed <= 0)))
+                    throw new IOException("无法确认回滚副本中的普通文件或目录：" + path);
+                if (!directory)
+                {
+                    Standard standard;
+                    if (!GetStandard(handle, 1, out standard, Marshal.SizeOf(typeof(Standard))) ||
+                        standard.DeletePending != 0 || standard.Links != 1 || standard.Allocated < 0)
+                        throw new IOException("无法读取文件实际分配的空间：" + path);
+                    allocated = standard.Allocated;
+                }
+                return stamp;
+            }
+        }
+
+        internal static bool RemoveBackupEntry(string path, bool directory, CopyObject approved)
+        {
+            using (var handle = Open(path, ReadAttributes | DeleteAccess, 0))
+            {
+                CopyObject now;
+                return ReadHandle(handle, directory, out now) && HasPath(handle, path) &&
+                    (directory ? now.SameObject(approved) : now.links == 1 && now.SameRevision(approved)) &&
+                    DeleteOnClose(handle, now.attributes);
+            }
+        }
+
         internal static bool IsPlainDirectoryAt(SafeFileHandle handle, string path)
         {
             CopyObject identity;
@@ -133,14 +182,19 @@ namespace DiskDesk
                 CopyObject now;
                 if (!ReadHandle(handle, directory, out now) || !HasPath(handle, path) ||
                     !now.SameObject(createdObject) || (revision.HasValue && !now.SameRevision(revision.Value))) return false;
-                if ((now.attributes & ReadOnly) != 0)
-                {
-                    uint disposition = 0x11; // Delete this handle's object, including a read-only copy.
-                    return SetDispositionEx(handle, 21, ref disposition, 4);
-                }
-                byte remove = 1;
-                return SetDisposition(handle, 4, ref remove, 1);
+                return DeleteOnClose(handle, now.attributes);
             }
+        }
+
+        private static bool DeleteOnClose(SafeFileHandle handle, uint attrs)
+        {
+            if ((attrs & ReadOnly) != 0)
+            {
+                uint disposition = 0x11;
+                return SetDispositionEx(handle, 21, ref disposition, 4);
+            }
+            byte remove = 1;
+            return SetDisposition(handle, 4, ref remove, 1);
         }
 
         private static SafeFileHandle Open(string path, uint access, uint share)
@@ -178,6 +232,14 @@ namespace DiskDesk
             public uint Attributes;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Standard
+        {
+            public long Allocated, EndOfFile;
+            public uint Links;
+            public byte DeletePending, Directory;
+        }
+
         [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
         [DllImport("kernel32.dll")]
@@ -186,6 +248,8 @@ namespace DiskDesk
         private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int kind, out Identity id, int size);
         [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx")]
         private static extern bool GetBasic(SafeFileHandle file, int kind, out Basic info, int size);
+        [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx")]
+        private static extern bool GetStandard(SafeFileHandle file, int kind, out Standard info, int size);
         [DllImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", CharSet = CharSet.Unicode)]
         private static extern uint GetFinalPathNameByHandle(SafeFileHandle file, StringBuilder path, int capacity, uint flags);
         [DllImport("kernel32.dll", EntryPoint = "SetFileInformationByHandle")]
