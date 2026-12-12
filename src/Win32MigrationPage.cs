@@ -31,7 +31,7 @@ namespace DiskDesk
             ui.LabelIn(panel, "先预览和校验。实际迁移保留原安装路径及回滚副本。", 13, ui.Muted, new Thickness(0, 5, 0, 0));
             var actions = ui.Actions();
             actions.Children.Add(ui.Button("读取 Win32 软件", LoadWin32Apps, primary: win32Apps == null, available: NativeIdle));
-            actions.Children.Add(ui.Button("读取回滚记录", LoadWin32Receipts, available: NativeIdle));
+            actions.Children.Add(ui.Button(win32Receipts == null ? "迁移历史" : "刷新迁移历史", LoadWin32Receipts, available: NativeIdle));
             if (win32Operation != null)
             {
                 var operation = win32Operation;
@@ -112,41 +112,60 @@ namespace DiskDesk
         private void AddRecoveryOptions(StackPanel panel)
         {
             if (win32Receipts == null) return;
-            ui.LabelIn(panel, "迁移与回滚副本", 14, ui.Ink, new Thickness(0, 12, 0, 4), true);
+            ui.LabelIn(panel, "迁移历史", 14, ui.Ink, new Thickness(0, 12, 0, 4), true);
             if (win32Receipts.Count == 0)
             {
-                panel.Children.Add(ui.Text("暂无保留的回滚副本。", 13, ui.Muted));
+                panel.Children.Add(ui.Text("暂无 Win32 迁移记录。", 13, ui.Muted));
                 return;
             }
             var item = win32Receipts.FirstOrDefault(record => record.Id == selectedReceiptId) ?? win32Receipts[0];
-            var history = new ComboBox { ItemsSource = win32Receipts, SelectedItem = item, IsEnabled = NativeIdle, MinHeight = 34 };
-            AutomationProperties.SetName(history, "Win32 回滚副本");
+            var history = ui.Table(win32Receipts, "软件名", "Name", "原路径", "Source", "新路径", "Destination",
+                "当前状态", "Status", "回滚", "RollbackLabel");
+            history.MaxHeight = 212;
+            history.IsEnabled = NativeIdle;
+            history.SelectedItem = item;
+            AutomationProperties.SetName(history, "Win32 迁移历史");
             panel.Children.Add(history);
+            var details = ui.Text("", 13, ui.Ink);
+            details.Margin = new Thickness(0, 8, 0, 0);
+            panel.Children.Add(details);
             var actions = ui.Actions();
             var rollback = ui.Button("回滚 Win32 迁移", () => RollbackWin32(history.SelectedItem as Win32MigrationReceipt),
-                "DangerAction", available: NativeIdle && !item.CleanupStarted);
+                "DangerAction", available: NativeIdle && item.CanRollback);
             actions.Children.Add(rollback);
-            actions.Children.Add(ui.Button("清理回滚副本", () => PrepareWin32BackupCleanup(history.SelectedItem as Win32MigrationReceipt),
-                available: NativeIdle));
+            var cleanup = ui.Button("清理回滚副本", () => PrepareWin32BackupCleanup(history.SelectedItem as Win32MigrationReceipt));
+            actions.Children.Add(cleanup);
             panel.Children.Add(actions);
             var preview = new StackPanel();
             panel.Children.Add(preview);
-            RenderWin32BackupPreview(preview, item);
-            history.SelectionChanged += (sender, args) =>
+            Action updateSelection = () =>
             {
                 var selection = history.SelectedItem as Win32MigrationReceipt;
-                if (selection == null) return;
+                rollback.IsEnabled = NativeIdle && selection != null && selection.CanRollback;
+                cleanup.IsEnabled = NativeIdle && selection != null && selection.CanClean;
+                if (selection == null)
+                {
+                    details.Text = "";
+                    preview.Children.Clear();
+                    return;
+                }
                 selectedReceiptId = selection.Id;
-                win32CleanupPlan = null;
-                rollback.IsEnabled = NativeIdle && !selection.CleanupStarted;
+                details.Text = selection.Name + " · " + selection.Status + " · " + selection.RollbackLabel
+                    + "\n原路径  " + selection.Source + "\n新路径  " + selection.Destination;
                 RenderWin32BackupPreview(preview, selection);
+            };
+            updateSelection();
+            history.SelectionChanged += (sender, args) =>
+            {
+                win32CleanupPlan = null;
+                updateSelection();
             };
         }
 
         private void RenderWin32BackupPreview(StackPanel panel, Win32MigrationReceipt item)
         {
             panel.Children.Clear();
-            if (item.CleanupStarted)
+            if (item.CleanupStarted && item.CanClean)
                 ui.LabelIn(panel, "此副本的永久清理已开始。剩余内容可重新预览后继续清理。", 13, ui.Muted, new Thickness(0, 8, 0, 0));
             var plan = win32CleanupPlan;
             if (plan == null || plan.Receipt.Id != item.Id) return;
@@ -204,10 +223,11 @@ namespace DiskDesk
         {
             if (!NativeIdle) return;
             win32CleanupPlan = null;
-            await RunWin32Check("正在读取 Win32 回滚记录…", async token =>
+            win32Receipts = null;
+            await RunWin32Check("正在读取 Win32 迁移历史…", async token =>
             {
-                win32Receipts = await Task.Run(() => win32Migration.List(), token);
-                return "已读取 Win32 回滚记录。";
+                win32Receipts = await Task.Run(() => win32Migration.History(readWin32Apps, token), token);
+                return "已读取 Win32 迁移历史。";
             });
         }
 
@@ -228,6 +248,7 @@ namespace DiskDesk
             await RunWin32Check("正在复核和复制 Win32 软件…", async token =>
             {
                 var receipt = await Task.Run(() => win32Migration.Execute(plan, readWin32Apps, token, ((IProgress<string>)progress).Report), token);
+                selectedReceiptId = receipt.Id;
                 return "Win32 迁移完成。\n目标目录  " + receipt.Destination + "\n回滚副本  " + receipt.Backup;
             }, applying: true);
         }
@@ -320,8 +341,9 @@ namespace DiskDesk
             catch (Exception error) { win32Status = "Win32 操作未完成 · " + error.Message; }
             if (applying)
             {
-                try { win32Receipts = await Task.Run(() => win32Migration.List()); }
-                catch (Exception error) { win32Status += "\n回滚记录读取失败 · " + error.Message; }
+                win32Receipts = null;
+                try { win32Receipts = await Task.Run(() => win32Migration.History(readWin32Apps, CancellationToken.None)); }
+                catch (Exception error) { win32Status += "\n迁移历史读取失败 · " + error.Message; }
             }
             win32Applying = false;
             win32Operation = null;

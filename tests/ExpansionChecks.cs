@@ -114,6 +114,11 @@ internal static class ExpansionChecks
             "The old path must use the destination while retaining the original for recovery.");
         var restarted = new Win32Migration(journal, fixture, path => { });
         var saved = restarted.List().Single();
+        var active = restarted.History(apps, CancellationToken.None).Single();
+        Require(active.Name == app.Name && active.Source == original && active.Destination == receipt.Destination &&
+            active.Status == "已迁移" && active.CanRollback && active.CanClean, "Active history must identify both paths and actions.");
+        var invalid = restarted.History(token => new InstalledApp[0], CancellationToken.None).Single();
+        Require(!invalid.CanRollback && !invalid.CanClean, "Missing registration must disable history actions.");
         restarted.Rollback(saved, apps, CancellationToken.None);
         Require(!File.GetAttributes(original).HasFlag(FileAttributes.ReparsePoint) && File.ReadAllText(payload) == "approved test data" &&
             File.ReadAllText(Path.Combine(receipt.Destination, "app.dat")) == "new test data",
@@ -212,6 +217,18 @@ internal static class ExpansionChecks
             File.Exists(Path.Combine(toClean.Destination, @"details\allocated.dat")),
             "Confirmed cleanup must remove only the backup and must not alter the active destination.");
         Require(!migration.List().Any(record => record.Id == toClean.Id), "A removed backup must no longer appear as restorable.");
+        var history = new Win32Migration(journal, fixture, path => { }).History(apps, CancellationToken.None);
+        var restored = history.Single(record => record.Id == saved.Id);
+        var cleaned = history.Single(record => record.Id == toClean.Id);
+        Require(restored.Status == "已回滚" && !restored.CanRollback && !restored.CanClean &&
+            cleaned.Status == "副本已清理" && !cleaned.CanRollback && !cleaned.CanClean &&
+            restored.Destination != cleaned.Destination, "Repeated migrations must have distinct persistent outcomes.");
+        File.Delete(Path.Combine(journal, saved.Id.ToString("N") + ".json.restored"));
+        Require(restarted.History(apps, CancellationToken.None).Single(record => record.Id == saved.Id).Status == "已回滚",
+            "A legacy rollback must remain identifiable after migrating the same app again.");
+        File.Delete(Path.Combine(journal, toClean.Id.ToString("N") + ".json.cleaned"));
+        var legacy = restarted.History(apps, CancellationToken.None).Single(record => record.Id == toClean.Id);
+        Require(legacy.Status == "副本缺失" && !legacy.CanRollback && !legacy.CanClean, "Missing legacy backup must not imply confirmed cleanup.");
         Expect<IOException>(() => migration.Rollback(toClean, apps, CancellationToken.None), "A cleaned backup cannot be restored.");
 
         var pendingSource = Directory.CreateDirectory(Path.Combine(fixture, "pending-app")).FullName;
@@ -233,12 +250,17 @@ internal static class ExpansionChecks
             File.Exists(Path.Combine(stopped.RemainingFolder, "lock.dat")), "A partial cleanup must preserve locked files and retire the rollback backup.");
         var interruptedCleanup = restarted.List().Single(record => record.Id == pending.Id);
         Require(interruptedCleanup.CleanupStarted, "Incomplete cleanup must remain recoverable as cleanup after restarting.");
+        var partial = restarted.History(pendingApps, CancellationToken.None).Single(record => record.Id == pending.Id);
+        Require(partial.Status == "清理未完成" && !partial.CanRollback && partial.CanClean, "Interrupted cleanup must allow only cleanup.");
         Expect<IOException>(() => restarted.Rollback(interruptedCleanup, pendingApps, CancellationToken.None),
             "Rolling back from a partially deleted backup must be blocked.");
         var resume = restarted.PreviewBackupCleanup(interruptedCleanup, pendingApps, true, CancellationToken.None);
         Require(resume.FileCount == 1 && restarted.CleanBackup(resume, pendingApps, true, CancellationToken.None).Completed &&
             File.ReadAllText(Path.Combine(pendingSource, "lock.dat")) == "locked fixture",
             "Retry must preview and delete only the remaining backup files and preserve the live app.");
+        Require(restarted.History(pendingApps, CancellationToken.None).Single(record => record.Id == pending.Id).Status == "副本已清理",
+            "A successful retry must finalize history.");
+        Console.WriteLine("PASS: Win32 history, registration checks, repeated migrations, rollback, legacy records, interrupted and completed cleanup.");
         Console.WriteLine("PASS: actual Win32 migration of fixture files, persisted rollback, post-rename failure recovery, and cancellation.");
         Console.WriteLine("PASS: separate backup cleanup confirmations, preview size, stale/new data and junction protection, and verified deletion.");
     }

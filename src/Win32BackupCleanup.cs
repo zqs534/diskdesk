@@ -156,7 +156,7 @@ namespace DiskDesk
             return entries.OrderBy(entry => entry.Relative, StringComparer.OrdinalIgnoreCase).ToList();
         }
 
-        private static Win32BackupCleanupResult DeleteBackup(Win32BackupCleanupPlan plan, Win32MigrationReceipt saved, string folder, CancellationToken token)
+        private Win32BackupCleanupResult DeleteBackup(Win32BackupCleanupPlan plan, Win32MigrationReceipt saved, string folder, CancellationToken token)
         {
             var result = new Win32BackupCleanupResult { RemainingFolder = folder };
             var before = ReadFreeSpace(folder);
@@ -189,6 +189,7 @@ namespace DiskDesk
                 if (!CopyObject.RemoveBackupEntry(folder, true, root))
                     throw new IOException("仍有内容或无法核对回滚副本根目录。剩余内容已保留。");
                 result.RemainingFolder = null;
+                MarkOutcome(saved, ".cleaned");
             }
             catch (OperationCanceledException)
             {

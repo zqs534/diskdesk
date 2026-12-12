@@ -26,6 +26,10 @@ namespace DiskDesk
         public string Backup { get { return WorkPath(Source, Id, "-backup"); } }
         internal string CleaningBackup { get { return WorkPath(Source, Id, "-cleanup"); } }
         public bool CleanupStarted { get; internal set; }
+        public string Status { get; internal set; }
+        public bool CanRollback { get; internal set; }
+        public bool CanClean { get; internal set; }
+        public string RollbackLabel { get { return CanRollback ? "可回滚" : "不可回滚"; } }
         internal string ParkedLink { get { return WorkPath(Source, Id, "-link"); } }
 
         public Win32MigrationReceipt(Guid id, Win32MigrationPlan plan, string destinationKey, string linkKey)
@@ -122,7 +126,11 @@ namespace DiskDesk
                 }
                 catch (Exception error)
                 {
-                    try { Restore(receipt); }
+                    try
+                    {
+                        Restore(receipt);
+                        MarkOutcome(receipt, ".restored");
+                    }
                     catch (Exception restoreError)
                     {
                         throw new IOException("自动回滚受阻。请保留恢复记录及原目录副本 " + receipt.Backup + "。"
@@ -135,18 +143,27 @@ namespace DiskDesk
 
         public IReadOnlyList<Win32MigrationReceipt> List()
         {
+            return ReadReceipts(true);
+        }
+
+        private IReadOnlyList<Win32MigrationReceipt> ReadReceipts(bool backupsOnly)
+        {
             if (!Directory.Exists(journal)) return new Win32MigrationReceipt[0];
             CopyObject.ReadPath(journal, true);
             var results = new List<Win32MigrationReceipt>();
-            foreach (var file in Directory.EnumerateFiles(journal, "*.json"))
+            foreach (var file in new DirectoryInfo(journal).EnumerateFiles("*.json").OrderByDescending(entry => entry.LastWriteTimeUtc))
             {
                 Guid id;
-                if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(file), "N", out id)) continue;
+                if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(file.Name), "N", out id)) continue;
                 try
                 {
                     var receipt = Read(id);
-                    receipt.CleanupStarted = Exists(receipt.CleaningBackup);
-                    if (receipt.CleanupStarted || Exists(receipt.Backup)) results.Add(receipt);
+                    if (backupsOnly)
+                    {
+                        receipt.CleanupStarted = Exists(receipt.CleaningBackup);
+                        if (!receipt.CleanupStarted && !Exists(receipt.Backup)) continue;
+                    }
+                    results.Add(receipt);
                 }
                 catch (SerializationException) { }
                 catch (IOException) { }
@@ -154,6 +171,68 @@ namespace DiskDesk
                 catch (UnauthorizedAccessException) { }
             }
             return results;
+        }
+
+        public IReadOnlyList<Win32MigrationReceipt> History(Func<CancellationToken, IReadOnlyList<InstalledApp>> apps, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var records = ReadReceipts(false);
+            if (records.Count == 0) return records;
+            var installed = apps(token);
+            foreach (var item in records)
+            {
+                token.ThrowIfCancellationRequested();
+                try { item.Status = InspectHistory(item, installed); }
+                catch (IOException) { item.Status = "无法核实"; }
+                catch (UnauthorizedAccessException) { item.Status = "无权核实"; }
+            }
+            return records;
+        }
+
+        private string InspectHistory(Win32MigrationReceipt item, IReadOnlyList<InstalledApp> installed)
+        {
+            var path = RecordPath(item.Id);
+            if (Exists(path + ".restored")) return "已回滚";
+            if (Exists(path + ".cleaned")) return "副本已清理";
+            var backup = Exists(item.Backup);
+            item.CleanupStarted = Exists(item.CleaningBackup);
+            if (!backup && !item.CleanupStarted)
+            {
+                // Legacy receipts lack a completion marker. A missing backup alone proves no outcome.
+                if (Exists(item.ParkedLink) && CopyObject.ReadJunctionKey(item.ParkedLink, item.Destination) == item.LinkKey)
+                    return "已回滚";
+                if (Exists(item.Source) && (File.GetAttributes(item.Source) & FileAttributes.ReparsePoint) == 0 &&
+                    CopyObject.ReadPath(item.Source, true).Key == item.SourceKey) return "已回滚";
+                return "副本缺失";
+            }
+            if (backup && item.CleanupStarted) return "副本冲突";
+            try { CheckRegistration(item, installed); }
+            catch (IOException) { return "登记已变化"; }
+            RequirePrivateDirectory(Path.GetDirectoryName(item.Source));
+            var folder = backup ? item.Backup : item.CleaningBackup;
+            if (CopyObject.ReadPath(folder, true).Key != item.SourceKey) return "副本已变化";
+            if (!Exists(item.Source))
+            {
+                item.CanRollback = backup;
+                return "原路径缺失";
+            }
+            if (Exists(item.ParkedLink) || CopyObject.ReadJunctionKey(item.Source, item.Destination) != item.LinkKey)
+                return "原路径异常";
+            CheckDestination(item);
+            item.CanRollback = backup;
+            item.CanClean = true;
+            return backup ? "已迁移" : "清理未完成";
+        }
+
+        // Keep the original receipt immutable. A history write failure must not undo a completed operation.
+        private void MarkOutcome(Win32MigrationReceipt item, string suffix)
+        {
+            try
+            {
+                using (new FileStream(RecordPath(item.Id) + suffix, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
 
         public void Rollback(Win32MigrationReceipt receipt, Func<CancellationToken, IReadOnlyList<InstalledApp>> apps, CancellationToken token)
@@ -170,6 +249,7 @@ namespace DiskDesk
                 requireClosed(saved.Destination);
                 token.ThrowIfCancellationRequested();
                 Restore(saved);
+                MarkOutcome(saved, ".restored");
             }
         }
 

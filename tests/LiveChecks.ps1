@@ -89,6 +89,16 @@ function Open-CleaningOptions {
     Invoke-Control '可清理项'
 }
 
+function Assert-MigrationHistory([string]$Status, [bool]$Active) {
+    $label = if ($Active) { '可回滚' } else { '不可回滚' }
+    $expected = "测试 Win32 软件 · $Status · $label`n原路径  $source`n新路径  $target\Win32 Installed"
+    $null = Wait-Until { Find-Control $expected } "migration history $Status"
+    foreach ($action in '回滚 Win32 迁移','清理回滚副本') {
+        $button = Find-Control $action ([System.Windows.Automation.ControlType]::Button)
+        if (!$button -or $button.Current.IsEnabled -ne $Active) { throw "Wrong action state for $action after $Status" }
+    }
+}
+
 function Read-Partitions {
     Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_Partition
 }
@@ -210,6 +220,8 @@ try {
         $file = Join-Path $source 'fake-app.exe'
         [IO.File]::WriteAllText($file, 'test data only')
         Invoke-Control '软件迁移'
+        Invoke-Control '迁移历史'
+        $null = Wait-Until { Find-Control '暂无 Win32 迁移记录。' } 'empty migration history'
         Invoke-Control '读取 Win32 软件'
         Select-Option '已安装的 Win32 软件' '测试 Win32 软件 1.0'
         Set-Field 'Win32 目标父目录' $target
@@ -228,6 +240,7 @@ try {
             $window = $owner
             $null = Wait-Until { Find-Control '回滚 Win32 迁移' ([System.Windows.Automation.ControlType]::Button) } 'verified Win32 migration'
             $destination = Join-Path $target 'Win32 Installed/fake-app.exe'
+            Assert-MigrationHistory '已迁移' $true
             if (-not ((Get-Item -LiteralPath $source).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                 (Get-Content -LiteralPath $destination -Raw) -ne 'test data only') { throw 'Execution did not switch the fixture installation path.' }
             if ($Win32BackupCleanupFixture) {
@@ -258,7 +271,10 @@ try {
                 $window = Get-OwnedDialog '永久删除回滚副本'
                 Invoke-Control '永久删除'
                 $window = $owner
-                $null = Wait-Until { Find-Control '暂无保留的回滚副本。' } 'completed backup cleanup'
+                Assert-MigrationHistory '副本已清理' $false
+                Invoke-Control '刷新迁移历史'
+                $null = Wait-Until { Find-Control '已读取 Win32 迁移历史。' } 'history refresh'
+                Assert-MigrationHistory '副本已清理' $false
                 if ((Test-Path -LiteralPath $backup[0].FullName) -or (Get-Content -LiteralPath $destination -Raw) -ne 'test data only' -or
                     (Get-Content -LiteralPath $file -Raw) -ne 'test data only') { throw 'Backup cleanup changed the fixture app or failed to remove the approved backup.' }
                 Write-Output 'PASS: both Win32 cleanup confirmation cancellations preserve the fixture, and confirmed cleanup deletes only its backup.'
@@ -269,6 +285,7 @@ try {
             Invoke-Control '恢复原目录'
             $window = $owner
             $null = Wait-Until { Find-Control 'Win32 回滚完成。目标目录已保留。' } 'Win32 rollback'
+            Assert-MigrationHistory '已回滚' $false
             if (((Get-Item -LiteralPath $source).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                 (Get-Content -LiteralPath $file -Raw) -ne 'test data only' -or !(Test-Path -LiteralPath $destination)) {
                 throw 'Win32 rollback should restore the original directory and preserve the target copy.'
