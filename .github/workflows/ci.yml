@@ -1,0 +1,124 @@
+name: CI & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    name: Build & Headless Fixture Checks
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build single-file portable EXE via system csc.exe
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\build.ps1
+          $exe = '便携版\磁盘管家.exe'
+          if (-not (Test-Path -LiteralPath $exe)) {
+            throw "Expected build output not found: $exe"
+          }
+          $item = Get-Item -LiteralPath $exe
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Built: $($item.FullName) ($($item.Length) bytes, FileVersion=$($item.VersionInfo.FileVersion))"
+          Write-Host "SHA-256: $hash"
+
+      # 仅运行可在 headless Windows Runner 稳定通过的隔离夹具测试（tests/FixtureChecks.ps1）：
+      # - ReadOnlyChecks / ExpansionChecks / CleanupChecks 全部在 %TEMP% 下独立 NTFS 临时目录运行，
+      #   使用模拟软件登记与模拟 Storage PowerShell 命令，不触碰真实已安装软件或磁盘分区，并在结束时自动清理。
+      # - 不在 CI 中运行 tests/LiveChecks.ps1（含 CleanupUiHost.cs）：该脚本通过 UIAutomationClient
+      #   驱动 WPF 窗口与模式对话框，强依赖交互式桌面会话（无头 Runner 易出现无窗口句柄或超时），
+      #   且非 Fixture 模式会读取本机真实磁盘、应用清单并留下未自动清理的临时目录。
+      # - 不在 CI 中运行 tests/RecycleChecks.cs：该用例直接读写当前系统盘的真实 Windows Shell 回收站，
+      #   受无头环境 Shell 与回收站策略影响，不适合作为 CI 稳定门禁。
+      - name: Run headless fixture tests (FixtureChecks.ps1)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\FixtureChecks.ps1
+          if ($LASTEXITCODE -ne 0) {
+            throw "FixtureChecks.ps1 failed with exit code $LASTEXITCODE"
+          }
+
+  release:
+    name: Build & Publish GitHub Release
+    needs: build-and-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+
+      - name: Build portable EXE and generate SHA256SUMS.txt
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\build.ps1
+          $builtExe = '便携版\磁盘管家.exe'
+          if (-not (Test-Path -LiteralPath $builtExe)) {
+            throw "Expected build output not found: $builtExe"
+          }
+
+          $releaseDir = Join-Path $PWD 'release-assets'
+          New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
+
+          # GitHub Releases API 会规范化/替换非 ASCII（含中文）资产文件名，
+          # 为避免上传后文件名被改写并与 SHA256SUMS.txt 不匹配（同时延续 v0.8.0 的 DiskDesk-v0.8.0.exe 命名习惯），
+          # 将刚构建出的 便携版\磁盘管家.exe 原样复制为 ASCII 版本文件名 DiskDesk-<tag>.exe 并计算 SHA-256。
+          $releaseExeName = "DiskDesk-$env:TAG_NAME.exe"
+          $releaseExePath = Join-Path $releaseDir $releaseExeName
+          Copy-Item -LiteralPath $builtExe -Destination $releaseExePath -Force
+
+          $hash = (Get-FileHash -LiteralPath $releaseExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsPath = Join-Path $releaseDir 'SHA256SUMS.txt'
+          [IO.File]::WriteAllText($sumsPath, "$hash  $releaseExeName`n", [Text.UTF8Encoding]::new($false))
+
+          Write-Host "Release EXE: $releaseExeName"
+          Write-Host "SHA256SUMS.txt:"
+          Get-Content -LiteralPath $sumsPath
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releaseDir = Join-Path $PWD 'release-assets'
+          $releaseExe = Join-Path $releaseDir "DiskDesk-$env:TAG_NAME.exe"
+          $sumsFile = Join-Path $releaseDir 'SHA256SUMS.txt'
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $null = gh release view "$env:TAG_NAME" 2>&1
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($releaseExists) {
+            gh release upload "$env:TAG_NAME" $releaseExe $sumsFile --clobber
+          } else {
+            gh release create "$env:TAG_NAME" $releaseExe $sumsFile --title "DiskDesk $env:TAG_NAME" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to publish GitHub Release for $env:TAG_NAME (exit $LASTEXITCODE)"
+          }
