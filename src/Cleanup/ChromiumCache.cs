@@ -38,7 +38,7 @@ namespace DiskDesk
             new ElectronAppSpec("obsidian", "Obsidian 缓存", "Obsidian", "Obsidian"),
             new ElectronAppSpec("Feishu", "飞书缓存", "Feishu|Lark", "飞书"),
             new ElectronAppSpec("Lark", "Lark 缓存", "Lark|Feishu", "Lark"),
-            new ElectronAppSpec("LarkShell", "飞书内核缓存", "Feishu|Lark", "飞书")
+            new ElectronAppSpec("LarkShell", "飞书内核缓存", "Feishu|Lark|LarkShell", "飞书")
         };
 
         private static readonly string[] ElectronCacheSubfolders = new[]

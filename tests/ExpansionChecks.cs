@@ -87,6 +87,7 @@ internal static class ExpansionChecks
         StoreMoveChecks();
         Win32PreviewChecks(root, args.Length > 1 ? args[1] : null);
         Win32ExecutionChecks(root);
+        DevCacheMigrationChecks(root);
         GeneralPartitionChecks();
         Console.WriteLine("PASS: partition resize bounds, adjacent space, encryption and paging gates, stale partition rejection, and frozen Store move preview.");
         Console.WriteLine("PASS: portable copy preview, cancellation, verified copy, collision protection, source integrity, junctions, and partition extension checks.");
@@ -640,5 +641,118 @@ function Set-Partition {
         view.Disks[0].Partitions.Remove(f);
         view.Disks.Add(new LayoutDisk { Number = 1, Style = 2, Bytes = 128 * g, Partitions = { f } });
         Require(TransferPlan.Create(view, "M:", "R:", 30 * g).Error != null, "A transfer across physical disks is invalid.");
+    }
+
+    private sealed class MemoryEnvironmentStore : IUserEnvironmentStore
+    {
+        public readonly System.Collections.Generic.Dictionary<string, string> Values =
+            new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        public string Get(string name)
+        {
+            string value;
+            return Values.TryGetValue(name, out value) ? value : null;
+        }
+
+        public void Set(string name, string value)
+        {
+            if (String.IsNullOrEmpty(value)) Values.Remove(name);
+            else Values[name] = value;
+        }
+    }
+
+    private static void DevCacheMigrationChecks(string root)
+    {
+        var fixture = Directory.CreateDirectory(Path.Combine(root, "dev-cache-migration")).FullName;
+        var localApp = Directory.CreateDirectory(Path.Combine(fixture, "LocalAppData")).FullName;
+        var profile = Directory.CreateDirectory(Path.Combine(fixture, "UserProfile")).FullName;
+        var targetRoot = Directory.CreateDirectory(Path.Combine(fixture, "MovedCaches")).FullName;
+        var receiptsDir = Path.Combine(fixture, "receipts");
+        var env = new MemoryEnvironmentStore();
+        var paths = new DevCacheEnvironmentPaths { LocalAppData = localApp, UserProfile = profile };
+
+        // 1. Overlapping path and low space pre-checks + junction blocking.
+        var pipSource = Directory.CreateDirectory(Path.Combine(localApp, @"pip\Cache")).FullName;
+        var pipWheel = Path.Combine(pipSource, "demo.whl");
+        File.WriteAllBytes(pipWheel, new byte[256]);
+        var overlapSub = Directory.CreateDirectory(Path.Combine(pipSource, "sub")).FullName;
+
+        var lowSpaceMigrator = new DevCacheMigration(receiptsDir, env, paths, drive => 100);
+        var lowSpacePlan = lowSpaceMigrator.Prepare("pip", targetRoot, CancellationToken.None);
+        Require(lowSpacePlan.Block != null && lowSpacePlan.Block.Contains("可用空间"),
+            "Prepare must block migration when target volume free space is smaller than cache size.");
+        Expect<IOException>(() => lowSpaceMigrator.Execute(lowSpacePlan, CancellationToken.None),
+            "Execute must reject blocked low-space plan.");
+
+        var migrator = new DevCacheMigration(receiptsDir, env, paths);
+        var overlapInsideSource = migrator.Prepare("pip", overlapSub, CancellationToken.None);
+        Require(overlapInsideSource.Block != null, "Prepare must block target inside source.");
+
+        var parentContainsSource = Directory.CreateDirectory(Path.Combine(fixture, "pip-parent")).FullName;
+        var nestedSourceParent = Directory.CreateDirectory(Path.Combine(parentContainsSource, "pip-cache")).FullName;
+        var nestedPip = Directory.CreateDirectory(Path.Combine(nestedSourceParent, "inner")).FullName;
+        File.WriteAllBytes(Path.Combine(nestedPip, "a.bin"), new byte[16]);
+        env.Set("PIP_CACHE_DIR", nestedPip);
+        var overlapTargetEqualsOrContains = migrator.Prepare("pip", parentContainsSource, CancellationToken.None);
+        Require(overlapTargetEqualsOrContains.Block != null, "Prepare must block overlapping destination containing source.");
+        env.Set("PIP_CACHE_DIR", null);
+
+        var uvSourceJunction = Path.Combine(localApp, @"uv\cache");
+        Directory.CreateDirectory(Path.GetDirectoryName(uvSourceJunction));
+        MigrationJunction.Create(uvSourceJunction, pipSource);
+        try
+        {
+            var junctionPlan = migrator.Prepare("uv", targetRoot, CancellationToken.None);
+            Require(junctionPlan.Block != null, "Prepare must block when cache source itself is a reparse point.");
+        }
+        finally
+        {
+            if (Directory.Exists(uvSourceJunction)) Directory.Delete(uvSourceJunction);
+        }
+
+        // 2. End-to-end copy, receipt persistence, env var write, rollback clearing previously unset var, duplicate rollback block.
+        var pipPlan = migrator.Prepare("pip", targetRoot, CancellationToken.None);
+        Require(pipPlan.Block == null && !pipPlan.HadPreviousValue && pipPlan.FileCount == 1 && pipPlan.Bytes == 256,
+            "Valid pip plan should pass pre-checks with no prior env var.");
+        var pipReceipt = migrator.Execute(pipPlan, CancellationToken.None);
+        Require(!pipReceipt.Restored && pipReceipt.EnvVar == "PIP_CACHE_DIR" && !pipReceipt.HadPreviousValue &&
+            File.Exists(pipWheel) && File.Exists(Path.Combine(pipReceipt.Destination, "demo.whl")) &&
+            env.Get("PIP_CACHE_DIR") == pipReceipt.Destination && File.Exists(pipReceipt.ReceiptPath),
+            "Execute must copy+verify files, preserve source directory, persist receipt, and write user env var.");
+
+        var history = migrator.History();
+        Require(history.Count == 1 && history[0].Id == pipReceipt.Id && !history[0].Restored,
+            "History must list applied migration receipt.");
+
+        var rolledBack = migrator.Rollback(pipReceipt.Id);
+        Require(rolledBack.Restored && env.Get("PIP_CACHE_DIR") == null && !env.Values.ContainsKey("PIP_CACHE_DIR") &&
+            Directory.Exists(pipSource) && Directory.Exists(pipReceipt.Destination),
+            "Rollback must clear previously unset env var and keep both source and copied destination folders.");
+        Expect<InvalidOperationException>(() => migrator.Rollback(pipReceipt.Id),
+            "Duplicate rollback of pip receipt must be rejected.");
+
+        // 3. Rollback restoring an existing prior env value (GRADLE_USER_HOME).
+        var customGradlePrev = Directory.CreateDirectory(Path.Combine(fixture, "ExistingGradleHome")).FullName;
+        var gradleJar = Path.Combine(customGradlePrev, "dep.jar");
+        File.WriteAllBytes(gradleJar, new byte[128]);
+        env.Set("GRADLE_USER_HOME", customGradlePrev);
+
+        var gradlePlan = migrator.Prepare("gradle", targetRoot, CancellationToken.None);
+        Require(gradlePlan.Block == null && gradlePlan.HadPreviousValue && gradlePlan.PreviousValue == customGradlePrev,
+            "Prepare must record existing user env var value before migration.");
+        var gradleReceipt = migrator.Execute(gradlePlan, CancellationToken.None);
+        Require(env.Get("GRADLE_USER_HOME") == gradleReceipt.Destination &&
+            File.Exists(Path.Combine(gradleReceipt.Destination, "dep.jar")),
+            "Execute must update GRADLE_USER_HOME to migrated copy.");
+
+        var restoredGradle = migrator.Rollback(gradleReceipt.Id);
+        Require(restoredGradle.Restored && env.Get("GRADLE_USER_HOME") == customGradlePrev,
+            "Rollback must restore the prior user env var value verbatim.");
+        Expect<InvalidOperationException>(() => migrator.Rollback(gradleReceipt.Id),
+            "Duplicate rollback of gradle receipt must be rejected.");
+        Require(migrator.History().Count == 2 && migrator.History().All(r => r.Restored),
+            "All completed rollback receipts should remain auditable in History.");
+
+        Console.WriteLine("PASS: isolated dev-cache migration enforces overlap/space/reparse gates, copies+verifies, persists receipts, and rolls back env vars safely.");
     }
 }

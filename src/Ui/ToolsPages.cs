@@ -38,8 +38,9 @@ namespace DiskDesk
         private void Migration()
         {
             migrationProgress = null;
-            Heading("软件迁移", "预检 Win32 软件、复制绿色软件，或移动受支持的商店应用。");
+            Heading("软件迁移", "预检 Win32 软件、迁移开发缓存环境变量、复制绿色软件，或移动受支持的商店应用。");
             content.Children.Add(Win32MigrationCard());
+            content.Children.Add(DevCacheMigrationCard());
             var settings = new StackPanel();
             settings.Children.Add(ui.Text("绿色软件复制", 17, ui.Ink, true));
             var source = PathField(settings, "绿色软件目录", migrationSource, "请选择绿色软件目录");

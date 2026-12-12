@@ -94,6 +94,80 @@ namespace DiskDesk
             }
             if (diskCount > maxDiskCards)
                 panel.Children.Add(ui.Text("虚拟磁盘共 " + diskCount + " 个，仅展示最大的 " + maxDiskCards + " 个，全部计入合计。", 13, ui.Muted));
+            KnownUserFoldersSection(panel);
+        }
+
+        private void KnownUserFoldersSection(StackPanel panel)
+        {
+            ui.LabelIn(panel, "系统盘已知用户文件夹（只读诊断与原生迁移引导）", 16, ui.Ink, new Thickness(0, 16, 0, 4), true);
+            ui.LabelIn(panel, "仅检测下载、文档、图片、视频是否仍位于系统盘并统计逻辑大小，严格跳过重解析点与云盘占位符，绝不修改外壳注册表。",
+                12, ui.Muted, new Thickness(0, 0, 0, 6));
+            ui.LabelIn(panel, "安全迁移方式：在资源管理器中右键文件夹 → 属性 → 位置 → 移动，选择其他磁盘的新目录并由系统完成转移。",
+                12, ui.BlueInk, new Thickness(0, 0, 0, 10));
+
+            if (diagnosticsReport.UserFolders.Count == 0)
+            {
+                panel.Children.Add(ui.Text("当前诊断卷不是系统盘，或未检测到用户个人文件夹路径。", 13, ui.Muted));
+                return;
+            }
+
+            foreach (var folder in diagnosticsReport.UserFolders)
+                panel.Children.Add(KnownUserFolderCard(folder));
+        }
+
+        private Border KnownUserFolderCard(KnownUserFolderItem folder)
+        {
+            var body = new StackPanel();
+            var top = new DockPanel();
+            if (folder.OnSystemDrive && !folder.SkippedAsLink)
+            {
+                var size = ui.Text(folder.Size, 15, ui.BlueInk, true);
+                size.VerticalAlignment = VerticalAlignment.Center;
+                size.Margin = new Thickness(12, 0, 0, 0);
+                size.ToolTip = folder.ExactSize + " · " + folder.FileCount.ToString("N0") + " 个文件";
+                DockPanel.SetDock(size, Dock.Right);
+                top.Children.Add(size);
+            }
+
+            var titleRow = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+            string badgeText = !folder.OnSystemDrive ? "已位于其他盘" : folder.SkippedAsLink ? "已跳过链接/云盘" : "仍在系统盘";
+            string badgeTheme = !folder.OnSystemDrive ? "BadgeSuccess" : folder.SkippedAsLink ? "BadgeNeutral" : "BadgeWarning";
+            var pill = ui.Pill(badgeText, badgeTheme);
+            pill.Margin = new Thickness(0, 0, 9, 0);
+            pill.VerticalAlignment = VerticalAlignment.Center;
+            titleRow.Children.Add(pill);
+            var title = ui.Text(folder.Name, 14, ui.Ink, true);
+            title.VerticalAlignment = VerticalAlignment.Center;
+            titleRow.Children.Add(title);
+            top.Children.Add(titleRow);
+            body.Children.Add(top);
+
+            string detail = "当前路径  " + folder.Path;
+            if (folder.OnSystemDrive && !folder.SkippedAsLink)
+                detail += "  ·  " + folder.FileCount.ToString("N0") + " 个文件";
+            ui.LabelIn(body, detail, 12, ui.Muted, new Thickness(0, 5, 0, 0));
+            if (folder.SkippedLinks + folder.SkippedErrors > 0)
+            {
+                ui.LabelIn(body, "统计时已跳过 " + folder.SkippedLinks.ToString("N0") + " 处链接或云占位、"
+                    + folder.SkippedErrors.ToString("N0") + " 处无法读取位置。", 12, ui.Muted, new Thickness(0, 3, 0, 0));
+            }
+            ui.LabelIn(body, folder.Advice, 12, ui.Ink, new Thickness(0, 6, 0, 0));
+
+            var actions = ui.Actions();
+            var targetPath = folder.Path;
+            actions.Children.Add(ui.Button("打开文件夹", () => OpenKnownUserFolder(targetPath)));
+            body.Children.Add(actions);
+            return ui.Card(body);
+        }
+
+        private void OpenKnownUserFolder(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+            {
+                MessageBox.Show(window, "目录不存在或已移动：" + path, "无法打开文件夹");
+                return;
+            }
+            OpenFolderPath(path);
         }
 
         private Border SpaceHogCard(SpaceHogItem item)
@@ -157,6 +231,8 @@ namespace DiskDesk
             actions.Children.Add(ui.Button("打开所在文件夹", () => OpenDiagnosticLocation(target)));
             if (!String.IsNullOrWhiteSpace(item.SuggestedCommand))
                 actions.Children.Add(ui.Button("复制建议命令", () => CopyDiagnosticCommand(target.SuggestedCommand)));
+            if (!String.IsNullOrWhiteSpace(item.EnvToolId))
+                actions.Children.Add(ui.Button("前往环境变量迁移", () => JumpToDevCacheMigration(target.EnvToolId), available: NativeIdle));
             body.Children.Add(actions);
 
             return ui.Card(body);
@@ -170,7 +246,7 @@ namespace DiskDesk
 
         private async void StartDiagnostics()
         {
-            if (diagnosticsOperation != null || ScanVolume == null || cleaning || nativeApplying || win32Applying) return;
+            if (diagnosticsOperation != null || ScanVolume == null || cleaning || nativeApplying || win32Applying || devCacheApplying) return;
             var targetDrive = scanDrive;
             var operation = new CancellationTokenSource();
             diagnosticsOperation = operation;

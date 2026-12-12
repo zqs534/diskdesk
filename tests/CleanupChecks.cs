@@ -158,15 +158,17 @@ internal static class CleanupChecks
         var codeUser = Path.Combine(codeRoot, "User");
         var discordGpu = Path.Combine(roaming, @"discord\GPUCache");
         var feishuCache = Path.Combine(roaming, @"Feishu\Cache\Cache_Data");
+        var larkShellCache = Path.Combine(roaming, @"LarkShell\Cache\Cache_Data");
         var obsidianCache = Path.Combine(roaming, @"obsidian\Cache\Cache_Data");
         var outside = Path.Combine(root, "ElectronOutside");
-        foreach (var dir in new[] { codeCache, codeJs, codeUser, discordGpu, feishuCache, obsidianCache, outside })
+        foreach (var dir in new[] { codeCache, codeJs, codeUser, discordGpu, feishuCache, larkShellCache, obsidianCache, outside })
             Directory.CreateDirectory(dir);
 
         var codeData = WriteCacheBlock(codeCache, 0);
         var simpleJs = WriteSimpleCacheEntry(codeJs, "0123456789abcdef_0");
         var discordData = WriteCacheBlock(discordGpu, 1);
         var feishuData = WriteCacheBlock(feishuCache, 2);
+        var larkShellData = WriteCacheBlock(larkShellCache, 0);
         var outsideBlock = WriteCacheBlock(outside, 3);
         var hardLink = Path.Combine(codeCache, "data_3");
         Require(CreateHardLink(hardLink, outsideBlock, IntPtr.Zero), "Electron fixture should include a hard link.");
@@ -187,30 +189,38 @@ internal static class CleanupChecks
 
             var preview = engine.Preview(CancellationToken.None);
             var item = preview.Items.Single(entry => entry.Id == ChromiumCache.ElectronCategory);
-            Require(!item.Picked && item.Category == "应用缓存" && item.Count == 4,
+            Require(!item.Picked && item.Category == "应用缓存" && item.Count == 5,
                 "Electron cache category must aggregate valid caches across supported apps and stay unchecked.");
 
             var plan = engine.Prepare(new[] { item.Id }, CancellationToken.None);
             Require(plan.Files.Select(file => file.Path).OrderBy(p => p)
-                .SequenceEqual(new[] { codeData, simpleJs, discordData, feishuData }.OrderBy(p => p)),
+                .SequenceEqual(new[] { codeData, simpleJs, discordData, feishuData, larkShellData }.OrderBy(p => p)),
                 "Electron plan must exclude User settings, non-cache files, hard links, and junction targets.");
 
             var dry = engine.DryRun(plan, plan.Files, CancellationToken.None);
-            Require(dry.Eligible == 1 && dry.Skipped == 3 &&
+            Require(dry.Eligible == 1 && dry.Skipped == 4 &&
                 dry.Details.All(d => d.Contains("正在运行")) &&
-                new[] { codeData, simpleJs, discordData, feishuData }.All(File.Exists),
+                new[] { codeData, simpleJs, discordData, feishuData, larkShellData }.All(File.Exists),
                 "DryRun must flag running Electron apps without touching files.");
 
             var blockedRun = engine.Execute(plan, CancellationToken.None, null, new[] { plan.Files.First(f => f.Path == codeData) });
             Require(blockedRun.Deleted == 0 && blockedRun.Skipped == 1 && File.Exists(codeData),
                 "Running Electron app must block deletion of its cache.");
 
+            // Only LarkShell process running must still block LarkShell cache deletion.
+            running.Clear();
+            running.Add("LarkShell");
+            var larkPlan = engine.Prepare(new[] { item.Id }, CancellationToken.None);
+            var larkBlocked = engine.Execute(larkPlan, CancellationToken.None, null, new[] { larkPlan.Files.First(f => f.Path == larkShellData) });
+            Require(larkBlocked.Deleted == 0 && larkBlocked.Skipped == 1 && File.Exists(larkShellData),
+                "Running LarkShell process must block LarkShell cache deletion.");
+
             running.Clear();
             var secondPlan = engine.Prepare(new[] { item.Id }, CancellationToken.None);
-            var approved = secondPlan.Files.Where(f => f.Path == codeData || f.Path == simpleJs || f.Path == feishuData).ToArray();
+            var approved = secondPlan.Files.Where(f => f.Path == codeData || f.Path == simpleJs || f.Path == feishuData || f.Path == larkShellData).ToArray();
             var outcome = engine.Execute(secondPlan, CancellationToken.None, null, approved);
-            Require(outcome.Deleted == 3 && outcome.Skipped == 0 &&
-                !File.Exists(codeData) && !File.Exists(simpleJs) && !File.Exists(feishuData),
+            Require(outcome.Deleted == 4 && outcome.Skipped == 0 &&
+                !File.Exists(codeData) && !File.Exists(simpleJs) && !File.Exists(feishuData) && !File.Exists(larkShellData),
                 "Closed Electron apps must allow verified cache deletion.");
             Require(new[] { discordData, fakeCache, randomJs, userSettings, hardLink, outsideBlock }.All(File.Exists),
                 "Unchecked caches, user settings, non-cache files, hard links, and outside files must remain intact.");

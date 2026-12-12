@@ -45,7 +45,8 @@ namespace DiskDesk
 
         public Workspace(Window window, string snapshots, DiskScanner scanner, Func<string, CleanupEngine> cleanupForDrive = null,
             Func<CancellationToken, IReadOnlyList<InstalledApp>> readWin32Apps = null, Win32Migration win32Migration = null,
-            Func<string, CancellationToken, Action<string>, SpaceDiagnosticsReport> inspectSpace = null)
+            Func<string, CancellationToken, Action<string>, SpaceDiagnosticsReport> inspectSpace = null,
+            DevCacheMigration devCacheMigration = null)
         {
             this.window = window;
             ui = new UiComponents(window);
@@ -55,7 +56,9 @@ namespace DiskDesk
             cleanupEngine = this.cleanupForDrive(scanDrive);
             this.readWin32Apps = readWin32Apps ?? (token => Inventory.ReadApps(token));
             var localApps = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            this.win32Migration = win32Migration ?? new Win32Migration(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(snapshots), "win32-migrations"), localApps);
+            var snapshotDir = System.IO.Path.GetDirectoryName(snapshots);
+            this.win32Migration = win32Migration ?? new Win32Migration(System.IO.Path.Combine(snapshotDir, "win32-migrations"), localApps);
+            this.devCacheMigration = devCacheMigration ?? new DevCacheMigration(System.IO.Path.Combine(snapshotDir, "dev-cache-migrations"));
             store = new SnapshotStore(snapshots);
             content = (StackPanel)window.FindName("Content");
             navigation = (StackPanel)window.FindName("Navigation");
@@ -63,7 +66,7 @@ namespace DiskDesk
             breadcrumb = (TextBlock)window.FindName("Breadcrumb");
             window.Closing += CancelCopyBeforeClosing;
             window.Closing += CancelCleanupBeforeClosing;
-            window.Closing += (sender, args) => { if (nativeApplying || win32Applying) args.Cancel = true; };
+            window.Closing += (sender, args) => { if (nativeApplying || win32Applying || devCacheApplying) args.Cancel = true; };
             window.Closed += (sender, args) =>
             {
                 closed = true;
@@ -73,6 +76,7 @@ namespace DiskDesk
                 if (layoutOperation != null) layoutOperation.Cancel();
                 if (cleanupOperation != null) cleanupOperation.Cancel();
                 if (win32Operation != null) win32Operation.Cancel();
+                if (devCacheOperation != null) devCacheOperation.Cancel();
                 if (diagnosticsOperation != null) diagnosticsOperation.Cancel();
             };
             Render();
@@ -160,7 +164,7 @@ namespace DiskDesk
 
         private void Nav(string label, string glyph, Action action, bool active)
         {
-            var button = ui.Button(label, action, "Nav", available: !cleaning && !nativeApplying && !win32Applying);
+            var button = ui.Button(label, action, "Nav", available: !cleaning && !nativeApplying && !win32Applying && !devCacheApplying);
             AutomationProperties.SetName(button, label);
             if (active) AutomationProperties.SetItemStatus(button, "当前页面");
             var row = new DockPanel();

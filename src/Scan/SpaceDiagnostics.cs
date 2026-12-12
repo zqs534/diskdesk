@@ -27,8 +27,25 @@ namespace DiskDesk
         public string BadgeTheme { get; set; }
         public string Advice { get; set; }
         public string SuggestedCommand { get; set; }
+        public string EnvToolId { get; set; }
         public int SkippedLinks { get; set; }
         public int SkippedErrors { get; set; }
+        public string Size { get { return Units.Size(Bytes); } }
+        public string ExactSize { get { return Bytes.ToString("N0") + " 字节"; } }
+    }
+
+    internal sealed class KnownUserFolderItem
+    {
+        public string Id { get; set; }
+        public string Name { get; set; }
+        public string Path { get; set; }
+        public bool OnSystemDrive { get; set; }
+        public bool SkippedAsLink { get; set; }
+        public long Bytes { get; set; }
+        public long FileCount { get; set; }
+        public int SkippedLinks { get; set; }
+        public int SkippedErrors { get; set; }
+        public string Advice { get; set; }
         public string Size { get { return Units.Size(Bytes); } }
         public string ExactSize { get { return Bytes.ToString("N0") + " 字节"; } }
     }
@@ -38,6 +55,7 @@ namespace DiskDesk
         public string VolumeRoot { get; set; }
         public DateTime CompletedAt { get; set; }
         public readonly List<SpaceHogItem> Items = new List<SpaceHogItem>();
+        public readonly List<KnownUserFolderItem> UserFolders = new List<KnownUserFolderItem>();
         public int SkippedLinks;
         public int SkippedErrors;
         public long TotalBytes
@@ -59,7 +77,10 @@ namespace DiskDesk
         public string LocalAppData { get; set; }
         public string AppData { get; set; }
         public string CommonAppData { get; set; }
+        public string Downloads { get; set; }
         public string Documents { get; set; }
+        public string Pictures { get; set; }
+        public string Videos { get; set; }
         public string NpmCache { get; set; }
         public string PnpmStore { get; set; }
         public string PipCache { get; set; }
@@ -70,14 +91,22 @@ namespace DiskDesk
 
         public static SpaceDiagnosticPaths FromEnvironment()
         {
+            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             return new SpaceDiagnosticPaths
             {
                 SystemDriveRoot = DiskLayout.SystemDriveRoot(Environment.GetEnvironmentVariable("SystemDrive")),
-                UserProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                UserProfile = userProfile,
                 LocalAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 AppData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 CommonAppData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-                Documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                Downloads = KnownFolderOrDefault(KnownFolderDownloads,
+                    String.IsNullOrWhiteSpace(userProfile) ? null : Path.Combine(userProfile, "Downloads")),
+                Documents = KnownFolderOrDefault(KnownFolderDocuments,
+                    Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)),
+                Pictures = KnownFolderOrDefault(KnownFolderPictures,
+                    Environment.GetFolderPath(Environment.SpecialFolder.MyPictures)),
+                Videos = KnownFolderOrDefault(KnownFolderVideos,
+                    Environment.GetFolderPath(Environment.SpecialFolder.MyVideos)),
                 NpmCache = FirstEnv("NPM_CONFIG_CACHE", "npm_config_cache"),
                 PnpmStore = FirstEnv("PNPM_STORE_DIR", "npm_config_store_dir"),
                 PipCache = Environment.GetEnvironmentVariable("PIP_CACHE_DIR"),
@@ -87,6 +116,35 @@ namespace DiskDesk
                 CargoHome = Environment.GetEnvironmentVariable("CARGO_HOME")
             };
         }
+
+        private static readonly Guid KnownFolderDownloads = new Guid("374DE290-123F-4565-9164-39C4925E467B");
+        private static readonly Guid KnownFolderDocuments = new Guid("FDD39AD0-238F-46AF-ADB4-6C85480369C7");
+        private static readonly Guid KnownFolderPictures = new Guid("33E28130-4E1E-4676-835A-98395C3BC3BB");
+        private static readonly Guid KnownFolderVideos = new Guid("18989B1D-99B5-455B-841C-AB7C74E4DDFC");
+        private const uint KfFlagDontVerify = 0x00004000;
+
+        private static string KnownFolderOrDefault(Guid folderId, string fallback)
+        {
+            IntPtr ptr = IntPtr.Zero;
+            try
+            {
+                if (SHGetKnownFolderPath(ref folderId, KfFlagDontVerify, IntPtr.Zero, out ptr) == 0 && ptr != IntPtr.Zero)
+                {
+                    var path = Marshal.PtrToStringUni(ptr);
+                    if (!String.IsNullOrWhiteSpace(path)) return path.Trim();
+                }
+            }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+            finally
+            {
+                if (ptr != IntPtr.Zero) Marshal.FreeCoTaskMem(ptr);
+            }
+            return fallback;
+        }
+
+        [DllImport("shell32.dll")]
+        private static extern int SHGetKnownFolderPath(ref Guid rfid, uint dwFlags, IntPtr hToken, out IntPtr ppszPath);
 
         private static string FirstEnv(params string[] names)
         {
@@ -129,6 +187,7 @@ namespace DiskDesk
             CheckVirtualDisks(normalizedRoot, paths, report, seen, token, progress);
             CheckDevCaches(normalizedRoot, paths, report, seen, token, progress);
             CheckChatData(normalizedRoot, paths, report, seen, token, progress);
+            CheckUserFolders(normalizedRoot, paths, report, token, progress);
 
             token.ThrowIfCancellationRequested();
             report.Items.Sort((a, b) =>
@@ -289,7 +348,7 @@ namespace DiskDesk
             {
                 InspectDirectory(root, path, "pip 包缓存", SpaceHogCategory.DevCache, "开发缓存", "BadgeInfo",
                     "Python pip 下载的 wheel 与源码包缓存。确认无安装任务后，可使用 pip 官方命令安全清理。",
-                    "pip cache purge", report, seen, token, progress);
+                    "pip cache purge", report, seen, token, progress, "pip");
             }
 
             var uvPaths = new List<string>();
@@ -299,7 +358,7 @@ namespace DiskDesk
             {
                 InspectDirectory(root, path, "uv 包缓存", SpaceHogCategory.DevCache, "开发缓存", "BadgeInfo",
                     "Python uv 工具的依赖与构建缓存。确认无运行中的 uv 任务后，可执行 uv 官方命令清理。",
-                    "uv cache clean", report, seen, token, progress);
+                    "uv cache clean", report, seen, token, progress, "uv");
             }
 
             var nugetPaths = new List<string>();
@@ -309,7 +368,7 @@ namespace DiskDesk
             {
                 InspectDirectory(root, path, "NuGet 全局包缓存", SpaceHogCategory.DevCache, "开发缓存", "BadgeInfo",
                     ".NET / NuGet 本地包缓存。清理后下次编译项目会自动重新拉取依赖，建议使用 dotnet CLI 清理。",
-                    "dotnet nuget locals all --clear", report, seen, token, progress);
+                    "dotnet nuget locals all --clear", report, seen, token, progress, "nuget");
             }
 
             var gradlePaths = new List<string>();
@@ -320,7 +379,7 @@ namespace DiskDesk
             {
                 InspectDirectory(root, path, "Gradle 构建与依赖缓存", SpaceHogCategory.DevCache, "开发缓存", "BadgeInfo",
                     "Gradle 下载的依赖与构建缓存。请先执行 gradle --stop 停止守护进程，再手动清理或迁移 GRADLE_USER_HOME。",
-                    null, report, seen, token, progress);
+                    null, report, seen, token, progress, "gradle");
             }
 
             var cargoPaths = new List<string>();
@@ -331,7 +390,7 @@ namespace DiskDesk
             {
                 InspectDirectory(root, path, "Cargo Registry 缓存", SpaceHogCategory.DevCache, "开发缓存", "BadgeInfo",
                     "Rust Cargo 的 crate 索引与源码缓存（不含 .cargo\\bin 已安装工具）。确认无编译任务后可按需清理旧缓存，或通过环境变量 CARGO_HOME 迁至其他磁盘。",
-                    null, report, seen, token, progress);
+                    null, report, seen, token, progress, "cargo");
             }
         }
 
@@ -410,9 +469,85 @@ namespace DiskDesk
             finally { FindClose(handle); }
         }
 
+        private static void CheckUserFolders(string root, SpaceDiagnosticPaths paths, SpaceDiagnosticsReport report,
+            CancellationToken token, Action<string> progress)
+        {
+            var systemRoot = NormalizeRoot(paths.SystemDriveRoot) ?? root;
+            if (!root.Equals(systemRoot, StringComparison.OrdinalIgnoreCase)) return;
+
+            var specs = new[]
+            {
+                new[] { "downloads", "下载 (Downloads)", paths.Downloads },
+                new[] { "documents", "文档 (Documents)", paths.Documents },
+                new[] { "pictures", "图片 (Pictures)", paths.Pictures },
+                new[] { "videos", "视频 (Videos)", paths.Videos }
+            };
+
+            foreach (var spec in specs)
+            {
+                token.ThrowIfCancellationRequested();
+                var normalized = NormalizeLocalDirectory(spec[2]);
+                if (normalized == null) continue;
+                bool onSystem = IsUnderRoot(systemRoot, normalized);
+                if (!onSystem)
+                {
+                    report.UserFolders.Add(new KnownUserFolderItem
+                    {
+                        Id = spec[0],
+                        Name = spec[1],
+                        Path = normalized,
+                        OnSystemDrive = false,
+                        Advice = "该已知用户文件夹已位于系统盘之外，无需重复迁移。"
+                    });
+                    continue;
+                }
+
+                var stats = new TraversalStats();
+                if (!ReachableDirectory(normalized, stats, true))
+                {
+                    Accumulate(report, stats);
+                    if (stats.Links > 0)
+                    {
+                        report.UserFolders.Add(new KnownUserFolderItem
+                        {
+                            Id = spec[0],
+                            Name = spec[1],
+                            Path = normalized,
+                            OnSystemDrive = true,
+                            SkippedAsLink = true,
+                            SkippedLinks = stats.Links,
+                            SkippedErrors = stats.Errors,
+                            Advice = "检测到重解析点或云盘占位属性（如 OneDrive 已知文件夹备份），已跳过读取以避免触发云端回拉或重复统计。"
+                        });
+                    }
+                    continue;
+                }
+
+                Report(progress, spec[1]);
+                long bytes;
+                long files;
+                MeasureDirectory(normalized, stats, token, out bytes, out files);
+                Accumulate(report, stats);
+                report.UserFolders.Add(new KnownUserFolderItem
+                {
+                    Id = spec[0],
+                    Name = spec[1],
+                    Path = normalized,
+                    OnSystemDrive = true,
+                    SkippedAsLink = false,
+                    Bytes = bytes,
+                    FileCount = files,
+                    SkippedLinks = stats.Links,
+                    SkippedErrors = stats.Errors,
+                    Advice = "原生安全迁移步骤：右键该文件夹 → 属性 → 位置 → 移动，在系统向导中选择其他磁盘目录。DiskDesk 不会强改外壳注册表路径。"
+                });
+            }
+        }
+
         private static void InspectDirectory(string root, string directoryPath, string name, SpaceHogCategory category,
             string categoryLabel, string badgeTheme, string advice, string command,
-            SpaceDiagnosticsReport report, HashSet<string> seen, CancellationToken token, Action<string> progress)
+            SpaceDiagnosticsReport report, HashSet<string> seen, CancellationToken token, Action<string> progress,
+            string envToolId = null)
         {
             token.ThrowIfCancellationRequested();
             var normalized = SafeTargetPath(root, directoryPath);
@@ -424,25 +559,9 @@ namespace DiskDesk
                 return;
             }
             Report(progress, name);
-            long bytes = 0;
-            long files = 0;
-            var remaining = new Stack<string>();
-            remaining.Push(normalized);
-            while (remaining.Count != 0)
-            {
-                token.ThrowIfCancellationRequested();
-                var folder = remaining.Pop();
-                if (!DirectorySafe(folder, stats, false)) continue;
-                Visit(folder, stats, token, (entry, path) =>
-                {
-                    if (entry.IsDirectory) remaining.Push(path);
-                    else
-                    {
-                        bytes += entry.Length;
-                        files++;
-                    }
-                });
-            }
+            long bytes;
+            long files;
+            MeasureDirectory(normalized, stats, token, out bytes, out files);
             Accumulate(report, stats);
             if (bytes <= 0 && files == 0) return;
             report.Items.Add(new SpaceHogItem
@@ -457,9 +576,36 @@ namespace DiskDesk
                 BadgeTheme = badgeTheme,
                 Advice = advice,
                 SuggestedCommand = command,
+                EnvToolId = envToolId,
                 SkippedLinks = stats.Links,
                 SkippedErrors = stats.Errors
             });
+        }
+
+        private static void MeasureDirectory(string normalized, TraversalStats stats, CancellationToken token,
+            out long bytes, out long files)
+        {
+            long localBytes = 0;
+            long localFiles = 0;
+            var remaining = new Stack<string>();
+            remaining.Push(normalized);
+            while (remaining.Count != 0)
+            {
+                token.ThrowIfCancellationRequested();
+                var folder = remaining.Pop();
+                if (!DirectorySafe(folder, stats, false)) continue;
+                Visit(folder, stats, token, (entry, path) =>
+                {
+                    if (entry.IsDirectory) remaining.Push(path);
+                    else
+                    {
+                        localBytes += entry.Length;
+                        localFiles++;
+                    }
+                });
+            }
+            bytes = localBytes;
+            files = localFiles;
         }
 
         private static void Visit(string folder, TraversalStats stats, CancellationToken token, Action<FindData, string> yieldEntry)
@@ -540,7 +686,7 @@ namespace DiskDesk
             catch (PathTooLongException) { return null; }
         }
 
-        private static string SafeTargetPath(string root, string candidate)
+        private static string NormalizeLocalDirectory(string candidate)
         {
             if (String.IsNullOrWhiteSpace(candidate)) return null;
             try
@@ -548,14 +694,26 @@ namespace DiskDesk
                 candidate = candidate.Trim();
                 if (candidate.Length < 3 || candidate[1] != ':' || (candidate[2] != '\\' && candidate[2] != '/'))
                     return null;
-                var normalized = Path.GetFullPath(candidate).TrimEnd('\\');
-                var prefix = root.TrimEnd('\\') + "\\";
-                if (!normalized.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
-                return normalized;
+                var full = Path.GetFullPath(candidate);
+                return full.Length > 3 ? full.TrimEnd('\\') : full;
             }
             catch (ArgumentException) { return null; }
             catch (NotSupportedException) { return null; }
             catch (PathTooLongException) { return null; }
+        }
+
+        private static bool IsUnderRoot(string root, string normalized)
+        {
+            var prefix = root.TrimEnd('\\') + "\\";
+            return normalized.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string SafeTargetPath(string root, string candidate)
+        {
+            var normalized = NormalizeLocalDirectory(candidate);
+            if (normalized == null) return null;
+            if (!IsUnderRoot(root, normalized)) return null;
+            return normalized.Length > 3 ? normalized.TrimEnd('\\') : normalized;
         }
 
         private static void Accumulate(SpaceDiagnosticsReport report, TraversalStats stats)

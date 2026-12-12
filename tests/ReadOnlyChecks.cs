@@ -99,8 +99,10 @@ internal static class ReadOnlyChecks
         var cargoDir = Path.Combine(userProfile, ".cargo", "registry");
         var wechatDir = Path.Combine(documents, "WeChat Files", "wxid_demo");
         var qqDir = Path.Combine(documents, "Tencent Files", "10001");
+        var downloads = Path.Combine(userProfile, "Downloads");
+        var pictures = Path.Combine(userProfile, "Pictures");
 
-        foreach (var dir in new[] { dockerDiskDir, wslPkgDir, npmDir, pnpmDir, pipDir, uvDir, nugetDir, cargoDir, wechatDir, qqDir, appData, commonAppData })
+        foreach (var dir in new[] { dockerDiskDir, wslPkgDir, npmDir, pnpmDir, pipDir, uvDir, nugetDir, cargoDir, wechatDir, qqDir, downloads, pictures, appData, commonAppData })
             Directory.CreateDirectory(dir);
 
         var dockerVhdx = Path.Combine(dockerDiskDir, "docker_data.vhdx");
@@ -118,13 +120,22 @@ internal static class ReadOnlyChecks
         File.WriteAllBytes(Path.Combine(cargoDir, "crate.crate"), new byte[55]);
         File.WriteAllBytes(Path.Combine(wechatDir, "msg.db"), new byte[300]);
         File.WriteAllBytes(Path.Combine(qqDir, "chat.db"), new byte[180]);
+        File.WriteAllBytes(Path.Combine(downloads, "installer.iso"), new byte[410]);
+        var downloadsCloud = Path.Combine(downloads, "cloud-archive.zip");
+        File.WriteAllBytes(downloadsCloud, new byte[900]);
+        File.SetAttributes(downloadsCloud, File.GetAttributes(downloadsCloud) | FileAttributes.Offline);
+        File.WriteAllBytes(Path.Combine(pictures, "photo.png"), new byte[125]);
 
         var npmJunction = Path.Combine(npmDir, "linked-outside");
         var dockerJunction = Path.Combine(localAppData, "Docker", "wsl", "linked-vm");
         var wxWorkJunction = Path.Combine(documents, "WXWork");
+        var downloadsJunction = Path.Combine(downloads, "linked-drop");
+        var videosJunction = Path.Combine(userProfile, "Videos");
         MigrationJunction.Create(npmJunction, outside);
         MigrationJunction.Create(dockerJunction, outside);
         MigrationJunction.Create(wxWorkJunction, outside);
+        MigrationJunction.Create(downloadsJunction, outside);
+        MigrationJunction.Create(videosJunction, outside);
         try
         {
             var paths = new SpaceDiagnosticPaths
@@ -134,7 +145,10 @@ internal static class ReadOnlyChecks
                 LocalAppData = localAppData,
                 AppData = appData,
                 CommonAppData = commonAppData,
+                Downloads = downloads,
                 Documents = documents,
+                Pictures = pictures,
+                Videos = videosJunction,
                 NpmCache = npmDir
             };
             var report = SpaceDiagnostics.Inspect(diagRoot, paths, CancellationToken.None);
@@ -160,8 +174,8 @@ internal static class ReadOnlyChecks
             Require(npmItems.Length == 1 && npmItems[0].Bytes == 150 && npmItems[0].SkippedLinks >= 1,
                 "npm cache must be deduplicated, exclude junction targets, and count skipped links.");
             var pipItem = report.Items.Single(item => item.Path.Equals(pipDir, StringComparison.OrdinalIgnoreCase));
-            Require(pipItem.Bytes == 80 && pipItem.SkippedLinks >= 1,
-                "pip cache must skip offline cloud placeholder files without counting them.");
+            Require(pipItem.Bytes == 80 && pipItem.SkippedLinks >= 1 && pipItem.EnvToolId == "pip",
+                "pip cache must skip offline cloud placeholder files and expose env tool ID.");
             Require(!report.Items.Any(item => item.Name.Contains("Gradle")), "Missing cache folders must be skipped.");
             var gradle = Directory.CreateDirectory(Path.Combine(userProfile, ".gradle", "caches")).FullName;
             File.WriteAllText(Path.Combine(gradle, "fixture.bin"), "test");
@@ -175,7 +189,30 @@ internal static class ReadOnlyChecks
                 "WeChat diagnostic must report size and in-app migration guidance.");
             Require(!report.Items.Any(item => item.Path.Equals(wxWorkJunction, StringComparison.OrdinalIgnoreCase)),
                 "A root directory that is itself a junction must be skipped.");
-            Require(report.SkippedLinks >= 4, "All encountered junctions and offline placeholders must be counted.");
+            Require(report.SkippedLinks >= 6, "All encountered junctions and offline placeholders must be counted.");
+
+            // Known user folder diagnostics checks.
+            Require(report.UserFolders.Count == 4, "All 4 known user folders should be reported on system drive fixture.");
+            var dlFolder = report.UserFolders.Single(f => f.Id == "downloads");
+            Require(dlFolder.OnSystemDrive && !dlFolder.SkippedAsLink && dlFolder.Bytes == 410 && dlFolder.SkippedLinks >= 2 &&
+                dlFolder.Advice.Contains("位置"),
+                "Downloads known folder must sum non-cloud local files, skip junction/offline items, and provide native relocation guidance.");
+            var docFolder = report.UserFolders.Single(f => f.Id == "documents");
+            Require(docFolder.OnSystemDrive && !docFolder.SkippedAsLink && docFolder.Bytes == 480,
+                "Documents known folder must count local subdirectories while skipping WXWork junction.");
+            var picFolder = report.UserFolders.Single(f => f.Id == "pictures");
+            Require(picFolder.OnSystemDrive && picFolder.Bytes == 125,
+                "Pictures known folder must report exact file bytes.");
+            var vidFolder = report.UserFolders.Single(f => f.Id == "videos");
+            Require(vidFolder.OnSystemDrive && vidFolder.SkippedAsLink && vidFolder.Bytes == 0,
+                "Junctioned Videos known folder must be flagged SkippedAsLink with 0 bytes.");
+
+            paths.Pictures = @"Z:\RedirectedPictures";
+            var movedReport = SpaceDiagnostics.Inspect(diagRoot, paths, CancellationToken.None);
+            var movedPic = movedReport.UserFolders.Single(f => f.Id == "pictures");
+            Require(!movedPic.OnSystemDrive && movedPic.Bytes == 0,
+                "Known user folder already off system drive must not scan target drive or mark OnSystemDrive.");
+            paths.Pictures = pictures;
 
             var nestedCache = Directory.CreateDirectory(Path.Combine(npmDir, "nested")).FullName;
             File.WriteAllBytes(Path.Combine(nestedCache, "cache.bin"), new byte[19]);
@@ -208,8 +245,9 @@ internal static class ReadOnlyChecks
             paths.SystemDriveRoot = @"Z:\";
             var nonSystem = SpaceDiagnostics.Inspect(diagRoot, paths, CancellationToken.None);
             Require(!nonSystem.Items.Any(item => item.Path.Equals(hiber, StringComparison.OrdinalIgnoreCase)) &&
-                nonSystem.Items.Any(item => item.Path.Equals(page, StringComparison.OrdinalIgnoreCase)),
-                "hiberfil.sys should only be diagnosed on the configured system volume.");
+                nonSystem.Items.Any(item => item.Path.Equals(page, StringComparison.OrdinalIgnoreCase)) &&
+                nonSystem.UserFolders.Count == 0,
+                "hiberfil.sys and known user folders should only be diagnosed on the configured system volume.");
 
             bool canceled = false;
             try { SpaceDiagnostics.Inspect(diagRoot, paths, new CancellationToken(true)); }
@@ -223,10 +261,11 @@ internal static class ReadOnlyChecks
         }
         finally
         {
-            foreach (var link in new[] { npmJunction, dockerJunction, wxWorkJunction })
+            foreach (var link in new[] { npmJunction, dockerJunction, wxWorkJunction, downloadsJunction, videosJunction })
                 if (Directory.Exists(link)) Directory.Delete(link);
-            if (File.Exists(offlinePlaceholder))
-                File.SetAttributes(offlinePlaceholder, FileAttributes.Normal);
+            foreach (var placeholder in new[] { offlinePlaceholder, downloadsCloud })
+                if (File.Exists(placeholder))
+                    File.SetAttributes(placeholder, FileAttributes.Normal);
         }
     }
 

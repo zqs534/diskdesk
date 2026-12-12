@@ -83,7 +83,24 @@ namespace DiskDesk
             targetParent = LocalPath(targetParent);
             if (source.Length <= 3) throw new IOException("请选择软件文件夹。");
             if (Within(source, targetParent)) throw new IOException("目标位置不能位于源文件夹内。");
-            var destination = Path.Combine(targetParent, Path.GetFileName(source));
+            return PrepareTo(source, Path.Combine(targetParent, Path.GetFileName(source)), targetParent, token);
+        }
+
+        internal static CopyPlan PrepareNamed(string source, string targetParent, string destinationName, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            source = LocalPath(source);
+            targetParent = LocalPath(targetParent);
+            if (source.Length <= 3) throw new IOException("请选择软件文件夹。");
+            if (String.IsNullOrWhiteSpace(destinationName)) throw new IOException("目标目录名称无效。");
+            var destination = Path.Combine(targetParent, destinationName);
+            if (Within(source, targetParent) || Within(source, destination) || Within(destination, source))
+                throw new IOException("源目录与目标位置不能重叠或互为父子目录。");
+            return PrepareTo(source, destination, targetParent, token);
+        }
+
+        private static CopyPlan PrepareTo(string source, string destination, string targetParent, CancellationToken token)
+        {
             RequireDirectory(source);
             RequireDirectory(targetParent);
             RequireAbsent(destination);
