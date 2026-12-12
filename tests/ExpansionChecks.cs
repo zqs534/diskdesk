@@ -15,8 +15,13 @@ internal static class ExpansionChecks
 
     private static void Expect<T>(Action action, string message) where T : Exception
     {
+        ExpectAndReturn<T>(action, message);
+    }
+
+    private static T ExpectAndReturn<T>(Action action, string message) where T : Exception
+    {
         try { action(); }
-        catch (T) { return; }
+        catch (T error) { return error; }
         throw new Exception(message);
     }
 
@@ -803,6 +808,169 @@ function Set-Partition {
         Require(migrator.History().Count == 4 && migrator.History().All(r => r.Restored),
             "All completed rollback receipts should remain auditable in History.");
 
+        // 6. TOCTOU double-check: post-preview env modification blocks Execute().
+        var toctouDir = Directory.CreateDirectory(Path.Combine(fixture, "toctou-checks")).FullName;
+        var toctouReceiptsDir = Path.Combine(toctouDir, "receipts");
+        var toctouTarget = Directory.CreateDirectory(Path.Combine(toctouDir, "Moved")).FullName;
+        var toctouEnv = new MemoryEnvironmentStore();
+        var toctouMigrator = new DevCacheMigration(toctouReceiptsDir, toctouEnv, paths);
+        var uvSource = Directory.CreateDirectory(Path.Combine(localApp, @"uv\cache")).FullName;
+        File.WriteAllBytes(Path.Combine(uvSource, "uv-data.bin"), new byte[96]);
+
+        var staleUvPlan = toctouMigrator.Prepare("uv", toctouTarget, CancellationToken.None);
+        Require(staleUvPlan.Block == null && !staleUvPlan.HadExpectedEnvValue && staleUvPlan.EnvVar == "UV_CACHE_DIR",
+            "Prepare must record ExpectedEnvValue and HadExpectedEnvValue for TOCTOU validation.");
+        var userModifiedUv = Path.Combine(toctouDir, "UserModifiedUv");
+        toctouEnv.Set("UV_CACHE_DIR", userModifiedUv);
+        var preCopyEx = ExpectAndReturn<InvalidOperationException>(
+            () => toctouMigrator.Execute(staleUvPlan, CancellationToken.None),
+            "Post-preview env modification must block Execute().");
+        Require(preCopyEx.Message.Contains("重新预览"),
+            "Post-preview env modification exception must instruct user to re-preview.");
+        Require(!Directory.Exists(staleUvPlan.Destination) && toctouMigrator.History().Count == 0 &&
+            toctouEnv.Get("UV_CACHE_DIR") == userModifiedUv,
+            "Blocked post-preview Execute() must not create destination, write receipt, or overwrite env var.");
+
+        // 7. TOCTOU double-check: concurrent env modification during PortableCopy.Execute aborts before receipt/env write.
+        toctouEnv.Set("UV_CACHE_DIR", null);
+        var concurrentUvPlan = toctouMigrator.Prepare("uv", toctouTarget, CancellationToken.None);
+        var concurrentValue = Path.Combine(toctouDir, "ConcurrentUserUv");
+        var duringCopyEx = ExpectAndReturn<InvalidOperationException>(
+            () => toctouMigrator.Execute(concurrentUvPlan, CancellationToken.None, msg => toctouEnv.Set("UV_CACHE_DIR", concurrentValue)),
+            "Concurrent env modification during copy must block Execute().");
+        Require(duringCopyEx.Message.Contains("复制期间") || duringCopyEx.Message.Contains("已被修改"),
+            "Concurrent env modification exception must explain the aborted write.");
+        Require(toctouEnv.Get("UV_CACHE_DIR") == concurrentValue &&
+            toctouMigrator.History().Count == 0 &&
+            (!Directory.Exists(toctouReceiptsDir) || Directory.GetFiles(toctouReceiptsDir, "*.json").Length == 0),
+            "Concurrent env modification must preserve user's value and write no receipt JSON.");
+
+        // 8. Tampered / non-whitelist JSON receipts must be flagged Invalid in History() and rejected by Rollback().
+        var tamperDir = Directory.CreateDirectory(Path.Combine(fixture, "tamper-checks")).FullName;
+        var tamperReceiptsDir = Directory.CreateDirectory(Path.Combine(tamperDir, "receipts")).FullName;
+        var tamperEnv = new MemoryEnvironmentStore();
+        var forgedDest = Path.Combine(tamperDir, "ForgedTarget");
+        tamperEnv.Set("PATH", forgedDest);
+        tamperEnv.Set("CARGO_HOME", forgedDest);
+        tamperEnv.Set("PIP_CACHE_DIR", forgedDest);
+        var tamperMigrator = new DevCacheMigration(tamperReceiptsDir, tamperEnv, paths);
+
+        var idNonWhitelist = Guid.NewGuid().ToString("N");
+        var idMismatchPair = Guid.NewGuid().ToString("N");
+        var idNullTool = Guid.NewGuid().ToString("N");
+        var idNullEnv = Guid.NewGuid().ToString("N");
+        var idGuidMismatch = Guid.NewGuid().ToString("N");
+        var idRelativeDest = Guid.NewGuid().ToString("N");
+        var idUncDest = Guid.NewGuid().ToString("N");
+        var idDriveRootDest = Guid.NewGuid().ToString("N");
+        var idTraversalMid = Guid.NewGuid().ToString("N");
+        var idTraversalEnd = Guid.NewGuid().ToString("N");
+        var guidFormatMismatch = Guid.NewGuid();
+        var idGuidFormatFile = guidFormatMismatch.ToString("D");
+        var idGuidFormatJson = guidFormatMismatch.ToString("N");
+        var idMalformed = Guid.NewGuid().ToString("N");
+
+        WriteForgedReceipt(tamperReceiptsDir, idNonWhitelist, idNonWhitelist, "pip", "PATH", forgedDest);
+        WriteForgedReceipt(tamperReceiptsDir, idMismatchPair, idMismatchPair, "pip", "CARGO_HOME", forgedDest);
+        WriteForgedReceipt(tamperReceiptsDir, idNullTool, idNullTool, null, "PIP_CACHE_DIR", forgedDest);
+        WriteForgedReceipt(tamperReceiptsDir, idNullEnv, idNullEnv, "pip", null, forgedDest);
+        WriteForgedReceipt(tamperReceiptsDir, idGuidMismatch, Guid.NewGuid().ToString("N"), "pip", "PIP_CACHE_DIR", forgedDest);
+        WriteForgedReceipt(tamperReceiptsDir, idRelativeDest, idRelativeDest, "pip", "PIP_CACHE_DIR", @"relative\cache");
+        WriteForgedReceipt(tamperReceiptsDir, idUncDest, idUncDest, "pip", "PIP_CACHE_DIR", @"\\server\share\cache");
+        WriteForgedReceipt(tamperReceiptsDir, idDriveRootDest, idDriveRootDest, "pip", "PIP_CACHE_DIR", @"C:\");
+        WriteForgedReceipt(tamperReceiptsDir, idTraversalMid, idTraversalMid, "pip", "PIP_CACHE_DIR", @"C:\foo\..\bar");
+        WriteForgedReceipt(tamperReceiptsDir, idTraversalEnd, idTraversalEnd, "pip", "PIP_CACHE_DIR", @"C:\foo\bar\..");
+        WriteForgedReceipt(tamperReceiptsDir, idGuidFormatFile, idGuidFormatJson, "pip", "PIP_CACHE_DIR", forgedDest);
+        File.WriteAllText(Path.Combine(tamperReceiptsDir, idMalformed + ".json"), "{not-valid-json");
+
+        var tamperHistory = tamperMigrator.History();
+        Require(tamperHistory.Count == 11,
+            "All 11 deserializable tampered receipts must remain visible in History(), got " + tamperHistory.Count);
+        foreach (var item in tamperHistory)
+        {
+            Require(item.Invalid && !item.CanRollback && item.StatusLabel == "回执无效（不可回滚）",
+                "Invalid receipt " + item.Id + " must be marked Invalid, non-rollbackable, and carry invalid status label.");
+        }
+
+        foreach (var badId in new[] { idNonWhitelist, idMismatchPair, idNullTool, idNullEnv, idGuidMismatch, idRelativeDest, idUncDest, idDriveRootDest, idTraversalMid, idTraversalEnd, idGuidFormatFile, idMalformed })
+        {
+            Expect<InvalidOperationException>(() => tamperMigrator.Rollback(badId),
+                "Rollback must reject tampered or invalid receipt " + badId);
+        }
+        Require(tamperEnv.Get("PATH") == forgedDest &&
+            tamperEnv.Get("CARGO_HOME") == forgedDest &&
+            tamperEnv.Get("PIP_CACHE_DIR") == forgedDest,
+            "Rejected tampered rollbacks must never modify PATH, CARGO_HOME, or PIP_CACHE_DIR.");
+
+        // 9. .restored marker commit failure compensation and subsequent clean rollback.
+        var compDir = Directory.CreateDirectory(Path.Combine(fixture, "comp-checks")).FullName;
+        var compReceiptsDir = Path.Combine(compDir, "receipts");
+        var compTarget = Directory.CreateDirectory(Path.Combine(compDir, "Moved")).FullName;
+        var compEnv = new MemoryEnvironmentStore();
+        var prevNuget = Path.Combine(compDir, "OriginalNuget");
+        var nugetSource = Directory.CreateDirectory(prevNuget).FullName;
+        File.WriteAllBytes(Path.Combine(nugetSource, "pkg.nupkg"), new byte[48]);
+        compEnv.Set("NUGET_PACKAGES", prevNuget);
+
+        var failingMigrator = new DevCacheMigration(compReceiptsDir, compEnv, paths, null, (tmp, target) =>
+        {
+            throw new IOException("simulated marker commit failure");
+        });
+        var nugetPlan = failingMigrator.Prepare("nuget", compTarget, CancellationToken.None);
+        var nugetReceipt = failingMigrator.Execute(nugetPlan, CancellationToken.None);
+        Require(compEnv.Get("NUGET_PACKAGES") == nugetReceipt.Destination,
+            "Execute must update NUGET_PACKAGES before compensation test.");
+
+        var commitEx = ExpectAndReturn<IOException>(
+            () => failingMigrator.Rollback(nugetReceipt.Id),
+            "Marker commit failure must propagate IOException.");
+        Require(commitEx.Message.Contains("补偿恢复") &&
+            commitEx.Message.Contains(nugetReceipt.EnvVar) &&
+            commitEx.Message.Contains(nugetReceipt.Destination),
+            "Marker commit IOException must report compensation state and destination.");
+        Require(compEnv.Get("NUGET_PACKAGES") == nugetReceipt.Destination,
+            "Failed marker commit must compensate NUGET_PACKAGES back to receipt.Destination.");
+        Require(!File.Exists(nugetReceipt.ReceiptPath + ".restored") &&
+            !File.Exists(nugetReceipt.ReceiptPath + ".restored.tmp"),
+            "Failed marker commit must leave neither .restored nor .restored.tmp behind.");
+
+        var compHistory = failingMigrator.History();
+        Require(compHistory.Count == 1 && !compHistory[0].Restored && compHistory[0].CanRollback,
+            "After compensated marker failure, receipt must remain un-restored and rollbackable.");
+
+        var recoveryMigrator = new DevCacheMigration(compReceiptsDir, compEnv, paths);
+        var recoveredReceipt = recoveryMigrator.Rollback(nugetReceipt.Id);
+        Require(recoveredReceipt.Restored && compEnv.Get("NUGET_PACKAGES") == prevNuget &&
+            File.Exists(nugetReceipt.ReceiptPath + ".restored"),
+            "Normal DevCacheMigration instance must cleanly complete Rollback() after prior compensated failure.");
+
         Console.WriteLine("PASS: isolated dev-cache migration enforces overlap/space/reparse gates, copies+verifies, persists receipts, and rolls back env vars safely.");
+    }
+
+    private static void WriteForgedReceipt(string receiptsDir, string fileStem, string id, string toolId, string envVar, string destination)
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append("{");
+        sb.Append("\"Id\":").Append(JsonStringOrNull(id)).Append(",");
+        sb.Append("\"ToolId\":").Append(JsonStringOrNull(toolId)).Append(",");
+        sb.Append("\"ToolName\":\"forged\",");
+        sb.Append("\"EnvVar\":").Append(JsonStringOrNull(envVar)).Append(",");
+        sb.Append("\"PreviousValue\":null,");
+        sb.Append("\"HadPreviousValue\":false,");
+        sb.Append("\"Source\":\"C:\\\\forged-src\",");
+        sb.Append("\"Destination\":").Append(JsonStringOrNull(destination)).Append(",");
+        sb.Append("\"Bytes\":64,");
+        sb.Append("\"FileCount\":1,");
+        sb.Append("\"MigratedAtUtc\":\"2026-12-12T00:00:00.0000000Z\",");
+        sb.Append("\"Status\":\"Applied\",");
+        sb.Append("\"RestoredAtUtc\":null");
+        sb.Append("}");
+        File.WriteAllText(Path.Combine(receiptsDir, fileStem + ".json"), sb.ToString());
+    }
+
+    private static string JsonStringOrNull(string value)
+    {
+        if (value == null) return "null";
+        return "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
     }
 }

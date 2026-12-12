@@ -43,22 +43,46 @@ namespace DiskDesk
         public int Depth { get; set; }
     }
 
+    internal enum DirectoryDeltaKind
+    {
+        Matched = 0,
+        EnteredTopList = 1,
+        ExitedTopList = 2
+    }
+
     internal sealed class DirectoryDelta
     {
         public string Path { get; set; }
+        public DirectoryDeltaKind Kind { get; set; }
         public long BeforeBytes { get; set; }
         public long AfterBytes { get; set; }
         public long BeforeFiles { get; set; }
         public long AfterFiles { get; set; }
         public int Depth { get; set; }
-        public long DeltaBytes { get { return AfterBytes - BeforeBytes; } }
-        public long DeltaFiles { get { return AfterFiles - BeforeFiles; } }
-        public string BeforeSize { get { return Units.Size(BeforeBytes); } }
-        public string AfterSize { get { return Units.Size(AfterBytes); } }
+        public long DeltaBytes { get { return Kind == DirectoryDeltaKind.Matched ? AfterBytes - BeforeBytes : 0; } }
+        public long DeltaFiles { get { return Kind == DirectoryDeltaKind.Matched ? AfterFiles - BeforeFiles : 0; } }
+        public string BeforeSize
+        {
+            get
+            {
+                if (Kind == DirectoryDeltaKind.EnteredTopList) return "未收录/低于门槛";
+                return Units.Size(BeforeBytes);
+            }
+        }
+        public string AfterSize
+        {
+            get
+            {
+                if (Kind == DirectoryDeltaKind.ExitedTopList) return "未收录/低于门槛";
+                return Units.Size(AfterBytes);
+            }
+        }
         public string SignedDelta
         {
             get
             {
+                if (Kind == DirectoryDeltaKind.EnteredTopList) return "新进入前 200（原体积未收录/低于门槛）";
+                if (Kind == DirectoryDeltaKind.ExitedTopList) return "移出前 200（已删除或低于门槛）";
                 long delta = DeltaBytes;
                 if (delta > 0) return "+" + Units.Size(delta);
                 if (delta < 0) return "−" + Units.Size(-delta);
@@ -69,6 +93,10 @@ namespace DiskDesk
         {
             get
             {
+                if (Kind == DirectoryDeltaKind.EnteredTopList)
+                    return "新进入前 200（原体积未收录/低于门槛，现 " + AfterBytes.ToString("N0") + " 字节）";
+                if (Kind == DirectoryDeltaKind.ExitedTopList)
+                    return "移出前 200（已删除或低于门槛，原 " + BeforeBytes.ToString("N0") + " 字节）";
                 long delta = DeltaBytes;
                 string sign = delta > 0 ? "+" : delta < 0 ? "−" : "";
                 return sign + Math.Abs(delta).ToString("N0") + " 字节（原 "
@@ -86,6 +114,7 @@ namespace DiskDesk
         public readonly List<DirectoryDelta> SurgingDirectories = new List<DirectoryDelta>();
         public readonly List<DirectoryDelta> AddedLargeDirectories = new List<DirectoryDelta>();
         public readonly List<DirectoryDelta> ShrunkDirectories = new List<DirectoryDelta>();
+        public readonly List<DirectoryDelta> ExitedLargeDirectories = new List<DirectoryDelta>();
         public bool HasDirectorySummaries;
         public string DirectoryNotice;
         public string DirectoryRoot;
@@ -544,6 +573,7 @@ namespace DiskDesk
                         diff.AddedLargeDirectories.Add(new DirectoryDelta
                         {
                             Path = current.Path,
+                            Kind = DirectoryDeltaKind.EnteredTopList,
                             BeforeBytes = 0,
                             AfterBytes = current.Bytes,
                             BeforeFiles = 0,
@@ -559,6 +589,7 @@ namespace DiskDesk
                 var entry = new DirectoryDelta
                 {
                     Path = current.Path,
+                    Kind = DirectoryDeltaKind.Matched,
                     BeforeBytes = prior.Bytes,
                     AfterBytes = current.Bytes,
                     BeforeFiles = prior.FileCount,
@@ -572,9 +603,10 @@ namespace DiskDesk
             foreach (var removed in priorMap.Values)
             {
                 if (removed.Bytes <= 0) continue;
-                diff.ShrunkDirectories.Add(new DirectoryDelta
+                diff.ExitedLargeDirectories.Add(new DirectoryDelta
                 {
                     Path = removed.Path,
+                    Kind = DirectoryDeltaKind.ExitedTopList,
                     BeforeBytes = removed.Bytes,
                     AfterBytes = 0,
                     BeforeFiles = removed.FileCount,
@@ -596,6 +628,11 @@ namespace DiskDesk
             diff.ShrunkDirectories.Sort((a, b) =>
             {
                 int cmp = Math.Abs(b.DeltaBytes).CompareTo(Math.Abs(a.DeltaBytes));
+                return cmp != 0 ? cmp : String.Compare(a.Path, b.Path, StringComparison.OrdinalIgnoreCase);
+            });
+            diff.ExitedLargeDirectories.Sort((a, b) =>
+            {
+                int cmp = b.BeforeBytes.CompareTo(a.BeforeBytes);
                 return cmp != 0 ? cmp : String.Compare(a.Path, b.Path, StringComparison.OrdinalIgnoreCase);
             });
         }

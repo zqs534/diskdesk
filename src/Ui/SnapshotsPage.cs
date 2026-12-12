@@ -144,17 +144,20 @@ namespace DiskDesk
             }
 
             var headerText = "目标位置  " + (String.IsNullOrEmpty(comparisonDiff.DirectoryRoot) ? "系统盘" : comparisonDiff.DirectoryRoot)
-                + " · 体积暴涨 " + comparisonDiff.SurgingDirectories.Count + " 项 · 新增大目录 "
-                + comparisonDiff.AddedLargeDirectories.Count + " 项 · 明显缩减 " + comparisonDiff.ShrunkDirectories.Count + " 项";
+                + " · 体积暴涨 " + comparisonDiff.SurgingDirectories.Count
+                + " 项 · 新进入前 200 " + comparisonDiff.AddedLargeDirectories.Count
+                + " 项 · 明显缩减 " + comparisonDiff.ShrunkDirectories.Count
+                + " 项 · 移出前 200 " + comparisonDiff.ExitedLargeDirectories.Count + " 项";
             ui.LabelIn(tracking, headerText, 13, ui.Muted, new Thickness(0, 4, 0, 0));
-            ui.LabelIn(tracking, "统计口径：快照仅记录前 3 层、体积 ≥ 10 MiB 的 Top 200 目录。未达到阈值或未入榜的目录在对比中按未收录（0 B）展示，不一定代表目录新建或已删除。",
+            ui.LabelIn(tracking, "统计口径：快照仅记录前 3 层、体积 ≥ 10 MiB 的 Top 200 目录。仅对前后同时收录的目录计算精确净变化；单侧收录目录标注为「新进入前 200」或「移出前 200」，不再按 0 B 伪造差值。",
                 12, ui.Muted, new Thickness(0, 4, 0, 0));
             if (!String.IsNullOrEmpty(comparisonDiff.DirectoryNotice))
                 ui.LabelIn(tracking, comparisonDiff.DirectoryNotice, 12, ui.BlueInk, new Thickness(0, 4, 0, 0));
 
             if (comparisonDiff.SurgingDirectories.Count == 0 &&
                 comparisonDiff.AddedLargeDirectories.Count == 0 &&
-                comparisonDiff.ShrunkDirectories.Count == 0)
+                comparisonDiff.ShrunkDirectories.Count == 0 &&
+                comparisonDiff.ExitedLargeDirectories.Count == 0)
             {
                 ui.LabelIn(tracking, "两份快照记录的大目录（前 3 层 ≥ 10 MiB）未发现体积增减变化。", 13, ui.Muted, new Thickness(0, 8, 0, 0));
                 panel.Children.Add(ui.Card(tracking));
@@ -162,8 +165,9 @@ namespace DiskDesk
             }
 
             AddDeltaGroup(tracking, "体积暴涨 TOP 目录", comparisonDiff.SurgingDirectories);
-            AddDeltaGroup(tracking, "新增大目录", comparisonDiff.AddedLargeDirectories);
+            AddDeltaGroup(tracking, "新进入前 200 目录（原体积未收录/低于门槛）", comparisonDiff.AddedLargeDirectories);
             AddDeltaGroup(tracking, "明显缩减目录", comparisonDiff.ShrunkDirectories);
+            AddDeltaGroup(tracking, "移出前 200 目录（已删除或低于门槛）", comparisonDiff.ExitedLargeDirectories);
             panel.Children.Add(ui.Card(tracking));
         }
 

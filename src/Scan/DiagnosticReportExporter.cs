@@ -64,7 +64,7 @@ namespace DiskDesk
                 {
                     var profile = options.UserProfileOverride.Trim().TrimEnd('\\', '/');
                     AddDistinct(profiles, profile);
-                    AddDistinct(names, Path.GetFileName(profile));
+                    AddDistinct(names, LastPathSegment(profile));
                 }
             }
             else
@@ -75,22 +75,29 @@ namespace DiskDesk
                 {
                     var profile = envProfile.Trim().TrimEnd('\\', '/');
                     AddDistinct(profiles, profile);
-                    AddDistinct(names, Path.GetFileName(profile));
+                    AddDistinct(names, LastPathSegment(profile));
                 }
             }
 
             string result = text;
+            foreach (var profile in profiles)
+            {
+                if (String.IsNullOrWhiteSpace(profile)) continue;
+                var trimmedProfile = profile.Trim().TrimEnd('\\', '/');
+                if (trimmedProfile.Length < 4) continue;
+                int sep = trimmedProfile.LastIndexOfAny(new[] { '\\', '/' });
+                if (sep < 1) continue;
+                var parent = trimmedProfile.Substring(0, sep);
+                var leaf = trimmedProfile.Substring(sep + 1);
+                if (String.IsNullOrWhiteSpace(parent) || String.IsNullOrWhiteSpace(leaf)) continue;
+                var profilePattern = "(" + EscapePathSeparators(parent) + @"[\\/])" + Regex.Escape(leaf) + @"(?=[\\/]|$|\s|""|'|\)|\]|\||,|;)";
+                result = Regex.Replace(result, profilePattern, "$1<USER>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            }
             foreach (var name in names)
             {
                 if (String.IsNullOrWhiteSpace(name)) continue;
                 var pattern = @"((?:[A-Za-z]:)?[\\/]Users[\\/])" + Regex.Escape(name) + @"(?=[\\/]|$|\s|""|'|\)|\]|\||,|;)";
                 result = Regex.Replace(result, pattern, "$1<USER>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-            }
-            foreach (var profile in profiles)
-            {
-                if (String.IsNullOrWhiteSpace(profile) || profile.Length < 4) continue;
-                var profilePattern = Regex.Escape(profile) + @"(?=[\\/]|$|\s|""|'|\)|\]|\||,|;)";
-                result = Regex.Replace(result, profilePattern, @"C:\Users\<USER>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
             }
             return result;
         }
@@ -403,9 +410,15 @@ namespace DiskDesk
                 }
                 else
                 {
+                    if (!String.IsNullOrWhiteSpace(diff.DirectoryNotice))
+                    {
+                        sb.AppendLine("- 目录对比提示：" + MdCell(diff.DirectoryNotice, opts));
+                        sb.AppendLine();
+                    }
                     AppendMarkdownDeltaGroup(sb, "体积暴涨目录", diff.SurgingDirectories, opts);
-                    AppendMarkdownDeltaGroup(sb, "新增大目录", diff.AddedLargeDirectories, opts);
+                    AppendMarkdownDeltaGroup(sb, "新进入前 200 目录（原体积未收录/低于门槛）", diff.AddedLargeDirectories, opts);
                     AppendMarkdownDeltaGroup(sb, "明显缩减目录", diff.ShrunkDirectories, opts);
+                    AppendMarkdownDeltaGroup(sb, "移出前 200 目录（已删除或低于门槛）", diff.ExitedLargeDirectories, opts);
                 }
             }
 
@@ -698,9 +711,12 @@ namespace DiskDesk
                 }
                 else
                 {
+                    if (!String.IsNullOrWhiteSpace(diff.DirectoryNotice))
+                        sb.AppendLine("<p class=\"muted\">" + SafeHtml(diff.DirectoryNotice, opts) + "</p>");
                     AppendHtmlDeltaGroup(sb, "体积暴涨目录", diff.SurgingDirectories, opts);
-                    AppendHtmlDeltaGroup(sb, "新增大目录", diff.AddedLargeDirectories, opts);
+                    AppendHtmlDeltaGroup(sb, "新进入前 200 目录（原体积未收录/低于门槛）", diff.AddedLargeDirectories, opts);
                     AppendHtmlDeltaGroup(sb, "明显缩减目录", diff.ShrunkDirectories, opts);
+                    AppendHtmlDeltaGroup(sb, "移出前 200 目录（已删除或低于门槛）", diff.ExitedLargeDirectories, opts);
                 }
             }
             sb.AppendLine("</div>");
@@ -780,6 +796,28 @@ namespace DiskDesk
             if (clean.Length == 0) return "—";
             if (clean.IndexOf('`') >= 0) return "`` " + clean + " ``";
             return "`" + clean + "`";
+        }
+
+        private static string EscapePathSeparators(string path)
+        {
+            var sb = new StringBuilder(path.Length * 2);
+            for (int i = 0; i < path.Length; i++)
+            {
+                char ch = path[i];
+                if (ch == '\\' || ch == '/')
+                    sb.Append(@"[\\/]");
+                else
+                    sb.Append(Regex.Escape(ch.ToString()));
+            }
+            return sb.ToString();
+        }
+
+        private static string LastPathSegment(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) return "";
+            var trimmed = path.Trim().TrimEnd('\\', '/');
+            int sep = trimmed.LastIndexOfAny(new[] { '\\', '/' });
+            return sep >= 0 ? trimmed.Substring(sep + 1) : trimmed;
         }
 
         private static void AddDistinct(List<string> list, string candidate)

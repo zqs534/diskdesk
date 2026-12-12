@@ -486,11 +486,74 @@ internal static class ReadOnlyChecks
         Require(diff.AddedLargeDirectories.Count == 1 &&
             diff.AddedLargeDirectories[0].Path == @"C:\Added" && diff.AddedLargeDirectories[0].AfterBytes == 420,
             "Added large directories must capture new entries.");
-        Require(diff.ShrunkDirectories.Count == 2 &&
-            diff.ShrunkDirectories[0].Path == @"C:\Shrunk" && diff.ShrunkDirectories[0].DeltaBytes == -350 &&
-            diff.ShrunkDirectories[1].Path == @"C:\Removed" && diff.ShrunkDirectories[1].DeltaBytes == -250 &&
-            diff.ShrunkDirectories[1].AfterBytes == 0,
-            "Shrunk directories must include reduced and removed directories sorted by reduction size.");
+        Require(diff.ShrunkDirectories.Count == 1 &&
+            diff.ShrunkDirectories[0].Path == @"C:\Shrunk" && diff.ShrunkDirectories[0].DeltaBytes == -350,
+            "Shrunk directories must only include directories present in both snapshots with reduced size.");
+        Require(diff.ExitedLargeDirectories.Count == 1 &&
+            diff.ExitedLargeDirectories[0].Path == @"C:\Removed" &&
+            diff.ExitedLargeDirectories[0].BeforeBytes == 250 &&
+            diff.ExitedLargeDirectories[0].DeltaBytes == 0 &&
+            diff.ExitedLargeDirectories[0].AfterSize == "未收录/低于门槛" &&
+            diff.ExitedLargeDirectories[0].SignedDelta.Contains("移出前 200"),
+            "Exited large directories must capture directories present only in before without faking a negative delta.");
+
+        // R3: Threshold crossing (9 MiB -> 11 MiB) and Top-200 eviction (1 GiB) must not report fake +11 MiB / -1 GiB deltas.
+        var r3Before = new Snapshot
+        {
+            CapturedAt = DateTime.UtcNow.AddMinutes(-10),
+            DirectoryRoot = @"C:\",
+            Directories = new System.Collections.Generic.List<DirectorySummary>
+            {
+                new DirectorySummary { Path = @"C:\EvictedTop200", Bytes = 1024L * 1024 * 1024, FileCount = 100, Depth = 1 }
+            }
+        };
+        var r3After = new Snapshot
+        {
+            CapturedAt = DateTime.UtcNow,
+            DirectoryRoot = @"C:\",
+            Directories = new System.Collections.Generic.List<DirectorySummary>
+            {
+                new DirectorySummary { Path = @"C:\CrossedThreshold", Bytes = 11L * 1024 * 1024, FileCount = 12, Depth = 1 }
+            }
+        };
+        var r3Diff = SnapshotStore.CompareDetailed(r3Before, r3After);
+        Require(r3Diff.SurgingDirectories.Count == 0 && r3Diff.ShrunkDirectories.Count == 0,
+            "Single-side directory entries must not appear in SurgingDirectories or ShrunkDirectories.");
+        Require(r3Diff.AddedLargeDirectories.Count == 1 &&
+            r3Diff.AddedLargeDirectories[0].Path == @"C:\CrossedThreshold" &&
+            r3Diff.AddedLargeDirectories[0].DeltaBytes == 0 &&
+            r3Diff.AddedLargeDirectories[0].BeforeSize != "0 B" &&
+            r3Diff.AddedLargeDirectories[0].AfterSize == "11.0 MiB" &&
+            r3Diff.AddedLargeDirectories[0].SignedDelta.Contains("新进入前 200") &&
+            !r3Diff.AddedLargeDirectories[0].SignedDelta.Contains("+11"),
+            "Threshold-crossing directory must report actual after size and EnteredTopList label without fake +11 MiB delta.");
+        Require(r3Diff.ExitedLargeDirectories.Count == 1 &&
+            r3Diff.ExitedLargeDirectories[0].Path == @"C:\EvictedTop200" &&
+            r3Diff.ExitedLargeDirectories[0].DeltaBytes == 0 &&
+            r3Diff.ExitedLargeDirectories[0].BeforeSize == "1.0 GiB" &&
+            r3Diff.ExitedLargeDirectories[0].AfterSize != "0 B" &&
+            r3Diff.ExitedLargeDirectories[0].SignedDelta.Contains("移出前 200") &&
+            !r3Diff.ExitedLargeDirectories[0].SignedDelta.Contains("-1") &&
+            !r3Diff.ExitedLargeDirectories[0].SignedDelta.Contains("−1"),
+            "Evicted Top-200 directory must report actual before size and ExitedTopList label without fake -1 GiB delta.");
+
+        var r3Report = new DiagnosticReportData
+        {
+            TargetDrive = @"C:\",
+            SnapshotBefore = r3Before,
+            SnapshotAfter = r3After,
+            SnapshotDiff = r3Diff
+        };
+        var r3Md = DiagnosticReportExporter.ToMarkdown(r3Report, new DiagnosticExportOptions { RedactUserPaths = false });
+        var r3Html = DiagnosticReportExporter.ToHtml(r3Report, new DiagnosticExportOptions { RedactUserPaths = false });
+        Require(r3Md.Contains("新进入前 200") && r3Md.Contains("移出前 200") &&
+            r3Md.Contains("11.0 MiB") && r3Md.Contains("1.0 GiB") &&
+            !r3Md.Contains("+11.0 MiB") && !r3Md.Contains("-1.0 GiB") && !r3Md.Contains("−1.0 GiB"),
+            "Markdown report must display entry/exit labels and actual sizes without fake +/- deltas.");
+        Require(r3Html.Contains("新进入前 200") && r3Html.Contains("移出前 200") &&
+            r3Html.Contains("11.0 MiB") && r3Html.Contains("1.0 GiB") &&
+            !r3Html.Contains("+11.0 MiB") && !r3Html.Contains("-1.0 GiB") && !r3Html.Contains("−1.0 GiB"),
+            "HTML report must display entry/exit labels and actual sizes without fake +/- deltas.");
 
         // Legacy snapshot JSON without Directories / DirectoryRoot / DirectoryScanMode must deserialize smoothly.
         var legacyJsonPath = Path.Combine(storeDir, "snapshot-20261201-000000-000-legacy01.json");
@@ -667,6 +730,61 @@ internal static class ReadOnlyChecks
             File.ReadAllText(mdFile).Contains("# DiskDesk 只读磁盘诊断报告") &&
             File.ReadAllText(htmlFile).Contains("<!DOCTYPE html>"),
             "ExportToFile must write UTF-8 Markdown and HTML reports to disk.");
+
+        // 3. R4: SnapshotDiff.DirectoryNotice must be output in both Markdown and HTML (escaped + redacted) when HasDirectorySummaries is true.
+        var noticeOpts = new DiagnosticExportOptions
+        {
+            RedactUserPaths = true,
+            UserProfileOverride = @"D:\Profiles\ExampleUser\"
+        };
+        var noticeBefore = new Snapshot
+        {
+            CapturedAt = DateTime.UtcNow.AddHours(-2),
+            DirectoryRoot = @"C:\",
+            DirectoryScanMode = "快速扫描",
+            Directories = new System.Collections.Generic.List<DirectorySummary>()
+        };
+        var noticeAfter = new Snapshot
+        {
+            CapturedAt = DateTime.UtcNow,
+            DirectoryRoot = @"C:\",
+            DirectoryScanMode = "完整目录扫描",
+            Directories = new System.Collections.Generic.List<DirectorySummary>()
+        };
+        var noticeDiff = new SnapshotDiff
+        {
+            HasDirectorySummaries = true,
+            DirectoryRoot = @"C:\",
+            DirectoryNotice = @"扫描范围不同：<script>& D:\Profiles\ExampleUser\Desktop"
+        };
+        var noticeReport = new DiagnosticReportData
+        {
+            TargetDrive = @"C:\",
+            SnapshotBefore = noticeBefore,
+            SnapshotAfter = noticeAfter,
+            SnapshotDiff = noticeDiff
+        };
+        var noticeMd = DiagnosticReportExporter.ToMarkdown(noticeReport, noticeOpts);
+        var noticeHtml = DiagnosticReportExporter.ToHtml(noticeReport, noticeOpts);
+        Require(noticeMd.Contains("- 目录对比提示：") &&
+            noticeMd.Contains(@"D:\Profiles\<USER>\Desktop") &&
+            noticeMd.IndexOf("ExampleUser", StringComparison.OrdinalIgnoreCase) < 0,
+            "Markdown report must output redacted DirectoryNotice when HasDirectorySummaries is true.");
+        Require(!noticeHtml.Contains("<script>") &&
+            noticeHtml.Contains("&lt;script&gt;&amp;") &&
+            noticeHtml.Contains(@"D:\Profiles\&lt;USER&gt;\Desktop") &&
+            noticeHtml.IndexOf("ExampleUser", StringComparison.OrdinalIgnoreCase) < 0,
+            "HTML report must output HTML-escaped and redacted DirectoryNotice when HasDirectorySummaries is true.");
+
+        // 4. R4: Custom UserProfileOverride redaction preserves drive/parent prefix, handles mixed slashes, and avoids partial username matches.
+        Require(DiagnosticReportExporter.RedactText(@"D:\Profiles\ExampleUser\Desktop", noticeOpts) == @"D:\Profiles\<USER>\Desktop",
+            "Custom UserProfileOverride must redact only the leaf username segment while preserving drive and parent prefix.");
+        Require(DiagnosticReportExporter.RedactText(@"d:/profiles/exampleuser/Desktop", noticeOpts) == @"d:/profiles/<USER>/Desktop",
+            "Custom UserProfileOverride must redact case-insensitively with forward slashes.");
+        Require(DiagnosticReportExporter.RedactText(@"C:\Users\ExampleUser\Documents", noticeOpts) == @"C:\Users\<USER>\Documents",
+            "Custom UserProfileOverride must remain compatible with standard Users folder paths.");
+        Require(DiagnosticReportExporter.RedactText(@"D:\Profiles\ExampleUser2\Desktop", noticeOpts) == @"D:\Profiles\ExampleUser2\Desktop",
+            "Custom UserProfileOverride must not partially redact longer folder names such as ExampleUser2.");
 
         Console.WriteLine("PASS: read-only diagnostic report exporter produces Markdown/HTML, escapes HTML characters, and toggles username redaction.");
     }
