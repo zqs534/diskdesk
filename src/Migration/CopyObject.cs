@@ -170,6 +170,23 @@ namespace DiskDesk
             return info;
         }
 
+        internal static void RemoveOwnedJunction(string path, string key, string target)
+        {
+            using (PinDirectory(Path.GetDirectoryName(path)))
+            using (var handle = Open(path, ReadAttributes | DeleteAccess, 0))
+            {
+                if (handle.IsInvalid)
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error == 2 || error == 3) return;
+                    throw new IOException("无法打开临时联接：" + path);
+                }
+                var link = ReadOwnedDirectory(handle, path, target);
+                if (link.Key != key || !DeleteOnClose(handle, link.attributes))
+                    throw new IOException("临时联接身份已变化或无法删除：" + path);
+            }
+        }
+
         public static bool RemoveOwned(string path, bool directory, CopyObject createdObject, CopyObject? revision)
         {
             using (var handle = Open(path, ReadAttributes | DeleteAccess, 0))

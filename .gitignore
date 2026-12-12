@@ -3,6 +3,9 @@ data/
 bin/
 obj/
 .vs/
+.vscode/
+release-assets/
+*.pdb
 .idea/
 *.user
 *.suo

@@ -20,7 +20,17 @@ internal static class ExpansionChecks
         throw new Exception(message);
     }
 
-    public static void Main(string[] args)
+    public static int Main(string[] args)
+    {
+        try { Run(args); return 0; }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine(error.GetType().Name + ": " + error.Message + Environment.NewLine + error.StackTrace);
+            return 1;
+        }
+    }
+
+    private static void Run(string[] args)
     {
         var root = args[0];
         var source = Path.Combine(root, "Portable");
@@ -123,6 +133,8 @@ internal static class ExpansionChecks
         Require(!File.GetAttributes(original).HasFlag(FileAttributes.ReparsePoint) && File.ReadAllText(payload) == "approved test data" &&
             File.ReadAllText(Path.Combine(receipt.Destination, "app.dat")) == "new test data",
             "Rollback must recover the original directory and retain newer destination data.");
+        Require(!Directory.EnumerateFileSystemEntries(fixture, ".DiskDesk-*-link").Any(),
+            "Manual rollback must remove its parked junction.");
         restarted.Rollback(saved, apps, CancellationToken.None);
 
         var fallback = Directory.CreateDirectory(Path.Combine(fixture, "fail-target")).FullName;
@@ -131,6 +143,8 @@ internal static class ExpansionChecks
         Expect<IOException>(() => failing.Execute(failingPlan, apps, CancellationToken.None, null), "An error after the first rename must be reported.");
         Require(!File.GetAttributes(original).HasFlag(FileAttributes.ReparsePoint) && File.ReadAllText(payload) == "approved test data",
             "Cutover failure must automatically restore the original path.");
+        Require(!Directory.EnumerateFileSystemEntries(fixture, ".DiskDesk-*-link").Any(),
+            "Automatic rollback must remove the parked junction.");
 
         var collisionTarget = Directory.CreateDirectory(Path.Combine(fixture, "collision-target")).FullName;
         var collisionPlan = Win32MigrationPlan.Create(registration, app.Key, "", collisionTarget, CancellationToken.None);
@@ -168,6 +182,43 @@ internal static class ExpansionChecks
         var blocked = new Win32Migration(journal, fixture, path => { throw new IOException("fixture software in use"); });
         Expect<IOException>(() => blocked.Execute(cancelledPlan, apps, CancellationToken.None, null), "Running software must prevent cutover.");
         Require(!Directory.Exists(cancelledPlan.Destination), "An occupied installation must not be published.");
+        using (var stop = new CancellationTokenSource())
+        {
+            Expect<OperationCanceledException>(() => migration.Execute(cancelledPlan, apps, stop.Token, message =>
+            {
+                if (Directory.EnumerateFileSystemEntries(fixture, ".DiskDesk-*-link").Any()) stop.Cancel();
+            }), "Cancellation after junction creation must interrupt cutover.");
+        }
+        using (var stop = new CancellationTokenSource())
+        {
+            var stopTarget = Directory.CreateDirectory(Path.Combine(fixture, "cancel-after-rename")).FullName;
+            var stopPlan = Win32MigrationPlan.Create(registration, app.Key, "", stopTarget, CancellationToken.None);
+            var stopping = new Win32Migration(journal, fixture, path => { }, () => stop.Cancel());
+            Expect<OperationCanceledException>(() => stopping.Execute(stopPlan, apps, stop.Token, null),
+                "Cancellation after the first rename must roll back cutover.");
+        }
+        Require(!Directory.EnumerateFileSystemEntries(fixture, ".DiskDesk-*-link").Any() &&
+            File.ReadAllText(payload) == "approved test data", "Late cancellation must restore the original and remove only its link.");
+
+        var lostTarget = Directory.CreateDirectory(Path.Combine(fixture, "lost-target")).FullName;
+        var lostPlan = Win32MigrationPlan.Create(registration, app.Key, "", lostTarget, CancellationToken.None);
+        var lost = migration.Execute(lostPlan, apps, CancellationToken.None, null);
+        File.Delete(Path.Combine(lost.Destination, "app.dat"));
+        Directory.Delete(lost.Destination);
+        var recoverable = restarted.History(apps, CancellationToken.None).Single(record => record.Id == lost.Id);
+        Require(recoverable.Status == "目标目录缺失" && recoverable.CanRollback && !recoverable.CanClean,
+            "A missing destination must preserve rollback and block cleanup.");
+        restarted.Rollback(recoverable, apps, CancellationToken.None);
+        Require(File.ReadAllText(payload) == "approved test data" && !Directory.Exists(lost.Destination) &&
+            !Directory.EnumerateFileSystemEntries(fixture, ".DiskDesk-*-link").Any(),
+            "Rollback must remove a dangling junction without recreating its destination.");
+
+        // Reproduce the pre-fix on-disk layout: parked link and restored directory, no outcome marker.
+        var legacyTarget = Directory.CreateDirectory(Path.Combine(fixture, "legacy-target")).FullName;
+        var oldPlan = Win32MigrationPlan.Create(registration, app.Key, "", legacyTarget, CancellationToken.None);
+        var oldReceipt = migration.Execute(oldPlan, apps, CancellationToken.None, null);
+        CopyObject.RenameOwnedDirectory(original, oldReceipt.ParkedLink, oldReceipt.LinkKey, oldReceipt.Destination);
+        CopyObject.RenameOwnedDirectory(oldReceipt.Backup, original, oldReceipt.SourceKey);
         var cleanupTarget = Directory.CreateDirectory(Path.Combine(fixture, "cleanup-target")).FullName;
         var nested = Directory.CreateDirectory(Path.Combine(original, "details")).FullName;
         File.WriteAllBytes(Path.Combine(nested, "allocated.dat"), new byte[64 * 1024]);
@@ -205,6 +256,9 @@ internal static class ExpansionChecks
         var beforeReplacement = migration.PreviewBackupCleanup(toClean, apps, true, CancellationToken.None);
         Directory.Move(toClean.Destination, toClean.Destination + "-old");
         Directory.CreateDirectory(toClean.Destination);
+        var replaced = restarted.History(apps, CancellationToken.None).Single(record => record.Id == toClean.Id);
+        Require(replaced.Status == "目标目录异常" && replaced.CanRollback && !replaced.CanClean,
+            "Replacement destination must not block recovery from an intact backup.");
         Expect<IOException>(() => migration.CleanBackup(beforeReplacement, apps, true, CancellationToken.None),
             "A different active destination must never authorize deleting the only original.");
         Require(File.Exists(backupFile), "Changing the active destination must preserve the backup.");
@@ -223,9 +277,16 @@ internal static class ExpansionChecks
         Require(restored.Status == "已回滚" && !restored.CanRollback && !restored.CanClean &&
             cleaned.Status == "副本已清理" && !cleaned.CanRollback && !cleaned.CanClean &&
             restored.Destination != cleaned.Destination, "Repeated migrations must have distinct persistent outcomes.");
-        File.Delete(Path.Combine(journal, saved.Id.ToString("N") + ".json.restored"));
-        Require(restarted.History(apps, CancellationToken.None).Single(record => record.Id == saved.Id).Status == "已回滚",
+        Require(restarted.History(apps, CancellationToken.None).Single(record => record.Id == oldReceipt.Id).Status == "已回滚",
             "A legacy rollback must remain identifiable after migrating the same app again.");
+        Expect<IOException>(() => CopyObject.RemoveOwnedJunction(oldReceipt.ParkedLink, saved.LinkKey, oldReceipt.Destination),
+            "A different link identity must prevent removal.");
+        Expect<IOException>(() => CopyObject.RemoveOwnedJunction(oldReceipt.ParkedLink, oldReceipt.LinkKey, saved.Destination),
+            "A different junction target must prevent removal.");
+        Require(CopyObject.ReadJunctionKey(oldReceipt.ParkedLink, oldReceipt.Destination) == oldReceipt.LinkKey,
+            "Rejected junction removal must leave the original link intact.");
+        CopyObject.RemoveOwnedJunction(oldReceipt.ParkedLink, oldReceipt.LinkKey, oldReceipt.Destination);
+        Console.WriteLine("PASS: parked link ownership, rollback after destination loss, replacement and late cancellation.");
         File.Delete(Path.Combine(journal, toClean.Id.ToString("N") + ".json.cleaned"));
         var legacy = restarted.History(apps, CancellationToken.None).Single(record => record.Id == toClean.Id);
         Require(legacy.Status == "副本缺失" && !legacy.CanRollback && !legacy.CanClean, "Missing legacy backup must not imply confirmed cleanup.");

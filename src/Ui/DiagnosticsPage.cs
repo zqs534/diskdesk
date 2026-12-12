@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -13,6 +12,7 @@ namespace DiskDesk
 {
     internal sealed partial class Workspace
     {
+        private readonly Func<string, CancellationToken, Action<string>, SpaceDiagnosticsReport> inspectSpace;
         private SpaceDiagnosticsReport diagnosticsReport;
         private CancellationTokenSource diagnosticsOperation;
         private string diagnosticsStatus = "";
@@ -162,6 +162,12 @@ namespace DiskDesk
             return ui.Card(body);
         }
 
+        private void StartDiagnosticsIfNeeded()
+        {
+            if (page == AnalysisPage && tab == "空间大户" && diagnosticsReport == null)
+                StartDiagnostics();
+        }
+
         private async void StartDiagnostics()
         {
             if (diagnosticsOperation != null || ScanVolume == null || cleaning || nativeApplying || win32Applying) return;
@@ -179,27 +185,28 @@ namespace DiskDesk
             });
             try
             {
-                var report = await Task.Run(() => SpaceDiagnostics.Inspect(targetDrive, operation.Token, ((IProgress<string>)progress).Report));
+                var report = await Task.Run(() => inspectSpace(targetDrive, operation.Token, ((IProgress<string>)progress).Report));
                 operation.Token.ThrowIfCancellationRequested();
-                if (!String.Equals(targetDrive, scanDrive, StringComparison.OrdinalIgnoreCase)) return;
+                if (diagnosticsOperation != operation) return;
                 diagnosticsReport = report;
                 diagnosticsStatus = "";
             }
             catch (OperationCanceledException)
             {
-                if (String.Equals(targetDrive, scanDrive, StringComparison.OrdinalIgnoreCase))
+                if (diagnosticsOperation == operation)
                     diagnosticsStatus = "只读诊断已取消。";
             }
             catch (Exception error)
             {
-                if (String.Equals(targetDrive, scanDrive, StringComparison.OrdinalIgnoreCase))
+                if (diagnosticsOperation == operation)
                     diagnosticsStatus = "只读诊断未完成：" + error.Message;
             }
             finally
             {
-                if (diagnosticsOperation == operation) diagnosticsOperation = null;
+                bool current = diagnosticsOperation == operation;
+                if (current) diagnosticsOperation = null;
                 operation.Dispose();
-                if (!closed && page == AnalysisPage && tab == "空间大户") Render();
+                if (current && !closed && page == AnalysisPage && tab == "空间大户") Render();
             }
         }
 
@@ -216,9 +223,9 @@ namespace DiskDesk
                 {
                     var folder = Path.GetDirectoryName(item.Path);
                     if (File.Exists(item.Path))
-                        Process.Start("explorer.exe", "/select,\"" + item.Path + "\"");
+                        OpenExplorer(item.Path, true);
                     else if (!String.IsNullOrEmpty(folder))
-                        Process.Start("explorer.exe", "\"" + folder + "\"");
+                        OpenExplorer(folder);
                 }
             }
             catch (Exception error)

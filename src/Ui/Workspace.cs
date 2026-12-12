@@ -44,11 +44,13 @@ namespace DiskDesk
         private readonly UiComponents ui;
 
         public Workspace(Window window, string snapshots, DiskScanner scanner, Func<string, CleanupEngine> cleanupForDrive = null,
-            Func<CancellationToken, IReadOnlyList<InstalledApp>> readWin32Apps = null, Win32Migration win32Migration = null)
+            Func<CancellationToken, IReadOnlyList<InstalledApp>> readWin32Apps = null, Win32Migration win32Migration = null,
+            Func<string, CancellationToken, Action<string>, SpaceDiagnosticsReport> inspectSpace = null)
         {
             this.window = window;
             ui = new UiComponents(window);
             this.scanner = scanner;
+            this.inspectSpace = inspectSpace ?? SpaceDiagnostics.Inspect;
             this.cleanupForDrive = cleanupForDrive ?? (root => CleanupEngine.ForDrive(scanner, root));
             cleanupEngine = this.cleanupForDrive(scanDrive);
             this.readWin32Apps = readWin32Apps ?? (token => Inventory.ReadApps(token));
@@ -100,12 +102,15 @@ namespace DiskDesk
             rehearsal = null;
             rehearsalStatus = null;
             cleanupOutcome = null;
-            if (diagnosticsOperation != null) diagnosticsOperation.Cancel();
+            var previousDiagnostics = diagnosticsOperation;
+            diagnosticsOperation = null;
+            if (previousDiagnostics != null) previousDiagnostics.Cancel();
             diagnosticsReport = null;
             diagnosticsStatus = "";
             diagnosticsNotice = "";
             scanStatus = "";
             Render();
+            StartDiagnosticsIfNeeded();
         }
 
         private void Show(string target, string resultTab = null)
@@ -124,6 +129,7 @@ namespace DiskDesk
             if (target == "环境快照" && activeSnapshot == null) LoadLatest();
             viewport.ScrollToTop();
             Render();
+            StartDiagnosticsIfNeeded();
             if (target == "磁盘分区" && layout == null && layoutOperation == null) LoadLayout();
         }
 
@@ -272,8 +278,7 @@ namespace DiskDesk
                 {
                     tab = selectedTab;
                     Render();
-                    if (selectedTab == "空间大户" && diagnosticsReport == null && diagnosticsOperation == null && ScanVolume != null)
-                        StartDiagnostics();
+                    StartDiagnosticsIfNeeded();
                 }, primary: tab == name);
                 options.Children.Add(pick);
             }
@@ -329,7 +334,7 @@ namespace DiskDesk
             {
                 var row = table.SelectedItem as SizeRow;
                 if (row == null) return;
-                try { Process.Start("explorer.exe", "/select,\"" + row.Path + "\""); }
+                try { OpenExplorer(row.Path, true); }
                 catch (Exception ex) { MessageBox.Show(window, ex.Message, "无法打开文件位置"); }
             }, available: false);
             table.SelectionChanged += (sender, args) => open.IsEnabled = table.SelectedItem != null;

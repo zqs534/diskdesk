@@ -158,6 +158,12 @@ internal static class ReadOnlyChecks
             Require(pipItem.Bytes == 80 && pipItem.SkippedLinks >= 1,
                 "pip cache must skip offline cloud placeholder files without counting them.");
             Require(!report.Items.Any(item => item.Name.Contains("Gradle")), "Missing cache folders must be skipped.");
+            var gradle = Directory.CreateDirectory(Path.Combine(userProfile, ".gradle", "caches")).FullName;
+            File.WriteAllText(Path.Combine(gradle, "fixture.bin"), "test");
+            var gradleItem = SpaceDiagnostics.Inspect(diagRoot, paths, CancellationToken.None).Items.Single(item => item.Path == gradle);
+            Require(gradleItem.SuggestedCommand == null && gradleItem.Advice.Contains("gradle --stop") &&
+                gradleItem.Advice.Contains("GRADLE_USER_HOME"), "Stopping Gradle must only appear as a prerequisite.");
+            File.Delete(Path.Combine(gradle, "fixture.bin"));
 
             var wechatItem = report.Items.Single(item => item.Path.Equals(Path.Combine(documents, "WeChat Files"), StringComparison.OrdinalIgnoreCase));
             Require(wechatItem.Bytes == 300 && wechatItem.CategoryLabel == "聊天数据" && wechatItem.Advice.Contains("设置") && wechatItem.SuggestedCommand == null,

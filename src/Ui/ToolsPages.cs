@@ -235,9 +235,18 @@ namespace DiskDesk
             migrationOperation.Cancel();
         }
 
+        private static void OpenExplorer(string path, bool select = false)
+        {
+            var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            if (String.IsNullOrEmpty(windows)) throw new IOException("找不到 Windows 目录。");
+            var explorer = System.IO.Path.Combine(windows, "explorer.exe");
+            var arguments = (select ? "/select," : "") + "\"" + path + "\"";
+            using (Process.Start(explorer, arguments)) { }
+        }
+
         private void OpenFolderPath(string path)
         {
-            try { Process.Start("explorer.exe", "\"" + path + "\""); }
+            try { OpenExplorer(path); }
             catch (Exception error) { MessageBox.Show(window, error.Message, "无法打开文件夹"); }
         }
 

@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -29,7 +28,7 @@ namespace DiskDesk
             actions.Children.Add(ui.Button(captureOperation == null ? "记录当前环境" : "正在记录环境…", Capture, primary: true, available: captureOperation == null));
             actions.Children.Add(ui.Button("打开快照目录", () =>
             {
-                try { Process.Start("explorer.exe", "\"" + store.Folder + "\""); }
+                try { OpenExplorer(store.Folder); }
                 catch (Exception ex) { MessageBox.Show(window, ex.Message, "无法打开快照目录"); }
             }, available: Directory.Exists(store.Folder)));
             Heading("环境快照", "记录系统、硬件、磁盘分区和已登记的桌面软件。快照保存在程序旁的 data 文件夹。", actions);

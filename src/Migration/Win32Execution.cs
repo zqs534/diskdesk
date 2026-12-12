@@ -107,16 +107,23 @@ namespace DiskDesk
                 MigrationJunction.Create(parked, plan.Destination);
                 var linkKey = CopyObject.ReadJunctionKey(parked, plan.Destination);
                 var receipt = new Win32MigrationReceipt(id, plan, destinationKey, linkKey);
-                Save(receipt);
-                token.ThrowIfCancellationRequested();
-                if (progress != null) progress("正在切换安装路径…");
+                try { Save(receipt); }
+                catch
+                {
+                    CopyObject.RemoveOwnedJunction(parked, linkKey, plan.Destination);
+                    throw;
+                }
                 try
                 {
+                    token.ThrowIfCancellationRequested();
+                    if (progress != null) progress("正在切换安装路径…");
+                    token.ThrowIfCancellationRequested();
                     CheckDestination(receipt);
                     CopyObject.RenameOwnedDirectory(receipt.Source, receipt.Backup, receipt.SourceKey);
                     if (beforeLink != null) beforeLink();
-                    plan.VerifyTree(receipt.Backup, true, CancellationToken.None);
-                    plan.VerifyTree(receipt.Destination, false, CancellationToken.None);
+                    plan.VerifyTree(receipt.Backup, true, token);
+                    plan.VerifyTree(receipt.Destination, false, token);
+                    token.ThrowIfCancellationRequested();
                     CheckDestination(receipt);
                     CopyObject.RenameOwnedDirectory(receipt.ParkedLink, receipt.Source, receipt.LinkKey, receipt.Destination);
                     if (CopyObject.ReadJunctionKey(receipt.Source, receipt.Destination) != receipt.LinkKey)
@@ -128,7 +135,8 @@ namespace DiskDesk
                 {
                     try
                     {
-                        Restore(receipt);
+                        try { Restore(receipt); }
+                        finally { CopyObject.RemoveOwnedJunction(receipt.ParkedLink, receipt.LinkKey, receipt.Destination); }
                         MarkOutcome(receipt, ".restored");
                     }
                     catch (Exception restoreError)
@@ -136,6 +144,7 @@ namespace DiskDesk
                         throw new IOException("自动回滚受阻。请保留恢复记录及原目录副本 " + receipt.Backup + "。"
                             + restoreError.Message + " · " + error.Message, error);
                     }
+                    if (error is OperationCanceledException) throw;
                     throw new IOException("迁移失败，原安装路径已恢复。目标副本保留在 " + receipt.Destination + "。 " + error.Message, error);
                 }
             }
@@ -218,8 +227,14 @@ namespace DiskDesk
             }
             if (Exists(item.ParkedLink) || CopyObject.ReadJunctionKey(item.Source, item.Destination) != item.LinkKey)
                 return "原路径异常";
-            CheckDestination(item);
             item.CanRollback = backup;
+            try
+            {
+                if (!Exists(item.Destination)) return "目标目录缺失";
+                CheckDestination(item);
+            }
+            catch (IOException) { return "目标目录异常"; }
+            catch (UnauthorizedAccessException) { return "目标目录无权访问"; }
             item.CanClean = true;
             return backup ? "已迁移" : "清理未完成";
         }
@@ -250,6 +265,7 @@ namespace DiskDesk
                 token.ThrowIfCancellationRequested();
                 Restore(saved);
                 MarkOutcome(saved, ".restored");
+                CopyObject.RemoveOwnedJunction(saved.ParkedLink, saved.LinkKey, saved.Destination);
             }
         }
 

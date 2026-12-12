@@ -319,8 +319,8 @@ namespace DiskDesk
             foreach (var path in gradlePaths)
             {
                 InspectDirectory(root, path, "Gradle 构建与依赖缓存", SpaceHogCategory.DevCache, "开发缓存", "BadgeInfo",
-                    "Gradle 下载的依赖与构建缓存。清理前请先停止后台守护进程（gradle --stop），也可配置环境变量 GRADLE_USER_HOME 将缓存迁至其他磁盘。",
-                    "gradle --stop", report, seen, token, progress);
+                    "Gradle 下载的依赖与构建缓存。请先执行 gradle --stop 停止守护进程，再手动清理或迁移 GRADLE_USER_HOME。",
+                    null, report, seen, token, progress);
             }
 
             var cargoPaths = new List<string>();

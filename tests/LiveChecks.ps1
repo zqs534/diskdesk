@@ -183,6 +183,16 @@ try {
         Select-Option '扫描目标盘' $systemLetter
         $null = Wait-Until { Find-Control '完成扫描后，将显示所选卷内符合规则的清理候选项。' } 'no stale selection after switching back'
         if ((Get-Content -LiteralPath $file -Raw) -ne 'fixture only') { throw 'Switching scan targets changed the fixture.' }
+        Invoke-Control '空间大户'
+        $null = Wait-Until { Find-Control '正在只读检测  等待切换测试盘…' } 'first diagnostics worker started'
+        Select-Option '扫描目标盘' $other.Name.TrimEnd('\')
+        $null = Wait-Until { Find-Control ('测试诊断 ' + $other.Name) } 'automatic diagnostics on new drive' 12
+        if (Find-Control '取消诊断') { throw 'Stale diagnostics cancellation button after switch.' }
+        Invoke-Control '按目录'
+        Select-Option '扫描目标盘' $systemLetter
+        Invoke-Control '空间大户'
+        $null = Wait-Until { Find-Control ('测试诊断 ' + $systemLetter + '\') } 'diagnostics after returning to tab'
+        Write-Output 'PASS: changing drives detaches the old diagnostics worker and automatically diagnoses the selected drive.'
         Write-Output 'PASS: system volume is the default, secondary volume is selectable, and switching discards stale cleanup selections.'
         return
     }
