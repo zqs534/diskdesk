@@ -40,7 +40,16 @@ namespace DiskDesk
         public readonly List<SpaceHogItem> Items = new List<SpaceHogItem>();
         public int SkippedLinks;
         public int SkippedErrors;
-        public long TotalBytes { get { return Items.Sum(item => item.Bytes); } }
+        public long TotalBytes
+        {
+            get
+            {
+                // A cache override may point inside another reported directory.
+                var prefixes = Items.Where(item => item.IsDirectory).Select(item => item.Path + "\\").ToArray();
+                return Items.Where(item => !prefixes.Any(prefix =>
+                    item.Path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))).Sum(item => item.Bytes);
+            }
+        }
     }
 
     internal sealed class SpaceDiagnosticPaths
@@ -97,7 +106,6 @@ namespace DiskDesk
         private const uint ReparsePointAttribute = 0x400;
         // Skip offline and cloud Files-On-Demand placeholders to avoid triggering remote recalls.
         private const uint CloudPlaceholderAttributes = 0x1000 | 0x40000 | 0x400000;
-        private const int MaxVhdxItems = 12;
         private static readonly IntPtr InvalidHandle = new IntPtr(-1);
 
         public static SpaceDiagnosticsReport Inspect(string volumeRoot, CancellationToken token, Action<string> progress = null)
@@ -166,9 +174,7 @@ namespace DiskDesk
             {
                 FindVhdx(root, Path.Combine(paths.UserProfile, ".wsl"), 2, "WSL2 虚拟磁盘", found, report, seen, token, progress);
             }
-            found.Sort((a, b) => b.Bytes.CompareTo(a.Bytes));
-            foreach (var item in found.Take(MaxVhdxItems))
-                report.Items.Add(item);
+            report.Items.AddRange(found);
         }
 
         private static void FindPackageVhdx(string root, string packagesRoot, List<SpaceHogItem> found,
@@ -307,7 +313,8 @@ namespace DiskDesk
             }
 
             var gradlePaths = new List<string>();
-            if (!String.IsNullOrWhiteSpace(paths.GradleHome)) gradlePaths.Add(Path.Combine(paths.GradleHome, "caches"));
+            var gradleHome = SafeTargetPath(root, paths.GradleHome);
+            if (gradleHome != null) gradlePaths.Add(Path.Combine(gradleHome, "caches"));
             if (!String.IsNullOrWhiteSpace(paths.UserProfile)) gradlePaths.Add(Path.Combine(paths.UserProfile, @".gradle\caches"));
             foreach (var path in gradlePaths)
             {
@@ -317,7 +324,8 @@ namespace DiskDesk
             }
 
             var cargoPaths = new List<string>();
-            if (!String.IsNullOrWhiteSpace(paths.CargoHome)) cargoPaths.Add(Path.Combine(paths.CargoHome, "registry"));
+            var cargoHome = SafeTargetPath(root, paths.CargoHome);
+            if (cargoHome != null) cargoPaths.Add(Path.Combine(cargoHome, "registry"));
             if (!String.IsNullOrWhiteSpace(paths.UserProfile)) cargoPaths.Add(Path.Combine(paths.UserProfile, @".cargo\registry"));
             foreach (var path in cargoPaths)
             {
@@ -537,7 +545,10 @@ namespace DiskDesk
             if (String.IsNullOrWhiteSpace(candidate)) return null;
             try
             {
-                var normalized = Path.GetFullPath(candidate.Trim()).TrimEnd('\\');
+                candidate = candidate.Trim();
+                if (candidate.Length < 3 || candidate[1] != ':' || (candidate[2] != '\\' && candidate[2] != '/'))
+                    return null;
+                var normalized = Path.GetFullPath(candidate).TrimEnd('\\');
                 var prefix = root.TrimEnd('\\') + "\\";
                 if (!normalized.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
                 return normalized;

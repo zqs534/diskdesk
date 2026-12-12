@@ -11,9 +11,18 @@ internal static class ReadOnlyChecks
         if (!condition) throw new Exception(message);
     }
 
-    public static void Main(string[] args)
+    public static int Main(string[] args)
     {
-        var root = args[0];
+        try { Run(args[0]); return 0; }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine(error.GetType().Name + ": " + error.Message);
+            return 1;
+        }
+    }
+
+    private static void Run(string root)
+    {
         var scanner = new DiskScanner();
         var complete = scanner.Scan(root, null, CancellationToken.None, null);
         Require(complete.Rows.Sum(r => r.Bytes) == 31, "Whole-tree totals must include root files and nested files once.");
@@ -156,6 +165,33 @@ internal static class ReadOnlyChecks
             Require(!report.Items.Any(item => item.Path.Equals(wxWorkJunction, StringComparison.OrdinalIgnoreCase)),
                 "A root directory that is itself a junction must be skipped.");
             Require(report.SkippedLinks >= 4, "All encountered junctions and offline placeholders must be counted.");
+
+            var nestedCache = Directory.CreateDirectory(Path.Combine(npmDir, "nested")).FullName;
+            File.WriteAllBytes(Path.Combine(nestedCache, "cache.bin"), new byte[19]);
+            paths.PipCache = nestedCache;
+            var nestedReport = SpaceDiagnostics.Inspect(diagRoot, paths, CancellationToken.None);
+            long nestedDelta = nestedReport.TotalBytes - report.TotalBytes;
+            paths.PipCache = null;
+
+            for (int i = 0; i < 12; i++)
+                File.WriteAllBytes(Path.Combine(dockerDiskDir, "extra-" + i + ".vhdx"), new byte[7]);
+            var manyDisks = SpaceDiagnostics.Inspect(diagRoot, paths, CancellationToken.None);
+            long diskDelta = manyDisks.TotalBytes - report.TotalBytes - 19;
+
+            var originalDirectory = Environment.CurrentDirectory;
+            int relativeMatches;
+            try
+            {
+                Environment.CurrentDirectory = diagRoot;
+                var relative = new SpaceDiagnosticPaths { NpmCache = "." + Path.DirectorySeparatorChar + "ProgramData" };
+                File.WriteAllBytes(Path.Combine(commonAppData, "unrelated.bin"), new byte[10]);
+                relativeMatches = SpaceDiagnostics.Inspect(diagRoot, relative, CancellationToken.None).Items
+                    .Count(item => item.Category == SpaceHogCategory.DevCache);
+            }
+            finally { Environment.CurrentDirectory = originalDirectory; }
+            Require(nestedDelta == 19 && diskDelta == 84 && relativeMatches == 0,
+                "Expected nested delta 19, VHDX delta 84, relative cache matches 0. Got " +
+                nestedDelta + ", " + diskDelta + ", " + relativeMatches);
 
             // Non-system volume should not report hiberfil.sys as the Windows hibernation file.
             paths.SystemDriveRoot = @"Z:\";

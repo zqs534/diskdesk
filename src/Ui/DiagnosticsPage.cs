@@ -81,12 +81,19 @@ namespace DiskDesk
                     + Units.Size(diagnosticsReport.TotalBytes) + " · 检测于 " + diagnosticsReport.CompletedAt.ToString("yyyy-MM-dd HH:mm:ss"),
                     13, ui.Ink, new Thickness(0, 2, 0, 2), true);
             }
-            ui.LabelIn(panel, "按文件逻辑大小统计，已跳过 " + diagnosticsReport.SkippedLinks.ToString("N0")
+            ui.LabelIn(panel, "按文件逻辑大小统计，合计时排除重复的子路径。已跳过 " + diagnosticsReport.SkippedLinks.ToString("N0")
                 + " 处符号链接或云盘占位符、" + diagnosticsReport.SkippedErrors.ToString("N0") + " 处无法读取的位置。",
                 12, ui.Muted, new Thickness(0, 0, 0, 12));
 
+            const int maxDiskCards = 12;
+            int diskCount = 0;
             foreach (var item in diagnosticsReport.Items)
+            {
+                if (item.Category == SpaceHogCategory.VirtualDisk && ++diskCount > maxDiskCards) continue;
                 panel.Children.Add(SpaceHogCard(item));
+            }
+            if (diskCount > maxDiskCards)
+                panel.Children.Add(ui.Text("虚拟磁盘共 " + diskCount + " 个，仅展示最大的 " + maxDiskCards + " 个，全部计入合计。", 13, ui.Muted));
         }
 
         private Border SpaceHogCard(SpaceHogItem item)
@@ -166,7 +173,7 @@ namespace DiskDesk
             Render();
             var progress = new Progress<string>(item =>
             {
-                if (diagnosticsOperation != operation) return;
+                if (diagnosticsOperation != operation || operation.IsCancellationRequested) return;
                 diagnosticsStatus = "正在只读检测  " + item + "…";
                 if (diagnosticsStatusLabel != null) diagnosticsStatusLabel.Text = diagnosticsStatus;
             });
