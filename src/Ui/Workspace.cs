@@ -71,6 +71,7 @@ namespace DiskDesk
                 if (layoutOperation != null) layoutOperation.Cancel();
                 if (cleanupOperation != null) cleanupOperation.Cancel();
                 if (win32Operation != null) win32Operation.Cancel();
+                if (diagnosticsOperation != null) diagnosticsOperation.Cancel();
             };
             Render();
             window.Loaded += async (sender, args) =>
@@ -99,6 +100,10 @@ namespace DiskDesk
             rehearsal = null;
             rehearsalStatus = null;
             cleanupOutcome = null;
+            if (diagnosticsOperation != null) diagnosticsOperation.Cancel();
+            diagnosticsReport = null;
+            diagnosticsStatus = "";
+            diagnosticsNotice = "";
             scanStatus = "";
             Render();
         }
@@ -260,14 +265,21 @@ namespace DiskDesk
 
             var panel = new StackPanel();
             var options = new WrapPanel { Margin = new Thickness(0, 0, 0, 13) };
-            foreach (var name in new[] { "按目录", "大文件", "可清理项", "跳过项", "预演记录" })
+            foreach (var name in new[] { "按目录", "大文件", "空间大户", "可清理项", "跳过项", "预演记录" })
             {
                 var selectedTab = name;
-                var pick = ui.Button(name, () => { tab = selectedTab; Render(); }, primary: tab == name);
+                var pick = ui.Button(name, () =>
+                {
+                    tab = selectedTab;
+                    Render();
+                    if (selectedTab == "空间大户" && diagnosticsReport == null && diagnosticsOperation == null && ScanVolume != null)
+                        StartDiagnostics();
+                }, primary: tab == name);
                 options.Children.Add(pick);
             }
             panel.Children.Add(options);
             if (tab == "可清理项") CleanupTab(panel);
+            else if (tab == "空间大户") DiagnosticsTab(panel);
             else if (tab == "预演记录") RehearsalTab(panel);
             else if (tab == "按目录") FolderTab(panel);
             else if (tab == "大文件") LargeTab(panel);

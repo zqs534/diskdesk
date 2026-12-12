@@ -49,7 +49,138 @@ internal static class ReadOnlyChecks
         relocatedDisk.Disks[0].Partitions.Add(new PartitionInfo { Index = 9, Offset = 65536, Bytes = 16384, Type = "Microsoft 保留分区" });
         Require(SnapshotStore.Compare(previousDisk, relocatedDisk).Any(line => line.Contains("较早快照未记录") && line.Contains("Microsoft 保留分区")),
             "A partition omitted by the older compatibility provider should not be presented as newly created.");
+        SpaceDiagnosticsChecks(Path.GetDirectoryName(root));
         Console.WriteLine("PASS: full and quick size totals, junction, stale file preview, cancellation, and snapshot round trip/diff.");
+    }
+
+    private static void SpaceDiagnosticsChecks(string testRoot)
+    {
+        var diagRoot = Path.Combine(testRoot, "diag-volume");
+        var outside = Path.Combine(testRoot, "diag-outside");
+        var userProfile = Path.Combine(diagRoot, "Users", "Dev");
+        var localAppData = Path.Combine(userProfile, "AppData", "Local");
+        var appData = Path.Combine(userProfile, "AppData", "Roaming");
+        var commonAppData = Path.Combine(diagRoot, "ProgramData");
+        var documents = Path.Combine(userProfile, "Documents");
+
+        Directory.CreateDirectory(outside);
+        Directory.CreateDirectory(diagRoot);
+        var outsideHuge = Path.Combine(outside, "huge.bin");
+        var outsideVhdx = Path.Combine(outside, "outside.vhdx");
+        File.WriteAllBytes(outsideHuge, new byte[4096]);
+        File.WriteAllBytes(outsideVhdx, new byte[2048]);
+
+        var hiber = Path.Combine(diagRoot, "hiberfil.sys");
+        var page = Path.Combine(diagRoot, "pagefile.sys");
+        File.WriteAllBytes(hiber, new byte[64]);
+        File.WriteAllBytes(page, new byte[96]);
+
+        var dockerDiskDir = Path.Combine(localAppData, "Docker", "wsl", "disk");
+        var wslPkgDir = Path.Combine(localAppData, "Packages", "CanonicalGroupLimited.Ubuntu_79rhkp1fndgsc", "LocalState");
+        var npmDir = Path.Combine(localAppData, "npm-cache");
+        var pnpmDir = Path.Combine(localAppData, "pnpm", "store");
+        var pipDir = Path.Combine(localAppData, "pip", "Cache");
+        var uvDir = Path.Combine(localAppData, "uv", "cache");
+        var nugetDir = Path.Combine(userProfile, ".nuget", "packages");
+        var cargoDir = Path.Combine(userProfile, ".cargo", "registry");
+        var wechatDir = Path.Combine(documents, "WeChat Files", "wxid_demo");
+        var qqDir = Path.Combine(documents, "Tencent Files", "10001");
+
+        foreach (var dir in new[] { dockerDiskDir, wslPkgDir, npmDir, pnpmDir, pipDir, uvDir, nugetDir, cargoDir, wechatDir, qqDir, appData, commonAppData })
+            Directory.CreateDirectory(dir);
+
+        var dockerVhdx = Path.Combine(dockerDiskDir, "docker_data.vhdx");
+        var ubuntuVhdx = Path.Combine(wslPkgDir, "ext4.vhdx");
+        File.WriteAllBytes(dockerVhdx, new byte[200]);
+        File.WriteAllBytes(ubuntuVhdx, new byte[120]);
+        File.WriteAllBytes(Path.Combine(npmDir, "pkg.tgz"), new byte[150]);
+        File.WriteAllBytes(Path.Combine(pnpmDir, "v3.bin"), new byte[70]);
+        File.WriteAllBytes(Path.Combine(pipDir, "wheel.whl"), new byte[80]);
+        var offlinePlaceholder = Path.Combine(pipDir, "cloud-only.whl");
+        File.WriteAllBytes(offlinePlaceholder, new byte[500]);
+        File.SetAttributes(offlinePlaceholder, File.GetAttributes(offlinePlaceholder) | FileAttributes.Offline);
+        File.WriteAllBytes(Path.Combine(uvDir, "uv.bin"), new byte[45]);
+        File.WriteAllBytes(Path.Combine(nugetDir, "pkg.nupkg"), new byte[110]);
+        File.WriteAllBytes(Path.Combine(cargoDir, "crate.crate"), new byte[55]);
+        File.WriteAllBytes(Path.Combine(wechatDir, "msg.db"), new byte[300]);
+        File.WriteAllBytes(Path.Combine(qqDir, "chat.db"), new byte[180]);
+
+        var npmJunction = Path.Combine(npmDir, "linked-outside");
+        var dockerJunction = Path.Combine(localAppData, "Docker", "wsl", "linked-vm");
+        var wxWorkJunction = Path.Combine(documents, "WXWork");
+        MigrationJunction.Create(npmJunction, outside);
+        MigrationJunction.Create(dockerJunction, outside);
+        MigrationJunction.Create(wxWorkJunction, outside);
+        try
+        {
+            var paths = new SpaceDiagnosticPaths
+            {
+                SystemDriveRoot = diagRoot,
+                UserProfile = userProfile,
+                LocalAppData = localAppData,
+                AppData = appData,
+                CommonAppData = commonAppData,
+                Documents = documents,
+                NpmCache = npmDir
+            };
+            var report = SpaceDiagnostics.Inspect(diagRoot, paths, CancellationToken.None);
+            Require(report.Items.Count == 12, "Expected 12 matched space hogs (absent Gradle and linked WXWork must be skipped), got " + report.Items.Count);
+            for (int i = 1; i < report.Items.Count; i++)
+                Require(report.Items[i - 1].Bytes >= report.Items[i].Bytes, "Space diagnostic items must be sorted descending by size.");
+
+            var hiberItem = report.Items.Single(item => item.Path.Equals(hiber, StringComparison.OrdinalIgnoreCase));
+            Require(hiberItem.Bytes == 64 && hiberItem.CategoryLabel == "系统文件" && hiberItem.SuggestedCommand == "powercfg /h off",
+                "Hibernation file diagnostic must report exact size and powercfg advice.");
+            var pageItem = report.Items.Single(item => item.Path.Equals(page, StringComparison.OrdinalIgnoreCase));
+            Require(pageItem.Bytes == 96 && pageItem.CategoryLabel == "系统文件" && pageItem.SuggestedCommand == null,
+                "Pagefile diagnostic must report exact size without destructive CLI command.");
+
+            Require(report.Items.Any(item => item.Path.Equals(dockerVhdx, StringComparison.OrdinalIgnoreCase) && item.Bytes == 200 && item.SuggestedCommand == "wsl --shutdown"),
+                "Docker VHDX must be detected with wsl --shutdown guidance.");
+            Require(report.Items.Any(item => item.Path.Equals(ubuntuVhdx, StringComparison.OrdinalIgnoreCase) && item.Bytes == 120),
+                "WSL2 Packages LocalState VHDX must be detected.");
+            Require(!report.Items.Any(item => item.Path.IndexOf("outside.vhdx", StringComparison.OrdinalIgnoreCase) >= 0),
+                "VHDX discovery must never follow directory junctions.");
+
+            var npmItems = report.Items.Where(item => item.Path.Equals(npmDir, StringComparison.OrdinalIgnoreCase)).ToArray();
+            Require(npmItems.Length == 1 && npmItems[0].Bytes == 150 && npmItems[0].SkippedLinks >= 1,
+                "npm cache must be deduplicated, exclude junction targets, and count skipped links.");
+            var pipItem = report.Items.Single(item => item.Path.Equals(pipDir, StringComparison.OrdinalIgnoreCase));
+            Require(pipItem.Bytes == 80 && pipItem.SkippedLinks >= 1,
+                "pip cache must skip offline cloud placeholder files without counting them.");
+            Require(!report.Items.Any(item => item.Name.Contains("Gradle")), "Missing cache folders must be skipped.");
+
+            var wechatItem = report.Items.Single(item => item.Path.Equals(Path.Combine(documents, "WeChat Files"), StringComparison.OrdinalIgnoreCase));
+            Require(wechatItem.Bytes == 300 && wechatItem.CategoryLabel == "聊天数据" && wechatItem.Advice.Contains("设置") && wechatItem.SuggestedCommand == null,
+                "WeChat diagnostic must report size and in-app migration guidance.");
+            Require(!report.Items.Any(item => item.Path.Equals(wxWorkJunction, StringComparison.OrdinalIgnoreCase)),
+                "A root directory that is itself a junction must be skipped.");
+            Require(report.SkippedLinks >= 4, "All encountered junctions and offline placeholders must be counted.");
+
+            // Non-system volume should not report hiberfil.sys as the Windows hibernation file.
+            paths.SystemDriveRoot = @"Z:\";
+            var nonSystem = SpaceDiagnostics.Inspect(diagRoot, paths, CancellationToken.None);
+            Require(!nonSystem.Items.Any(item => item.Path.Equals(hiber, StringComparison.OrdinalIgnoreCase)) &&
+                nonSystem.Items.Any(item => item.Path.Equals(page, StringComparison.OrdinalIgnoreCase)),
+                "hiberfil.sys should only be diagnosed on the configured system volume.");
+
+            bool canceled = false;
+            try { SpaceDiagnostics.Inspect(diagRoot, paths, new CancellationToken(true)); }
+            catch (OperationCanceledException) { canceled = true; }
+            Require(canceled, "Space diagnostics must honor cancellation.");
+
+            Require(new FileInfo(outsideHuge).Length == 4096 && new FileInfo(outsideVhdx).Length == 2048 &&
+                new FileInfo(hiber).Length == 64 && new FileInfo(offlinePlaceholder).Length == 500,
+                "Read-only space diagnostics must leave every file untouched.");
+            Console.WriteLine("PASS: read-only space diagnostics detect system files, VHDX, dev caches, chat data, and skip junctions and offline placeholders.");
+        }
+        finally
+        {
+            foreach (var link in new[] { npmJunction, dockerJunction, wxWorkJunction })
+                if (Directory.Exists(link)) Directory.Delete(link);
+            if (File.Exists(offlinePlaceholder))
+                File.SetAttributes(offlinePlaceholder, FileAttributes.Normal);
+        }
     }
 
     private static Snapshot SnapshotWithPartition(long offset)

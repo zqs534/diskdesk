@@ -29,6 +29,7 @@
     <SolidColorBrush x:Key="BadgeInfoText" Color="#24539D"/>
     <SolidColorBrush x:Key="BadgeSuccessText" Color="#17674D"/>
     <SolidColorBrush x:Key="BadgeWarningText" Color="#774509"/>
+    <SolidColorBrush x:Key="BadgeNeutralText" Color="#334E68"/>
     <SolidColorBrush x:Key="NavigationSurface" Color="#F7F9FC"/>
     <SolidColorBrush x:Key="NavigationHover" Color="#EBF0F7"/>
     <Style x:Key="Action" TargetType="Button">
@@ -129,6 +130,9 @@
     </Style>
     <Style x:Key="BadgeWarning" TargetType="Border" BasedOn="{StaticResource Badge}">
       <Setter Property="Background" Value="#FFF2DF"/>
+    </Style>
+    <Style x:Key="BadgeNeutral" TargetType="Border" BasedOn="{StaticResource Badge}">
+      <Setter Property="Background" Value="#EDF2F7"/>
     </Style>
     <Style x:Key="CommandSummary" TargetType="TextBox">
       <Setter Property="IsReadOnly" Value="True"/>
