@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-$base = (Resolve-Path -LiteralPath $env:TEMP).Path
+$base = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $env:TEMP).Path)
 $testRoot = Join-Path $base ('DiskDeskFixture-' + [Guid]::NewGuid().ToString('N'))
 $fixture = Join-Path $testRoot 'tree'
 $target = Join-Path $testRoot 'outside'
@@ -42,7 +42,7 @@ try {
         if ($LASTEXITCODE) { throw "Fixture tests failed (exit $LASTEXITCODE)." }
     }
 } finally {
-    $resolved = (Resolve-Path -LiteralPath $testRoot).Path
+    $resolved = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $testRoot).Path)
     if ((Split-Path -Parent $resolved) -eq $base -and (Split-Path -Leaf $resolved) -match '^DiskDeskFixture-[a-f0-9]{32}$') {
         $link = Join-Path $fixture 'Link'
         if (Test-Path -LiteralPath $link) { [IO.Directory]::Delete($link) }
