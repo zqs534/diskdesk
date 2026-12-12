@@ -1,6 +1,8 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Threading;
 using DiskDesk;
 
@@ -59,7 +61,9 @@ internal static class ReadOnlyChecks
         Require(SnapshotStore.Compare(previousDisk, relocatedDisk).Any(line => line.Contains("较早快照未记录") && line.Contains("Microsoft 保留分区")),
             "A partition omitted by the older compatibility provider should not be presented as newly created.");
         SpaceDiagnosticsChecks(Path.GetDirectoryName(root));
+        ExplorerArgumentChecks();
         DirectoryTreeChecks(Path.GetDirectoryName(root));
+        SnapshotDirectoryDiffChecks(Path.GetDirectoryName(root));
         Console.WriteLine("PASS: full and quick size totals, junction, stale file preview, cancellation, and snapshot round trip/diff.");
     }
 
@@ -226,6 +230,16 @@ internal static class ReadOnlyChecks
         }
     }
 
+    private static void ExplorerArgumentChecks()
+    {
+        Require(ExplorerLaunch.FormatArguments(@"C:\") == "\"C:\\\\\"", "Root drive must escape trailing backslash.");
+        Require(ExplorerLaunch.FormatArguments(@"C:\\\") == "\"C:\\\\\"", "Root drive with extra slashes must normalize.");
+        Require(ExplorerLaunch.FormatArguments(@"C:\Users\Dev\") == "\"C:\\Users\\Dev\"", "Non-root path must trim trailing backslash.");
+        Require(ExplorerLaunch.FormatArguments(@"C:\Users\Dev", true) == "/select,\"C:\\Users\\Dev\"", "Select mode must prefix /select,.");
+        Require(ExplorerLaunch.FormatArguments(@"C:\", true) == "/select,\"C:\\\\\"", "Select mode on drive root must still escape backslash.");
+        Console.WriteLine("PASS: ExplorerLaunch escapes drive root trailing backslashes for Windows argv parsing.");
+    }
+
     private static void DirectoryTreeChecks(string testRoot)
     {
         var treeRoot = Path.Combine(testRoot, "tree-drill-fixture");
@@ -236,7 +250,9 @@ internal static class ReadOnlyChecks
         var deep = Path.Combine(subBig, "Deep");
         var beta = Path.Combine(treeRoot, "Beta");
         var empty = Path.Combine(treeRoot, "EmptyDir");
-        foreach (var dir in new[] { outside, subSmall, deep, beta, empty })
+        var offlineDir = Path.Combine(alpha, "OfflineFolder");
+        var deniedDir = Path.Combine(alpha, "DeniedFolder");
+        foreach (var dir in new[] { outside, subSmall, deep, beta, empty, offlineDir, deniedDir })
             Directory.CreateDirectory(dir);
 
         File.WriteAllBytes(Path.Combine(outside, "outside-huge.bin"), new byte[4096]);
@@ -248,25 +264,44 @@ internal static class ReadOnlyChecks
         File.WriteAllBytes(Path.Combine(deep, "d2.bin"), new byte[25]);
         File.WriteAllBytes(Path.Combine(beta, "x1.bin"), new byte[30]);
         File.WriteAllBytes(Path.Combine(beta, "x2.bin"), new byte[20]);
+        File.WriteAllBytes(Path.Combine(offlineDir, "hidden.bin"), new byte[777]);
+        File.WriteAllBytes(Path.Combine(deniedDir, "secret.bin"), new byte[888]);
 
         var cloudFile = Path.Combine(alpha, "cloud.bin");
         File.WriteAllBytes(cloudFile, new byte[500]);
         File.SetAttributes(cloudFile, File.GetAttributes(cloudFile) | FileAttributes.Offline);
+        File.SetAttributes(offlineDir, File.GetAttributes(offlineDir) | FileAttributes.Offline);
 
+        bool aclApplied = false;
         var junction = Path.Combine(alpha, "LinkedOutside");
         MigrationJunction.Create(junction, outside);
         try
         {
+            using (var current = WindowsIdentity.GetCurrent())
+            {
+                var deniedSecurity = new DirectorySecurity();
+                deniedSecurity.SetAccessRuleProtection(true, false);
+                deniedSecurity.SetOwner(current.User);
+                deniedSecurity.AddAccessRule(new FileSystemAccessRule(current.User, FileSystemRights.ListDirectory,
+                    InheritanceFlags.None, PropagationFlags.None, AccessControlType.Deny));
+                deniedSecurity.AddAccessRule(new FileSystemAccessRule(current.User,
+                    FileSystemRights.FullControl & ~FileSystemRights.ListDirectory,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                Directory.SetAccessControl(deniedDir, deniedSecurity);
+                aclApplied = true;
+            }
+
             var scanner = new DiskScanner();
             var full = scanner.Scan(treeRoot, null, CancellationToken.None, null);
             Require(full.Tree != null && full.Tree.Parent == null, "ScanResult.Tree must provide a root DirectoryNode.");
             Require(full.Tree.SelfBytes == 11 && full.Tree.SelfFileCount == 1,
                 "Root node must track direct root files separately.");
             Require(full.Tree.TotalBytes == 211 && full.Tree.TotalFileCount == 8 && full.Tree.SubdirectoryCount == 6,
-                "Root node must aggregate recursive bytes, files, and subdirectories while skipping junctions and offline placeholders.");
+                "Root node must aggregate recursive bytes, files, and subdirectories while skipping unreadable/offline/junction dirs.");
             Require(full.Rows.Sum(r => r.Bytes) == full.Tree.TotalBytes,
                 "Tree total bytes must match existing ScanResult.Rows total.");
-            Require(full.LinkCount >= 2, "Junction and offline placeholder must be counted in LinkCount.");
+            Require(full.LinkCount >= 3, "Junction, offline file, and offline directory must be counted in LinkCount.");
+            Require(full.ErrorCount >= 1, "Access-denied directory must be counted in ErrorCount.");
 
             Require(full.Tree.Children.Count == 3 &&
                 full.Tree.Children[0].Name == "Alpha" && full.Tree.Children[0].TotalBytes == 150 &&
@@ -281,7 +316,7 @@ internal static class ReadOnlyChecks
             Require(alphaNode.Children.Count == 2 &&
                 alphaNode.Children[0].Name == "SubBig" && alphaNode.Children[0].TotalBytes == 125 &&
                 alphaNode.Children[1].Name == "SubSmall" && alphaNode.Children[1].TotalBytes == 15,
-                "Nested children under Alpha must be sorted descending and exclude the junction.");
+                "Nested children under Alpha must exclude junction, offline directory, and denied directory.");
 
             var subBigNode = alphaNode.Children[0];
             Require(subBigNode.Parent == alphaNode && subBigNode.SelfBytes == 40 && subBigNode.SelfFileCount == 1 &&
@@ -289,10 +324,13 @@ internal static class ReadOnlyChecks
                 "SubBig node must combine direct and Deep totals.");
 
             var deepNode = subBigNode.Children.Single();
+            var emptyNode = full.Tree.Children[2];
             Require(deepNode.Name == "Deep" && deepNode.Parent == subBigNode && deepNode.SelfBytes == 85 &&
                 deepNode.SelfFileCount == 2 && deepNode.TotalBytes == 85 && deepNode.TotalFileCount == 2 &&
                 deepNode.SubdirectoryCount == 0 && deepNode.Children.Count == 0,
                 "Leaf Deep node must reflect accurate totals and parent chain.");
+            Require(Object.ReferenceEquals(deepNode.Children, emptyNode.Children),
+                "Leaf DirectoryNode instances must share the static empty children collection.");
 
             var quick = scanner.Scan(treeRoot, new[] { alpha, beta }, CancellationToken.None, null);
             Require(quick.Tree != null && quick.Tree.TotalBytes == 200 && quick.Tree.TotalFileCount == 7 &&
@@ -300,13 +338,137 @@ internal static class ReadOnlyChecks
                 quick.Tree.Children[0].Children[0].Children[0].Name == "Deep",
                 "Quick scan must also build a drillable directory tree for selected folders.");
 
-            Console.WriteLine("PASS: directory tree aggregates nested sizes, file counts, sorting, and skips junctions and cloud placeholders.");
+            Console.WriteLine("PASS: directory tree aggregates nested sizes, shares leaf lists, drops skipped/denied dirs, and skips junctions.");
         }
         finally
         {
+            if (aclApplied)
+            {
+                using (var current = WindowsIdentity.GetCurrent())
+                {
+                    var restore = new DirectorySecurity();
+                    restore.SetAccessRuleProtection(false, false);
+                    restore.SetOwner(current.User);
+                    restore.AddAccessRule(new FileSystemAccessRule(current.User, FileSystemRights.FullControl,
+                        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                    Directory.SetAccessControl(deniedDir, restore);
+                }
+                var secretFile = Path.Combine(deniedDir, "secret.bin");
+                if (File.Exists(secretFile)) File.Delete(secretFile);
+                if (Directory.Exists(deniedDir)) Directory.Delete(deniedDir);
+            }
             if (Directory.Exists(junction)) Directory.Delete(junction);
+            if (Directory.Exists(offlineDir)) File.SetAttributes(offlineDir, FileAttributes.Directory);
             if (File.Exists(cloudFile)) File.SetAttributes(cloudFile, FileAttributes.Normal);
         }
+    }
+
+    private static void SnapshotDirectoryDiffChecks(string testRoot)
+    {
+        var treeRoot = new DirectoryNode { Name = @"C:", Path = @"C:\" };
+        var d1 = new DirectoryNode { Name = "BigA", Path = @"C:\BigA", Parent = treeRoot, TotalBytes = 100, TotalFileCount = 4 };
+        var d1Child = new DirectoryNode { Name = "Cache", Path = @"C:\BigA\Cache", Parent = d1, TotalBytes = 60, TotalFileCount = 2 };
+        var d1GrandChild = new DirectoryNode { Name = "L3", Path = @"C:\BigA\Cache\L3", Parent = d1Child, TotalBytes = 50, TotalFileCount = 1 };
+        var d1TooDeep = new DirectoryNode { Name = "L4", Path = @"C:\BigA\Cache\L3\L4", Parent = d1GrandChild, TotalBytes = 40, TotalFileCount = 1 };
+        var d2 = new DirectoryNode { Name = "SmallB", Path = @"C:\SmallB", Parent = treeRoot, TotalBytes = 15, TotalFileCount = 1 };
+        d1GrandChild.AddChild(d1TooDeep);
+        d1Child.AddChild(d1GrandChild);
+        d1.AddChild(d1Child);
+        treeRoot.AddChild(d1);
+        treeRoot.AddChild(d2);
+
+        var summary = SnapshotStore.SummarizeTree(treeRoot, minBytes: 30, maxDepth: 3, maxCount: 3);
+        Require(summary.Count == 3 &&
+            summary[0].Path == @"C:\BigA" && summary[0].Depth == 1 && summary[0].Bytes == 100 &&
+            summary[1].Path == @"C:\BigA\Cache" && summary[1].Depth == 2 &&
+            summary[2].Path == @"C:\BigA\Cache\L3" && summary[2].Depth == 3,
+            "SummarizeTree must filter by minBytes, respect maxDepth=3, and sort descending.");
+
+        var storeDir = Path.Combine(testRoot, "snapshot-diff-store");
+        var store = new SnapshotStore(storeDir);
+
+        var before = new Snapshot
+        {
+            CapturedAt = DateTime.UtcNow.AddHours(-1),
+            Windows = "Windows 11",
+            DirectoryRoot = @"C:\",
+            DirectoryScanMode = "快速扫描",
+            Volumes = { new VolumeInfo { Root = @"C:\", Format = "NTFS", Total = 1000, Free = 400 } },
+            Apps = { new InstalledApp { Key = "a1", Name = "AppOne", Version = "1.0" } },
+            Directories = new System.Collections.Generic.List<DirectorySummary>
+            {
+                new DirectorySummary { Path = @"C:\SurgeSmall", Bytes = 200, FileCount = 2, Depth = 1 },
+                new DirectorySummary { Path = @"C:\SurgeLarge", Bytes = 300, FileCount = 3, Depth = 1 },
+                new DirectorySummary { Path = @"C:\Shrunk", Bytes = 500, FileCount = 5, Depth = 1 },
+                new DirectorySummary { Path = @"C:\Removed", Bytes = 250, FileCount = 2, Depth = 1 },
+                new DirectorySummary { Path = @"C:\Unchanged", Bytes = 100, FileCount = 1, Depth = 1 }
+            }
+        };
+        var after = new Snapshot
+        {
+            CapturedAt = DateTime.UtcNow,
+            Windows = "Windows 11",
+            DirectoryRoot = @"C:\",
+            DirectoryScanMode = "快速扫描",
+            Volumes = { new VolumeInfo { Root = @"C:\", Format = "NTFS", Total = 1000, Free = 250 } },
+            Apps =
+            {
+                new InstalledApp { Key = "a1", Name = "AppOne", Version = "2.0" },
+                new InstalledApp { Key = "a2", Name = "AppTwo", Version = "1.0" }
+            },
+            Directories = new System.Collections.Generic.List<DirectorySummary>
+            {
+                new DirectorySummary { Path = @"C:\SurgeSmall", Bytes = 280, FileCount = 4, Depth = 1 },
+                new DirectorySummary { Path = @"C:\SurgeLarge", Bytes = 600, FileCount = 8, Depth = 1 },
+                new DirectorySummary { Path = @"C:\Shrunk", Bytes = 150, FileCount = 2, Depth = 1 },
+                new DirectorySummary { Path = @"C:\Added", Bytes = 420, FileCount = 6, Depth = 1 },
+                new DirectorySummary { Path = @"C:\Unchanged", Bytes = 100, FileCount = 1, Depth = 1 }
+            }
+        };
+
+        var beforePath = store.Save(before);
+        var afterPath = store.Save(after);
+        var loadedBefore = store.Load(beforePath);
+        var loadedAfter = store.Load(afterPath);
+        Require(loadedAfter.Directories != null && loadedAfter.Directories.Count == 5 &&
+            loadedAfter.DirectoryRoot == @"C:\" && loadedAfter.DirectoryScanMode == "快速扫描",
+            "Snapshot round trip must preserve directory summaries and metadata.");
+
+        var diff = SnapshotStore.CompareDetailed(loadedBefore, loadedAfter);
+        Require(diff.HasDirectorySummaries && diff.DirectoryRoot == @"C:\", "Diff must enable directory tracking for matching roots.");
+        Require(diff.VolumeChanges.Any(line => line.Contains("剩余空间")) &&
+            diff.AppChanges.Any(line => line.Contains("新增软件 · AppTwo")),
+            "Diff must preserve volume and software changes.");
+        Require(diff.SurgingDirectories.Count == 2 &&
+            diff.SurgingDirectories[0].Path == @"C:\SurgeLarge" && diff.SurgingDirectories[0].DeltaBytes == 300 &&
+            diff.SurgingDirectories[1].Path == @"C:\SurgeSmall" && diff.SurgingDirectories[1].DeltaBytes == 80,
+            "Surging directories must sort by DeltaBytes descending.");
+        Require(diff.AddedLargeDirectories.Count == 1 &&
+            diff.AddedLargeDirectories[0].Path == @"C:\Added" && diff.AddedLargeDirectories[0].AfterBytes == 420,
+            "Added large directories must capture new entries.");
+        Require(diff.ShrunkDirectories.Count == 2 &&
+            diff.ShrunkDirectories[0].Path == @"C:\Shrunk" && diff.ShrunkDirectories[0].DeltaBytes == -350 &&
+            diff.ShrunkDirectories[1].Path == @"C:\Removed" && diff.ShrunkDirectories[1].DeltaBytes == -250 &&
+            diff.ShrunkDirectories[1].AfterBytes == 0,
+            "Shrunk directories must include reduced and removed directories sorted by reduction size.");
+
+        // Legacy snapshot JSON without Directories / DirectoryRoot / DirectoryScanMode must deserialize smoothly.
+        var legacyJsonPath = Path.Combine(storeDir, "snapshot-20261201-000000-000-legacy01.json");
+        File.WriteAllText(legacyJsonPath,
+            "{\"Apps\":[{\"Key\":\"a1\",\"Location\":\"\",\"Name\":\"AppOne\",\"Publisher\":\"\",\"Version\":\"1.0\"}]," +
+            "\"Architecture\":\"64 位\",\"Build\":\"26100\",\"CapturedAt\":\"\\/Date(1796083200000)\\/\"," +
+            "\"Cpu\":\"TestCPU\",\"DiskLayoutComplete\":true,\"Disks\":[],\"MemoryBytes\":1024," +
+            "\"Notes\":[],\"Volumes\":[{\"Format\":\"NTFS\",\"Free\":400,\"Label\":\"\",\"Root\":\"C:\\\\\",\"Total\":1000}],\"Windows\":\"Windows 11\"}");
+        var legacy = store.Load(legacyJsonPath);
+        Require(legacy.Directories == null && legacy.DirectoryRoot == null && legacy.Volumes.Count == 1,
+            "Legacy snapshot JSON without directory fields must load cleanly.");
+        var legacyDiff = SnapshotStore.CompareDetailed(legacy, loadedAfter);
+        Require(!legacyDiff.HasDirectorySummaries && legacyDiff.DirectoryNotice.Contains("旧版快照不含目录摘要"),
+            "Comparing against a legacy snapshot must gracefully degrade with an explicit notice.");
+        Require(legacyDiff.VolumeChanges.Any(line => line.Contains("剩余空间")),
+            "Degraded comparison must still report volume differences.");
+
+        Console.WriteLine("PASS: snapshot directory summaries, space-delta tracking, and legacy JSON compatibility.");
     }
 
     private static Snapshot SnapshotWithPartition(long offset)

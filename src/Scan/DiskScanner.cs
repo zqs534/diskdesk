@@ -20,6 +20,9 @@ namespace DiskDesk
 
     internal sealed class DirectoryNode
     {
+        private static readonly IReadOnlyList<DirectoryNode> EmptyChildren = new DirectoryNode[0];
+        private List<DirectoryNode> children;
+
         public string Name { get; set; }
         public string Path { get; set; }
         public DirectoryNode Parent { get; set; }
@@ -28,9 +31,25 @@ namespace DiskDesk
         public long TotalBytes;
         public long TotalFileCount;
         public int SubdirectoryCount;
-        public readonly List<DirectoryNode> Children = new List<DirectoryNode>();
+        public IReadOnlyList<DirectoryNode> Children { get { return children == null ? EmptyChildren : (IReadOnlyList<DirectoryNode>)children; } }
         public string Size { get { return Units.Size(TotalBytes); } }
         public string ExactSize { get { return TotalBytes.ToString("N0") + " 字节"; } }
+
+        internal void AddChild(DirectoryNode child)
+        {
+            if (children == null) children = new List<DirectoryNode>();
+            children.Add(child);
+        }
+
+        internal void SortChildren()
+        {
+            if (children == null || children.Count <= 1) return;
+            children.Sort((a, b) =>
+            {
+                int bySize = b.TotalBytes.CompareTo(a.TotalBytes);
+                return bySize != 0 ? bySize : String.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+            });
+        }
     }
 
     internal sealed class ScanResult
@@ -193,8 +212,8 @@ namespace DiskDesk
             if (progress != null) progress(folder);
             var row = new SizeRow { Name = DirectoryDisplayName(folder), Path = folder, Folder = true };
             var node = new DirectoryNode { Name = row.Name, Path = folder, Parent = parent };
-            WalkTree(node, row, result, token);
-            parent.Children.Add(node);
+            if (WalkTree(node, row, result, token))
+                parent.AddChild(node);
             result.Rows.Add(row);
         }
 
@@ -206,7 +225,7 @@ namespace DiskDesk
             return String.IsNullOrEmpty(name) ? trimmed : name;
         }
 
-        private static void WalkTree(DirectoryNode rootNode, SizeRow bucket, ScanResult result, CancellationToken token)
+        private static bool WalkTree(DirectoryNode rootNode, SizeRow bucket, ScanResult result, CancellationToken token)
         {
             var remaining = new Stack<DirectoryNode>();
             var visited = new List<DirectoryNode>();
@@ -216,25 +235,34 @@ namespace DiskDesk
                 token.ThrowIfCancellationRequested();
                 var node = remaining.Pop();
                 if (!DirectorySafe(node.Path, result, false)) continue;
-                visited.Add(node);
-                Visit(node.Path, result, token, (entry, path) =>
+                var pendingChildren = new List<DirectoryNode>();
+                long selfBytes = 0;
+                long selfFiles = 0;
+                if (!Visit(node.Path, result, token, (entry, path) =>
                 {
                     if (entry.IsDirectory)
                     {
-                        var child = new DirectoryNode { Name = entry.Name, Path = path, Parent = node };
-                        node.Children.Add(child);
-                        remaining.Push(child);
+                        pendingChildren.Add(new DirectoryNode { Name = entry.Name, Path = path, Parent = node });
                     }
                     else
                     {
-                        node.SelfBytes += entry.Length;
-                        node.SelfFileCount++;
+                        selfBytes += entry.Length;
+                        selfFiles++;
                         AddFile(entry, path, bucket, result);
                     }
-                });
+                })) continue;
+
+                node.SelfBytes += selfBytes;
+                node.SelfFileCount += selfFiles;
+                if (node != rootNode && node.Parent != null)
+                    node.Parent.AddChild(node);
+                visited.Add(node);
+                for (int i = 0; i < pendingChildren.Count; i++)
+                    remaining.Push(pendingChildren[i]);
             }
             for (int i = visited.Count - 1; i >= 0; i--)
                 FinalizeNode(visited[i]);
+            return visited.Count != 0;
         }
 
         private static void FinalizeNode(DirectoryNode node)
@@ -242,9 +270,10 @@ namespace DiskDesk
             long totalBytes = node.SelfBytes;
             long totalFiles = node.SelfFileCount;
             int totalDirs = 0;
-            for (int i = 0; i < node.Children.Count; i++)
+            var list = node.Children;
+            for (int i = 0; i < list.Count; i++)
             {
-                var child = node.Children[i];
+                var child = list[i];
                 totalBytes += child.TotalBytes;
                 totalFiles += child.TotalFileCount;
                 totalDirs += 1 + child.SubdirectoryCount;
@@ -252,14 +281,7 @@ namespace DiskDesk
             node.TotalBytes = totalBytes;
             node.TotalFileCount = totalFiles;
             node.SubdirectoryCount = totalDirs;
-            if (node.Children.Count > 1)
-            {
-                node.Children.Sort((a, b) =>
-                {
-                    int bySize = b.TotalBytes.CompareTo(a.TotalBytes);
-                    return bySize != 0 ? bySize : String.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
-                });
-            }
+            node.SortChildren();
         }
 
         private static void AddFile(FindData entry, string path, SizeRow bucket, ScanResult result)
@@ -292,7 +314,7 @@ namespace DiskDesk
             }
         }
 
-        private static void Visit(string folder, ScanResult result, CancellationToken token, Action<FindData, string> yieldEntry)
+        private static bool Visit(string folder, ScanResult result, CancellationToken token, Action<FindData, string> yieldEntry)
         {
             token.ThrowIfCancellationRequested();
             FindData entry;
@@ -307,7 +329,7 @@ namespace DiskDesk
             if (handle == InvalidHandle)
             {
                 if (last != 2) Skip(result, folder, last, false);
-                return;
+                return last == 2;
             }
             try
             {
@@ -321,6 +343,7 @@ namespace DiskDesk
                 } while (FindNextFile(handle, out entry));
                 last = Marshal.GetLastWin32Error();
                 if (last != 18) Skip(result, folder, last, false);
+                return true;
             }
             finally { FindClose(handle); }
         }

@@ -240,8 +240,7 @@ namespace DiskDesk
             var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
             if (String.IsNullOrEmpty(windows)) throw new IOException("找不到 Windows 目录。");
             var explorer = System.IO.Path.Combine(windows, "explorer.exe");
-            var arguments = (select ? "/select," : "") + "\"" + path + "\"";
-            using (Process.Start(explorer, arguments)) { }
+            using (Process.Start(explorer, ExplorerLaunch.FormatArguments(path, select))) { }
         }
 
         private void OpenFolderPath(string path)

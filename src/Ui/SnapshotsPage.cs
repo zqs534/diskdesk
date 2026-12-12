@@ -20,7 +20,8 @@ namespace DiskDesk
         private string baselinePath;
         private Snapshot activeSnapshot;
         private string comparisonStatus = "";
-        private List<string> differences;
+        private SnapshotDiff comparisonDiff;
+        private bool captureWithQuickDirectories;
 
         private void Snapshots()
         {
@@ -33,6 +34,30 @@ namespace DiskDesk
             }, available: Directory.Exists(store.Folder)));
             Heading("环境快照", "记录系统、硬件、磁盘分区和已登记的桌面软件。快照保存在程序旁的 data 文件夹。", actions);
             if (!String.IsNullOrEmpty(snapshotStatus)) AddNote(snapshotStatus);
+
+            var captureOption = new StackPanel();
+            var hasReusableTree = lastDriveScan != null && lastDriveScan.Tree != null;
+            if (hasReusableTree)
+            {
+                captureOption.Children.Add(ui.Text("保存快照时将直接复用当前已完成的「" + lastDriveScan.Root + "」"
+                    + lastDriveScan.Mode + "目录摘要（前 3 层、≥ 10 MiB 的 Top 200 目录），无需重复扫描。", 13, ui.BlueInk));
+            }
+            else
+            {
+                var box = new CheckBox
+                {
+                    Content = "未扫描时同步采集系统盘快速目录摘要（前 3 层 ≥ 10 MiB 目录，用于后续空间增量追踪）",
+                    IsChecked = captureWithQuickDirectories,
+                    IsEnabled = captureOperation == null,
+                    FontSize = 13,
+                    Foreground = ui.Ink
+                };
+                box.Checked += (sender, args) => { captureWithQuickDirectories = true; };
+                box.Unchecked += (sender, args) => { captureWithQuickDirectories = false; };
+                captureOption.Children.Add(box);
+            }
+            content.Children.Add(ui.Card(captureOption));
+
             var files = SnapshotFiles();
             if (files.Length == 0)
             {
@@ -58,7 +83,9 @@ namespace DiskDesk
                 try
                 {
                     var old = store.Load(item.Path);
-                    differences = old.CapturedAt <= activeSnapshot.CapturedAt ? SnapshotStore.Compare(old, activeSnapshot) : SnapshotStore.Compare(activeSnapshot, old);
+                    comparisonDiff = old.CapturedAt <= activeSnapshot.CapturedAt
+                        ? SnapshotStore.CompareDetailed(old, activeSnapshot)
+                        : SnapshotStore.CompareDetailed(activeSnapshot, old);
                     comparisonStatus = "对比方向：较早快照 → 较新快照。";
                 }
                 catch (Exception ex) { comparisonStatus = "对比失败：" + ex.Message; }
@@ -86,7 +113,7 @@ namespace DiskDesk
         private void ResetComparison()
         {
             comparisonStatus = "";
-            differences = null;
+            comparisonDiff = null;
         }
 
         private void RenderComparison(StackPanel panel)
@@ -94,13 +121,67 @@ namespace DiskDesk
             panel.Children.Clear();
             if (!String.IsNullOrEmpty(comparisonStatus))
                 panel.Children.Add(ui.Card(ui.Text(comparisonStatus, 13, ui.BlueInk), notice: true));
-            if (differences != null)
+            if (comparisonDiff == null) return;
+
+            var changes = new StackPanel();
+            changes.Children.Add(ui.Text("对比结果 · " + comparisonDiff.AllChanges.Count + " 项变化", 17, ui.Ink, true));
+            ui.LabelIn(changes, "卷容量变化 " + comparisonDiff.VolumeChanges.Count + " 项 · 软件增删与变更 "
+                + comparisonDiff.AppChanges.Count + " 项 · 系统/分区变化 " + comparisonDiff.GeneralChanges.Count + " 项",
+                12, ui.Muted, new Thickness(0, 4, 0, 6));
+            if (comparisonDiff.AllChanges.Count != 0) changes.Children.Add(ui.List(comparisonDiff.AllChanges, 200));
+            panel.Children.Add(ui.Card(changes));
+
+            var tracking = new StackPanel();
+            tracking.Children.Add(ui.Text("空间增量追踪", 17, ui.Ink, true));
+            if (!comparisonDiff.HasDirectorySummaries)
             {
-                var changes = new StackPanel();
-                changes.Children.Add(ui.Text("对比结果 · " + differences.Count + " 项变化", 17, ui.Ink, true));
-                if (differences.Count != 0) changes.Children.Add(ui.List(differences, 200));
-                panel.Children.Add(ui.Card(changes));
+                ui.LabelIn(tracking, comparisonDiff.DirectoryNotice ?? "旧版快照不含目录摘要，仅展示卷与软件差异。",
+                    13, ui.Muted, new Thickness(0, 6, 0, 0));
+                panel.Children.Add(ui.Card(tracking));
+                return;
             }
+
+            var headerText = "目标位置  " + (String.IsNullOrEmpty(comparisonDiff.DirectoryRoot) ? "系统盘" : comparisonDiff.DirectoryRoot)
+                + " · 体积暴涨 " + comparisonDiff.SurgingDirectories.Count + " 项 · 新增大目录 "
+                + comparisonDiff.AddedLargeDirectories.Count + " 项 · 明显缩减 " + comparisonDiff.ShrunkDirectories.Count + " 项";
+            ui.LabelIn(tracking, headerText, 13, ui.Muted, new Thickness(0, 4, 0, 0));
+            if (!String.IsNullOrEmpty(comparisonDiff.DirectoryNotice))
+                ui.LabelIn(tracking, comparisonDiff.DirectoryNotice, 12, ui.BlueInk, new Thickness(0, 4, 0, 0));
+
+            if (comparisonDiff.SurgingDirectories.Count == 0 &&
+                comparisonDiff.AddedLargeDirectories.Count == 0 &&
+                comparisonDiff.ShrunkDirectories.Count == 0)
+            {
+                ui.LabelIn(tracking, "两份快照记录的大目录（前 3 层 ≥ 10 MiB）未发现体积增减变化。", 13, ui.Muted, new Thickness(0, 8, 0, 0));
+                panel.Children.Add(ui.Card(tracking));
+                return;
+            }
+
+            AddDeltaGroup(tracking, "体积暴涨 TOP 目录", comparisonDiff.SurgingDirectories);
+            AddDeltaGroup(tracking, "新增大目录", comparisonDiff.AddedLargeDirectories);
+            AddDeltaGroup(tracking, "明显缩减目录", comparisonDiff.ShrunkDirectories);
+            panel.Children.Add(ui.Card(tracking));
+        }
+
+        private void AddDeltaGroup(StackPanel parent, string title, List<DirectoryDelta> items)
+        {
+            if (items == null || items.Count == 0) return;
+            const int maxRows = 20;
+            var shown = items.Take(maxRows).ToList();
+            ui.LabelIn(parent, title + (items.Count > maxRows ? "（显示前 " + maxRows + " / 共 " + items.Count + " 项）" : "（" + items.Count + " 项）"),
+                14, ui.Ink, new Thickness(0, 12, 0, 6), true);
+            var grid = ui.Table(shown, "目录路径", "Path", "原体积", "BeforeSize", "现体积", "AfterSize", "净变化", "SignedDelta");
+            grid.MaxHeight = 220;
+            parent.Children.Add(grid);
+            var open = ui.Button("打开所选目录", () =>
+            {
+                var selected = grid.SelectedItem as DirectoryDelta;
+                if (selected != null) OpenFolderPath(selected.Path);
+            }, available: false);
+            grid.SelectionChanged += (sender, args) => open.IsEnabled = grid.SelectedItem != null;
+            var actions = ui.Actions();
+            actions.Children.Add(open);
+            parent.Children.Add(actions);
         }
 
         private void RenderSnapshot(Snapshot snapshot)
@@ -110,6 +191,16 @@ namespace DiskDesk
             ui.LabelIn(system, snapshot.Windows + " · " + SnapshotStore.Known(snapshot.Build) + " · " + snapshot.Architecture, 14, ui.Ink, new Thickness(0, 8, 0, 0));
             system.Children.Add(ui.Text("处理器  " + SnapshotStore.Known(snapshot.Cpu), 13, ui.Muted));
             system.Children.Add(ui.Text("物理内存  " + (snapshot.MemoryBytes == 0 ? "未知" : Units.Size(snapshot.MemoryBytes)), 13, ui.Muted));
+            if (snapshot.Directories != null)
+            {
+                system.Children.Add(ui.Text("目录摘要  " + (String.IsNullOrEmpty(snapshot.DirectoryRoot) ? "本机" : snapshot.DirectoryRoot)
+                    + "（" + (String.IsNullOrEmpty(snapshot.DirectoryScanMode) ? "目录扫描" : snapshot.DirectoryScanMode) + " · "
+                    + snapshot.Directories.Count + " 个 ≥ 10 MiB 目录）", 13, ui.Muted));
+            }
+            else
+            {
+                system.Children.Add(ui.Text("目录摘要  未采集（旧版快照或记录时未包含目录扫描）", 13, ui.Muted));
+            }
             foreach (var note in snapshot.Notes) ui.LabelIn(system, note, 12, ui.Muted, new Thickness(0, 4, 0, 0));
             var logical = new StackPanel();
             logical.Children.Add(ui.Text("卷容量", 17, ui.Ink, true));
@@ -142,11 +233,14 @@ namespace DiskDesk
             snapshotStatus = "正在读取系统、磁盘和软件信息…";
             viewport.ScrollToTop();
             Render();
+            var reusableScan = lastDriveScan;
+            var collectOnDemand = captureWithQuickDirectories;
+            var targetDrive = scanDrive;
             try
             {
                 var captured = await Task.Run(() =>
                 {
-                    var snapshot = Inventory.Capture(operation.Token);
+                    var snapshot = Inventory.Capture(operation.Token, reusableScan, collectOnDemand, targetDrive, scanner);
                     operation.Token.ThrowIfCancellationRequested();
                     return Tuple.Create(snapshot, store.Save(snapshot));
                 });
