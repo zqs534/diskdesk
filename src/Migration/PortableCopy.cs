@@ -51,6 +51,18 @@ namespace DiskDesk
             else if (drive.DriveFormat.Equals("FAT32", StringComparison.OrdinalIgnoreCase) && entries.Any(entry => entry.Bytes > UInt32.MaxValue))
                 Block = "目标卷为 FAT32，源目录中有超过单文件大小上限的文件。";
         }
+
+        internal CopyPlan(string source, string parent, string destination, List<CopyEntry> entries, long available, string block)
+        {
+            Source = source;
+            Parent = parent;
+            Destination = destination;
+            Entries = entries ?? new List<CopyEntry>();
+            Bytes = Entries.Sum(entry => entry.Bytes);
+            FileCount = Entries.Count(entry => !entry.IsFolder);
+            Available = available;
+            Block = block;
+        }
     }
 
     internal static class PortableCopy

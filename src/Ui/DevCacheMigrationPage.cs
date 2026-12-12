@@ -94,21 +94,6 @@ namespace DiskDesk
                 primary: devCachePlan == null,
                 available: NativeIdle && !String.IsNullOrWhiteSpace(devCacheTargetParent));
 
-            targetField.TextChanged += (sender, args) =>
-            {
-                var updated = targetField.Text.Trim();
-                if (!String.Equals(updated, devCacheTargetParent, StringComparison.Ordinal))
-                {
-                    devCacheTargetParent = updated;
-                    if (devCachePlan != null)
-                    {
-                        devCachePlan = null;
-                        devCacheStatus = "目标目录已更改，请重新预览迁移方案。";
-                    }
-                }
-                checkButton.IsEnabled = NativeIdle && !String.IsNullOrWhiteSpace(devCacheTargetParent);
-            };
-
             var actions = ui.Actions();
             actions.Children.Add(checkButton);
             actions.Children.Add(ui.Button(devCacheReceipts == null ? "迁移历史与回滚" : "刷新迁移历史",
@@ -127,15 +112,33 @@ namespace DiskDesk
             status.Visibility = String.IsNullOrEmpty(devCacheStatus) ? Visibility.Collapsed : Visibility.Visible;
             panel.Children.Add(status);
 
-            AddDevCachePlanSection(panel);
+            var planBox = AddDevCachePlanSection(panel);
             AddDevCacheHistorySection(panel);
+
+            targetField.TextChanged += (sender, args) =>
+            {
+                var updated = targetField.Text.Trim();
+                if (!String.Equals(updated, devCacheTargetParent, StringComparison.Ordinal))
+                {
+                    devCacheTargetParent = updated;
+                    if (devCachePlan != null)
+                    {
+                        devCachePlan = null;
+                        devCacheStatus = "目标目录已更改，请重新预览迁移方案。";
+                        if (planBox != null) planBox.Visibility = Visibility.Collapsed;
+                        status.Text = devCacheStatus;
+                        status.Visibility = Visibility.Visible;
+                    }
+                }
+                checkButton.IsEnabled = NativeIdle && !String.IsNullOrWhiteSpace(devCacheTargetParent);
+            };
             return ui.Card(panel);
         }
 
-        private void AddDevCachePlanSection(StackPanel panel)
+        private Border AddDevCachePlanSection(StackPanel panel)
         {
             var plan = devCachePlan;
-            if (plan == null) return;
+            if (plan == null) return null;
 
             var box = new Border
             {
@@ -175,6 +178,7 @@ namespace DiskDesk
 
             box.Child = stack;
             panel.Children.Add(box);
+            return box;
         }
 
         private void AddDevCacheHistorySection(StackPanel panel)
@@ -227,13 +231,13 @@ namespace DiskDesk
             {
                 var selected = table.SelectedItem as DevCacheMigrationReceipt;
                 selectedDevCacheReceiptId = selected != null ? selected.Id : null;
-                rollbackBtn.IsEnabled = selected != null && !selected.Restored && NativeIdle;
+                rollbackBtn.IsEnabled = selected != null && selected.CanRollback && NativeIdle;
                 openSourceBtn.IsEnabled = selected != null && Directory.Exists(selected.Source);
                 openDestBtn.IsEnabled = selected != null && Directory.Exists(selected.Destination);
                 detail.Text = selected == null
                     ? ""
                     : "原环境变量值：" + selected.PreviousDisplay + "  ·  原目录保留在 " + selected.Source +
-                      "（确认工具正常工作后可手动清理，回滚后需新开终端或重启 IDE 生效）。";
+                      (selected.Superseded ? "（当前环境变量已被后续配置覆盖，该旧回执不可回滚）。" : "（确认工具正常工作后可手动清理，回滚后需新开终端或重启 IDE 生效）。");
             };
             updateSelection();
             table.SelectionChanged += (sender, args) => updateSelection();
@@ -336,7 +340,7 @@ namespace DiskDesk
 
         private void RollbackDevCache(DevCacheMigrationReceipt receipt)
         {
-            if (!NativeIdle || receipt == null || receipt.Restored) return;
+            if (!NativeIdle || receipt == null || !receipt.CanRollback) return;
             var summary = "环境变量：" + receipt.EnvVar +
                 "\n当前设置的目标目录：" + receipt.Destination +
                 "\n恢复为原设置：" + receipt.PreviousDisplay +

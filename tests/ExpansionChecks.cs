@@ -750,7 +750,57 @@ function Set-Partition {
             "Rollback must restore the prior user env var value verbatim.");
         Expect<InvalidOperationException>(() => migrator.Rollback(gradleReceipt.Id),
             "Duplicate rollback of gradle receipt must be rejected.");
-        Require(migrator.History().Count == 2 && migrator.History().All(r => r.Restored),
+
+        // 4. Secondary migration and manual env override must block stale receipts from overwriting current env value.
+        var cargoSource = Directory.CreateDirectory(Path.Combine(profile, ".cargo")).FullName;
+        File.WriteAllBytes(Path.Combine(cargoSource, "config.toml"), new byte[64]);
+        var cargoStage1 = Directory.CreateDirectory(Path.Combine(fixture, "CargoStage1")).FullName;
+        var cargoStage2 = Directory.CreateDirectory(Path.Combine(fixture, "CargoStage2")).FullName;
+
+        var cargoPlan1 = migrator.Prepare("cargo", cargoStage1, CancellationToken.None);
+        var cargoReceipt1 = migrator.Execute(cargoPlan1, CancellationToken.None);
+        var cargoPlan2 = migrator.Prepare("cargo", cargoStage2, CancellationToken.None);
+        var cargoReceipt2 = migrator.Execute(cargoPlan2, CancellationToken.None);
+
+        var secondHistory = migrator.History();
+        var latestCargo = secondHistory.Single(r => r.Id == cargoReceipt2.Id);
+        var olderCargo = secondHistory.Single(r => r.Id == cargoReceipt1.Id);
+        Require(latestCargo.CanRollback && !latestCargo.Superseded &&
+            !olderCargo.CanRollback && olderCargo.Superseded && olderCargo.StatusLabel.Contains("已被后续配置覆盖"),
+            "Older receipt must be marked superseded when a second migration updates CARGO_HOME.");
+        Expect<InvalidOperationException>(() => migrator.Rollback(cargoReceipt1.Id),
+            "Rolling back a superseded receipt must be rejected.");
+        Require(env.Get("CARGO_HOME") == cargoReceipt2.Destination,
+            "Rejected superseded rollback must leave current CARGO_HOME untouched.");
+
+        env.Set("CARGO_HOME", Path.Combine(fixture, "ManualCargoOverride"));
+        var manualHistory = migrator.History();
+        Require(manualHistory.Single(r => r.Id == cargoReceipt2.Id).Superseded &&
+            !manualHistory.Single(r => r.Id == cargoReceipt2.Id).CanRollback,
+            "Manually changing env var must mark active receipt as superseded.");
+        Expect<InvalidOperationException>(() => migrator.Rollback(cargoReceipt2.Id),
+            "Rollback must reject when env var was manually changed to another path.");
+
+        // Restore CARGO_HOME back to cargoReceipt2.Destination, roll back receipt2, then receipt1 becomes current and can roll back.
+        env.Set("CARGO_HOME", cargoReceipt2.Destination);
+        migrator.Rollback(cargoReceipt2.Id);
+        Require(env.Get("CARGO_HOME") == cargoReceipt1.Destination,
+            "Rolling back latest cargo migration must restore stage1 destination.");
+        migrator.Rollback(cargoReceipt1.Id);
+        Require(env.Get("CARGO_HOME") == null,
+            "Once latest cargo migration rolled back, prior receipt becomes active and can roll back cleanly.");
+
+        // 5. ResolveBlock priority: CopyPlan.Block must not be overwritten by empty-folder error.
+        var customBlockedCopy = new CopyPlan(cargoSource, cargoStage1, Path.Combine(cargoStage1, "cargo-home"),
+            new System.Collections.Generic.List<CopyEntry>(), 1024L * 1024, "特定阻断原因");
+        Require(DevCacheMigration.ResolveBlock(customBlockedCopy, 1024L * 1024, false, false) == "特定阻断原因",
+            "ResolveBlock must preserve CopyPlan.Block instead of overwriting it with FileCount == 0.");
+        var emptyCopy = new CopyPlan(cargoSource, cargoStage1, Path.Combine(cargoStage1, "cargo-home"),
+            new System.Collections.Generic.List<CopyEntry>(), 1024L * 1024, null);
+        Require(DevCacheMigration.ResolveBlock(emptyCopy, 1024L * 1024, false, false) == "源目录中没有文件。",
+            "ResolveBlock must report empty folder when no earlier CopyPlan.Block exists.");
+
+        Require(migrator.History().Count == 4 && migrator.History().All(r => r.Restored),
             "All completed rollback receipts should remain auditable in History.");
 
         Console.WriteLine("PASS: isolated dev-cache migration enforces overlap/space/reparse gates, copies+verifies, persists receipts, and rolls back env vars safely.");

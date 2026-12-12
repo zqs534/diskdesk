@@ -64,6 +64,7 @@ internal static class ReadOnlyChecks
         ExplorerArgumentChecks();
         DirectoryTreeChecks(Path.GetDirectoryName(root));
         SnapshotDirectoryDiffChecks(Path.GetDirectoryName(root));
+        DiagnosticReportExporterChecks(Path.GetDirectoryName(root));
         Console.WriteLine("PASS: full and quick size totals, junction, stale file preview, cancellation, and snapshot round trip/diff.");
     }
 
@@ -513,6 +514,161 @@ internal static class ReadOnlyChecks
         Require(!SnapshotStore.CanReuseScan(new ScanResult { Root = @"C:\" }, @"C:\"), "CanReuseScan must require a non-null Tree.");
 
         Console.WriteLine("PASS: snapshot directory summaries, space-delta tracking, and legacy JSON compatibility.");
+    }
+
+    private static void DiagnosticReportExporterChecks(string testRoot)
+    {
+        var optsRedacted = new DiagnosticExportOptions { RedactUserPaths = true, UserNameOverride = "AliceDev" };
+        var optsRaw = new DiagnosticExportOptions { RedactUserPaths = false, UserNameOverride = "AliceDev" };
+
+        // 1. Unscanned / empty fallback checks + standalone HTML without external URLs.
+        var emptyReport = new DiagnosticReportData { TargetDrive = @"C:\" };
+        var emptyMd = DiagnosticReportExporter.ToMarkdown(emptyReport, optsRedacted);
+        var emptyHtml = DiagnosticReportExporter.ToHtml(emptyReport, optsRedacted);
+        Require(emptyMd.Contains("尚未读取本机固定卷容量信息") &&
+            emptyMd.Contains("尚未读取磁盘分区布局") &&
+            emptyMd.Contains("尚未执行磁盘扫描") &&
+            emptyMd.Contains("尚未执行「空间大户」只读诊断") &&
+            emptyMd.Contains("尚未生成清理预览或只读演练记录") &&
+            emptyMd.Contains("本地少于两份环境快照"),
+            "Empty markdown report must annotate every unscanned section honestly.");
+        Require(emptyHtml.StartsWith("<!DOCTYPE html>") && emptyHtml.Contains("<meta charset=\"utf-8\">") &&
+            emptyHtml.Contains("<style>") &&
+            emptyHtml.IndexOf("http://", StringComparison.OrdinalIgnoreCase) < 0 &&
+            emptyHtml.IndexOf("https://", StringComparison.OrdinalIgnoreCase) < 0 &&
+            emptyHtml.Contains("尚未执行磁盘扫描"),
+            "Empty HTML report must be self-contained with fallback notices and zero external links.");
+
+        // 2. Populated report with special HTML chars and mixed-case usernames.
+        var rootNode = new DirectoryNode { Name = @"C:\", Path = @"C:\", TotalBytes = 1024L * 1024 * 500, TotalFileCount = 20 };
+        var childNode = new DirectoryNode
+        {
+            Name = "Projects", Path = @"C:\Users\AliceDev\Projects", Parent = rootNode,
+            TotalBytes = 1024L * 1024 * 300, TotalFileCount = 12
+        };
+        var specialNode = new DirectoryNode
+        {
+            Name = "<script>&\"dir\"", Path = @"c:\users\alicedev\<script>&""dir""", Parent = rootNode,
+            TotalBytes = 1024L * 1024 * 120, TotalFileCount = 5
+        };
+        rootNode.AddChild(childNode);
+        rootNode.AddChild(specialNode);
+
+        var scan = new ScanResult
+        {
+            Root = @"C:\", Mode = "快速扫描", CompletedAt = new DateTime(2026, 12, 12, 21, 0, 0),
+            FileCount = 20, Tree = rootNode
+        };
+        scan.LargeFiles.Add(new SizeRow
+        {
+            Name = "<script>alert(1)</script> & \"quote\".iso",
+            Path = @"C:\Users\AliceDev\Downloads\<script>alert(1)</script> & ""quote"".iso",
+            Bytes = 1024L * 1024 * 250
+        });
+
+        var layout = new LayoutView { ReadAt = new DateTime(2026, 12, 12, 21, 1, 0) };
+        layout.SystemExtension = new ExtensionAdvice { State = ExtensionState.Supported, Detail = "可向右侧相邻未分配空间扩展" };
+        var disk = new LayoutDisk { Number = 0, Style = 2, Bytes = 500L << 30, Name = "NVMe <Disk> & Test" };
+        disk.Partitions.Add(new LayoutPartition { Number = 1, Letter = "C:", Type = "基本数据分区", Offset = 0, Bytes = 400L << 30 });
+        layout.Disks.Add(disk);
+
+        var diag = new SpaceDiagnosticsReport { VolumeRoot = @"C:\", CompletedAt = new DateTime(2026, 12, 12, 21, 2, 0) };
+        diag.Items.Add(new SpaceHogItem
+        {
+            Name = "pip 包缓存", Path = @"C:\Users\AliceDev\AppData\Local\pip\Cache",
+            Bytes = 1024L * 1024 * 80, FileCount = 10, IsDirectory = true,
+            CategoryLabel = "开发缓存", Advice = "可通过环境变量迁移。", SuggestedCommand = "pip cache purge"
+        });
+        diag.UserFolders.Add(new KnownUserFolderItem
+        {
+            Id = "downloads", Name = "下载 (Downloads)", Path = @"c:\users\alicedev\Downloads",
+            OnSystemDrive = true, Bytes = 1024L * 1024 * 90, FileCount = 4, Advice = "右键属性移动。"
+        });
+
+        var cleanupPreview = new CleanupPreview();
+        cleanupPreview.Items.Add(new CleanupItem
+        {
+            Id = "pip", Name = "用户临时目录", Category = "系统临时文件",
+            Path = @"C:\Users\AliceDev\AppData\Local\Temp", Bytes = 1024L * 1024 * 40, Count = 6
+        });
+        var rehearsal = new CleanupRehearsal(@"C:\", 6, 5, 1024L * 1024 * 35,
+            new System.Collections.Generic.List<string> { @"已跳过正被占用文件 C:\Users\AliceDev\lock.tmp" });
+
+        var snapBefore = new Snapshot
+        {
+            CapturedAt = DateTime.UtcNow.AddDays(-1),
+            Volumes = { new VolumeInfo { Root = @"C:\", Total = 500L << 30, Free = 120L << 30 } },
+            Apps = { new InstalledApp { Key = "k1", Name = "OldTool", Version = "1.0" } },
+            DirectoryRoot = @"C:\",
+            Directories = new System.Collections.Generic.List<DirectorySummary>
+            {
+                new DirectorySummary { Path = @"C:\Users\AliceDev\AppData", Bytes = 100L << 20, FileCount = 10, Depth = 2 }
+            }
+        };
+        var snapAfter = new Snapshot
+        {
+            CapturedAt = DateTime.UtcNow,
+            Volumes = { new VolumeInfo { Root = @"C:\", Total = 500L << 30, Free = 100L << 30 } },
+            Apps =
+            {
+                new InstalledApp { Key = "k1", Name = "OldTool", Version = "1.0" },
+                new InstalledApp { Key = "k2", Name = "<script>alert(1)</script> & \"quote\"", Version = "2.0" }
+            },
+            DirectoryRoot = @"C:\",
+            Directories = new System.Collections.Generic.List<DirectorySummary>
+            {
+                new DirectorySummary { Path = @"C:\Users\AliceDev\AppData", Bytes = 260L << 20, FileCount = 25, Depth = 2 }
+            }
+        };
+
+        var fullReport = new DiagnosticReportData
+        {
+            GeneratedAt = new DateTime(2026, 12, 12, 21, 5, 0),
+            TargetDrive = @"C:\",
+            Volumes = new[] { new VolumeInfo { Root = @"C:\", Label = "System", Format = "NTFS", Total = 500L << 30, Free = 100L << 30 } },
+            Layout = layout,
+            Scan = scan,
+            SpaceDiagnostics = diag,
+            CleanupPreview = cleanupPreview,
+            LatestRehearsal = rehearsal,
+            SnapshotBefore = snapBefore,
+            SnapshotAfter = snapAfter
+        };
+
+        var redactedMd = DiagnosticReportExporter.ToMarkdown(fullReport, optsRedacted);
+        Require(redactedMd.IndexOf("AliceDev", StringComparison.OrdinalIgnoreCase) < 0 &&
+            redactedMd.Contains(@"C:\Users\<USER>\Projects") &&
+            redactedMd.Contains(@"c:\users\<USER>\Downloads") &&
+            redactedMd.Contains("NVMe <Disk> & Test") &&
+            redactedMd.Contains("pip cache purge") &&
+            redactedMd.Contains(@"C:\Users\<USER>\AppData\Local\Temp") &&
+            redactedMd.Contains("新增软件"),
+            "Redacted Markdown report must replace all user path variants with <USER> and include all sections.");
+
+        var redactedHtml = DiagnosticReportExporter.ToHtml(fullReport, optsRedacted);
+        Require(redactedHtml.IndexOf("AliceDev", StringComparison.OrdinalIgnoreCase) < 0 &&
+            !redactedHtml.Contains("<script>") &&
+            redactedHtml.Contains("&lt;USER&gt;") &&
+            redactedHtml.Contains("&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;quote&quot;") &&
+            redactedHtml.Contains("NVMe &lt;Disk&gt; &amp; Test"),
+            "Redacted HTML report must escape special characters and mask user names.");
+
+        var rawMd = DiagnosticReportExporter.ToMarkdown(fullReport, optsRaw);
+        var rawHtml = DiagnosticReportExporter.ToHtml(fullReport, optsRaw);
+        Require(rawMd.Contains("AliceDev") && rawHtml.Contains("AliceDev"),
+            "Unredacted exports must preserve original user folder paths when requested.");
+
+        var exportDir = Path.Combine(testRoot, "exported-reports");
+        var mdFile = Path.Combine(exportDir, "diag.md");
+        var htmlFile = Path.Combine(exportDir, "diag.html");
+        DiagnosticReportExporter.ExportToFile(mdFile, fullReport, optsRedacted);
+        DiagnosticReportExporter.ExportToFile(htmlFile, fullReport, optsRedacted);
+        Require(File.Exists(mdFile) && File.Exists(htmlFile) &&
+            File.ReadAllText(mdFile).Contains("# DiskDesk 只读磁盘诊断报告") &&
+            File.ReadAllText(htmlFile).Contains("<!DOCTYPE html>"),
+            "ExportToFile must write UTF-8 Markdown and HTML reports to disk.");
+
+        Console.WriteLine("PASS: read-only diagnostic report exporter produces Markdown/HTML, escapes HTML characters, and toggles username redaction.");
     }
 
     private static Snapshot SnapshotWithPartition(long offset)

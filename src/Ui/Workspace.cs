@@ -240,6 +240,7 @@ namespace DiskDesk
                 ui.BarRow(disks, label, volume.Summary, volume.UsedPercent);
             }
             Pair(ui.Card(sizes), ui.Card(disks));
+            content.Children.Add(DiagnosticExportCard());
             if (!String.IsNullOrEmpty(scanStatus)) AddNote(scanStatus);
             if (lastDriveScan != null) content.Children.Add(ui.Text("最近扫描   " + lastDriveScan.CompletedAt.ToString("yyyy-MM-dd HH:mm:ss"), 12, ui.Muted));
         }
@@ -250,6 +251,7 @@ namespace DiskDesk
             bool idle = NativeIdle && ScanVolume != null;
             actions.Children.Add(ui.Button("快速扫描", () => StartScan(scanDrive, true, false), available: idle && ScanIsSystem));
             actions.Children.Add(ui.Button("深度扫描", () => StartScan(scanDrive, false, false), primary: true, available: idle));
+            actions.Children.Add(ui.Button("导出诊断报告", ExportDiagnosticReport, available: NativeIdle));
             Heading(AnalysisPage, "按目录或大文件查找占用。先核对清理预览，再确认删除。", actions);
             var summary = new StackPanel();
             var drive = VolumePick("扫描目标盘", volumes.Select(item => item.Root.TrimEnd('\\')), scanDrive.TrimEnd('\\'), NativeIdle);
@@ -297,6 +299,7 @@ namespace DiskDesk
             else if (tab == "大文件") LargeTab(panel);
             else SkippedTab(panel);
             content.Children.Add(ui.Card(panel));
+            content.Children.Add(DiagnosticExportCard());
         }
 
         private void FolderTab(StackPanel panel)

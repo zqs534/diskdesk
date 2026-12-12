@@ -121,6 +121,7 @@ namespace DiskDesk
         [DataMember] public string RestoredAtUtc { get; set; }
 
         [IgnoreDataMember] public string ReceiptPath { get; internal set; }
+        [IgnoreDataMember] public bool Superseded { get; internal set; }
 
         [IgnoreDataMember]
         public bool Restored
@@ -132,8 +133,18 @@ namespace DiskDesk
             }
         }
 
+        [IgnoreDataMember] public bool CanRollback { get { return !Restored && !Superseded; } }
         [IgnoreDataMember] public string Size { get { return Units.Size(Bytes); } }
-        [IgnoreDataMember] public string StatusLabel { get { return Restored ? "已回滚环境变量" : "已生效"; } }
+        [IgnoreDataMember]
+        public string StatusLabel
+        {
+            get
+            {
+                if (Restored) return "已回滚环境变量";
+                if (Superseded) return "已被后续配置覆盖（不可回滚）";
+                return "已生效";
+            }
+        }
         [IgnoreDataMember] public string PreviousDisplay { get { return HadPreviousValue ? PreviousValue : "（原未设置）"; } }
 
         [IgnoreDataMember]
@@ -274,16 +285,8 @@ namespace DiskDesk
 
                 var copyPlan = PortableCopy.PrepareNamed(source, normalizedParent, spec.DefaultFolderName, token);
                 long available = freeSpaceOverride != null ? freeSpaceOverride(targetRoot) : copyPlan.Available;
-                string block = null;
-                if (copyPlan.FileCount == 0)
-                    block = "源目录中没有文件。";
-                else if (available < copyPlan.Bytes)
-                    block = "目标卷的可用空间小于待迁移缓存大小。";
-                else if (freeSpaceOverride == null && copyPlan.Block != null)
-                    block = copyPlan.Block;
-                else if (freeSpaceOverride != null && drive.DriveFormat.Equals("FAT32", StringComparison.OrdinalIgnoreCase) &&
-                    copyPlan.Entries.Any(entry => entry.Bytes > UInt32.MaxValue))
-                    block = "目标卷为 FAT32，源目录中有超过单文件大小上限的文件。";
+                bool isFat32 = drive.DriveFormat.Equals("FAT32", StringComparison.OrdinalIgnoreCase);
+                string block = ResolveBlock(copyPlan, available, freeSpaceOverride != null, isFat32);
 
                 return new DevCacheMigrationPlan(spec, source, normalizedParent, copyPlan.Destination,
                     hadPreviousValue, previousValue, copyPlan.Bytes, copyPlan.FileCount, available, block, copyPlan);
@@ -346,6 +349,7 @@ namespace DiskDesk
                     receipt.ReceiptPath = file;
                     if (File.Exists(RestoredMarkerPath(file)) && !receipt.Restored)
                         receipt.Status = "Restored";
+                    receipt.Superseded = !receipt.Restored && !MatchesCurrentEnv(receipt);
                     list.Add(receipt);
                 }
                 catch (SerializationException) { }
@@ -371,6 +375,11 @@ namespace DiskDesk
                 var marker = RestoredMarkerPath(path);
                 if (receipt.Restored || File.Exists(marker))
                     throw new InvalidOperationException("该迁移记录已回滚环境变量，不能重复回滚。");
+                if (!MatchesCurrentEnv(receipt))
+                {
+                    receipt.Superseded = true;
+                    throw new InvalidOperationException("当前环境变量 " + receipt.EnvVar + " 已被后续配置或手动修改覆盖，无法使用旧回执回滚。");
+                }
 
                 envStore.Set(receipt.EnvVar, receipt.HadPreviousValue ? receipt.PreviousValue : null);
                 var nowUtc = DateTime.UtcNow.ToString("o");
@@ -380,6 +389,43 @@ namespace DiskDesk
                 WriteReceipt(path, receipt);
                 return receipt;
             }
+        }
+
+        internal static string ResolveBlock(CopyPlan copyPlan, long available, bool hasFreeSpaceOverride, bool isFat32)
+        {
+            if (copyPlan == null) return "无法生成复制方案。";
+            if (!hasFreeSpaceOverride && copyPlan.Block != null) return copyPlan.Block;
+            if (hasFreeSpaceOverride && copyPlan.Block != null &&
+                !String.Equals(copyPlan.Block, "目标卷的可用空间小于待迁移缓存大小。", StringComparison.Ordinal))
+                return copyPlan.Block;
+            if (copyPlan.FileCount == 0) return "源目录中没有文件。";
+            if (available < copyPlan.Bytes) return "目标卷的可用空间小于待迁移缓存大小。";
+            if (isFat32 && copyPlan.Entries.Any(entry => entry.Bytes > UInt32.MaxValue))
+                return "目标卷为 FAT32，源目录中有超过单文件大小上限的文件。";
+            return null;
+        }
+
+        private bool MatchesCurrentEnv(DevCacheMigrationReceipt receipt)
+        {
+            if (receipt == null || String.IsNullOrWhiteSpace(receipt.EnvVar) || String.IsNullOrWhiteSpace(receipt.Destination))
+                return false;
+            var current = NormalizePathKey(envStore.Get(receipt.EnvVar));
+            var expected = NormalizePathKey(receipt.Destination);
+            return current != null && expected != null && String.Equals(current, expected, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string NormalizePathKey(string value)
+        {
+            if (String.IsNullOrWhiteSpace(value)) return null;
+            var trimmed = value.Trim();
+            try
+            {
+                var full = Path.GetFullPath(trimmed);
+                return full.Length > 3 ? full.TrimEnd('\\') : full;
+            }
+            catch (ArgumentException) { return trimmed.TrimEnd('\\'); }
+            catch (NotSupportedException) { return trimmed.TrimEnd('\\'); }
+            catch (PathTooLongException) { return trimmed.TrimEnd('\\'); }
         }
 
         private static DevCacheMigrationPlan BlockedPlan(DevCacheSpec spec, string source, string targetParent,
