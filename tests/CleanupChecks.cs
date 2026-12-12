@@ -80,6 +80,8 @@ internal static class CleanupChecks
         var stopped = engine.Execute(cancelled, new CancellationToken(true), null, cancelled.Files);
         Require(stopped.Cancelled && stopped.Deleted == 0 && File.Exists(untouched), "Cancel should leave pending files alone.");
         BrowserCacheChecks(root);
+        ElectronCacheChecks(root);
+        GpuShaderCacheChecks(root);
         Console.WriteLine("PASS: dry run keeps all files, ignores unapproved files, reports changed files, and leaves the plan usable.");
         Console.WriteLine("PASS: immutable selection, no preview writes, replacements, modified/locked files, exact deletion counts, free-space readings, cancellation, plan single use.");
     }
@@ -145,6 +147,148 @@ internal static class CleanupChecks
             "Only explicitly approved, still-identical cache files should be deleted.");
         Require(new[] { changed, allowedEdge, foreignProfile, outside, spoof, raw, cookies, hardLink, linkTarget }.All(File.Exists), "User data, unchecked, replaced, linked and unrecognized files must remain.");
         Console.WriteLine("PASS: unchecked cache category, allowlisted directories and headers, running browser, explicit selection and replacement protection.");
+    }
+
+    private static void ElectronCacheChecks(string root)
+    {
+        var roaming = Path.Combine(root, "FakeRoamingAppData");
+        var codeRoot = Path.Combine(roaming, "Code");
+        var codeCache = Path.Combine(codeRoot, @"Cache\Cache_Data");
+        var codeJs = Path.Combine(codeRoot, @"Code Cache\js");
+        var codeUser = Path.Combine(codeRoot, "User");
+        var discordGpu = Path.Combine(roaming, @"discord\GPUCache");
+        var feishuCache = Path.Combine(roaming, @"Feishu\Cache\Cache_Data");
+        var obsidianCache = Path.Combine(roaming, @"obsidian\Cache\Cache_Data");
+        var outside = Path.Combine(root, "ElectronOutside");
+        foreach (var dir in new[] { codeCache, codeJs, codeUser, discordGpu, feishuCache, obsidianCache, outside })
+            Directory.CreateDirectory(dir);
+
+        var codeData = WriteCacheBlock(codeCache, 0);
+        var simpleJs = WriteSimpleCacheEntry(codeJs, "0123456789abcdef_0");
+        var discordData = WriteCacheBlock(discordGpu, 1);
+        var feishuData = WriteCacheBlock(feishuCache, 2);
+        var outsideBlock = WriteCacheBlock(outside, 3);
+        var hardLink = Path.Combine(codeCache, "data_3");
+        Require(CreateHardLink(hardLink, outsideBlock, IntPtr.Zero), "Electron fixture should include a hard link.");
+        var fakeCache = Path.Combine(codeCache, "data_1");
+        var randomJs = Path.Combine(codeJs, "random.js");
+        var userSettings = Path.Combine(codeUser, "settings.json");
+        File.WriteAllText(fakeCache, "not a valid cache block");
+        File.WriteAllText(randomJs, "console.log('keep');");
+        File.WriteAllText(userSettings, "{\"editor.fontSize\":14}");
+
+        var linkedCacheDir = Path.Combine(roaming, @"obsidian\GPUCache");
+        MigrationJunction.Create(linkedCacheDir, outside);
+        try
+        {
+            var running = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Code", "Feishu" };
+            var engine = new CleanupEngine(new DiskScanner(), Path.GetPathRoot(root), new CleanupSource[0], false,
+                null, proc => running.Contains(proc), roaming);
+
+            var preview = engine.Preview(CancellationToken.None);
+            var item = preview.Items.Single(entry => entry.Id == ChromiumCache.ElectronCategory);
+            Require(!item.Picked && item.Category == "应用缓存" && item.Count == 4,
+                "Electron cache category must aggregate valid caches across supported apps and stay unchecked.");
+
+            var plan = engine.Prepare(new[] { item.Id }, CancellationToken.None);
+            Require(plan.Files.Select(file => file.Path).OrderBy(p => p)
+                .SequenceEqual(new[] { codeData, simpleJs, discordData, feishuData }.OrderBy(p => p)),
+                "Electron plan must exclude User settings, non-cache files, hard links, and junction targets.");
+
+            var dry = engine.DryRun(plan, plan.Files, CancellationToken.None);
+            Require(dry.Eligible == 1 && dry.Skipped == 3 &&
+                dry.Details.All(d => d.Contains("正在运行")) &&
+                new[] { codeData, simpleJs, discordData, feishuData }.All(File.Exists),
+                "DryRun must flag running Electron apps without touching files.");
+
+            var blockedRun = engine.Execute(plan, CancellationToken.None, null, new[] { plan.Files.First(f => f.Path == codeData) });
+            Require(blockedRun.Deleted == 0 && blockedRun.Skipped == 1 && File.Exists(codeData),
+                "Running Electron app must block deletion of its cache.");
+
+            running.Clear();
+            var secondPlan = engine.Prepare(new[] { item.Id }, CancellationToken.None);
+            var approved = secondPlan.Files.Where(f => f.Path == codeData || f.Path == simpleJs || f.Path == feishuData).ToArray();
+            var outcome = engine.Execute(secondPlan, CancellationToken.None, null, approved);
+            Require(outcome.Deleted == 3 && outcome.Skipped == 0 &&
+                !File.Exists(codeData) && !File.Exists(simpleJs) && !File.Exists(feishuData),
+                "Closed Electron apps must allow verified cache deletion.");
+            Require(new[] { discordData, fakeCache, randomJs, userSettings, hardLink, outsideBlock }.All(File.Exists),
+                "Unchecked caches, user settings, non-cache files, hard links, and outside files must remain intact.");
+            Console.WriteLine("PASS: Electron caches enforce process checks, magic headers, DryRun, and protect settings/links.");
+        }
+        finally
+        {
+            if (Directory.Exists(linkedCacheDir)) Directory.Delete(linkedCacheDir);
+        }
+    }
+
+    private static void GpuShaderCacheChecks(string root)
+    {
+        var local = Path.Combine(root, "FakeGpuLocalAppData");
+        var d3d = Path.Combine(local, "D3DSCache");
+        var nvDx = Path.Combine(local, @"NVIDIA\DXCache");
+        var amdDx = Path.Combine(local, @"AMD\DxCache");
+        var outside = Path.Combine(root, "GpuOutside");
+        foreach (var dir in new[] { d3d, nvDx, amdDx, outside })
+            Directory.CreateDirectory(dir);
+
+        var oldD3d = OldFile(d3d, "old.bin", 512);
+        var lockedD3d = OldFile(d3d, "locked.bin", 256);
+        var youngD3d = Path.Combine(d3d, "young.bin");
+        File.WriteAllBytes(youngD3d, new byte[128]);
+        var oldNv = OldFile(nvDx, "shader.nv", 1024);
+        var tamperedAmd = OldFile(amdDx, "amd.bin", 300);
+        var outsideShader = OldFile(outside, "outside.bin", 2048);
+        var hardLink = Path.Combine(nvDx, "hardlink.nv");
+        Require(CreateHardLink(hardLink, outsideShader, IntPtr.Zero), "GPU fixture should include a hard link.");
+
+        var nvGlJunction = Path.Combine(local, @"NVIDIA\GLCache");
+        MigrationJunction.Create(nvGlJunction, outside);
+        try
+        {
+            var engine = new CleanupEngine(new DiskScanner(), Path.GetPathRoot(root), new CleanupSource[0], false,
+                local, name => false);
+            var preview = engine.Preview(CancellationToken.None);
+            var gpuItem = preview.Items.Single(entry => entry.Id == GpuShaderCache.Category);
+            Require(!gpuItem.Picked && gpuItem.Category == "GPU 缓存" && gpuItem.Count == 4,
+                "GPU shader cache must include only stale ordinary files across allowlisted folders.");
+
+            var plan = engine.Prepare(new[] { gpuItem.Id }, CancellationToken.None);
+            Require(plan.Files.Select(f => f.Path).OrderBy(p => p)
+                .SequenceEqual(new[] { oldD3d, lockedD3d, oldNv, tamperedAmd }.OrderBy(p => p)),
+                "GPU plan must exclude fresh files, hard links, and junction targets.");
+
+            File.AppendAllText(tamperedAmd, "mutated");
+            var dry = engine.DryRun(plan, plan.Files, CancellationToken.None);
+            Require(dry.Eligible == 3 && dry.Skipped == 1 &&
+                new[] { oldD3d, lockedD3d, oldNv, tamperedAmd }.All(File.Exists),
+                "GPU DryRun must flag tampered file and preserve all files.");
+
+            CleanupOutcome outcome;
+            using (File.Open(lockedD3d, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                outcome = engine.Execute(plan, CancellationToken.None, null,
+                    plan.Files.Where(f => f.Path != oldNv));
+            }
+            Require(outcome.Deleted == 1 && outcome.Skipped == 2 && !File.Exists(oldD3d),
+                "GPU cleanup must delete only approved unchanged unlocked shader cache files.");
+            Require(new[] { lockedD3d, youngD3d, oldNv, tamperedAmd, hardLink, outsideShader }.All(File.Exists),
+                "Locked, fresh, unchecked, tampered, hard-linked, and junction-outside files must remain.");
+            Console.WriteLine("PASS: GPU shader caches enforce 7-day cutoff, DryRun, lock/tamper skipping, and link protection.");
+        }
+        finally
+        {
+            if (Directory.Exists(nvGlJunction)) Directory.Delete(nvGlJunction);
+        }
+    }
+
+    private static string WriteSimpleCacheEntry(string directory, string name)
+    {
+        var path = Path.Combine(directory, name);
+        var bytes = new byte[24];
+        Buffer.BlockCopy(BitConverter.GetBytes(0xfcfb6d1ba7725c30UL), 0, bytes, 0, 8);
+        File.WriteAllBytes(path, bytes);
+        return path;
     }
 
     private static string WriteCacheBlock(string directory, byte number)

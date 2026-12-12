@@ -191,13 +191,7 @@ namespace DiskDesk
         {
             var systemDrive = DiskLayout.SystemDriveRoot(Environment.GetEnvironmentVariable("SystemDrive"));
             var desiredRoot = DiskLayout.DriveRoot(targetDrive) ?? systemDrive;
-            ScanResult source = null;
-            if (existingScan != null && existingScan.Tree != null)
-            {
-                var existingRoot = DiskLayout.DriveRoot(existingScan.Root) ?? existingScan.Root;
-                if (String.Equals(existingRoot, desiredRoot, StringComparison.OrdinalIgnoreCase))
-                    source = existingScan;
-            }
+            ScanResult source = SnapshotStore.CanReuseScan(existingScan, desiredRoot) ? existingScan : null;
             if (source == null && collectDirectoriesIfMissing)
             {
                 try
@@ -364,6 +358,15 @@ namespace DiskDesk
         public readonly string Folder;
 
         public SnapshotStore(string folder) { Folder = folder; }
+
+        public static bool CanReuseScan(ScanResult scan, string targetDrive)
+        {
+            if (scan == null || scan.Tree == null || String.IsNullOrWhiteSpace(scan.Root) || String.IsNullOrWhiteSpace(targetDrive))
+                return false;
+            var scanRoot = NormalizeDirectoryRoot(scan.Root);
+            var desiredRoot = NormalizeDirectoryRoot(targetDrive);
+            return !String.IsNullOrEmpty(scanRoot) && String.Equals(scanRoot, desiredRoot, StringComparison.OrdinalIgnoreCase);
+        }
 
         public static List<DirectorySummary> SummarizeTree(DirectoryNode root,
             long minBytes = DefaultMinDirectoryBytes,

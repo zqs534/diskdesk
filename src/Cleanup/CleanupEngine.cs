@@ -20,20 +20,33 @@ namespace DiskDesk
         }
     }
 
+    internal enum CleanupSourceKind
+    {
+        StandardFolder,
+        BrowserCache,
+        ElectronCache,
+        GpuShaderCache
+    }
+
     internal sealed class CleanupSource
     {
         public readonly string Id;
         public readonly string Name;
         public readonly string Path;
         public readonly string Browser;
-        public bool IsCache { get { return Browser != null; } }
+        public readonly CleanupSourceKind Kind;
+        public readonly string ProcessLabel;
+        public bool IsCache { get { return Kind == CleanupSourceKind.BrowserCache || Kind == CleanupSourceKind.ElectronCache; } }
 
-        public CleanupSource(string id, string name, string path, string browser = null)
+        public CleanupSource(string id, string name, string path, string browser = null,
+            CleanupSourceKind kind = CleanupSourceKind.StandardFolder, string processLabel = null)
         {
             Id = id;
             Name = name;
             Path = path;
             Browser = browser;
+            Kind = (kind == CleanupSourceKind.StandardFolder && browser != null) ? CleanupSourceKind.BrowserCache : kind;
+            ProcessLabel = processLabel;
         }
 
         public bool Contains(string file)
@@ -131,15 +144,17 @@ namespace DiskDesk
         private readonly CleanupSource[] sources;
         private readonly CleanupSource recycle;
         private readonly string localCaches;
+        private readonly string roamingCaches;
         private readonly Func<string, bool> browserRunning;
 
         public CleanupEngine(DiskScanner scanner, string drive, IEnumerable<CleanupSource> sources, bool includeRecycle,
-            string localCaches = null, Func<string, bool> browserRunning = null)
+            string localCaches = null, Func<string, bool> browserRunning = null, string roamingCaches = null)
         {
             this.scanner = scanner;
             this.drive = drive;
             this.sources = sources.ToArray();
             this.localCaches = localCaches;
+            this.roamingCaches = roamingCaches;
             this.browserRunning = browserRunning ?? ChromiumCache.IsBrowserRunning;
             if (includeRecycle) recycle = new CleanupSource("recycle", DiskLayout.DriveName(drive) + "回收站", Path.Combine(drive, "$Recycle.Bin"));
         }
@@ -149,6 +164,9 @@ namespace DiskDesk
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (!String.IsNullOrWhiteSpace(local) && !String.Equals(Path.GetPathRoot(local), drive, StringComparison.OrdinalIgnoreCase))
                 local = null;
+            var roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            if (!String.IsNullOrWhiteSpace(roaming) && !String.Equals(Path.GetPathRoot(roaming), drive, StringComparison.OrdinalIgnoreCase))
+                roaming = null;
             var folders = new List<CleanupSource>();
             if (!String.IsNullOrWhiteSpace(local))
             {
@@ -157,7 +175,7 @@ namespace DiskDesk
                 folders.Add(new CleanupSource("archive", "已归档的应用错误报告", Path.Combine(wer, "ReportArchive")));
                 folders.Add(new CleanupSource("queue", "待处理的应用错误报告", Path.Combine(wer, "ReportQueue")));
             }
-            return new CleanupEngine(scanner, drive, folders, true, local);
+            return new CleanupEngine(scanner, drive, folders, true, local, null, roaming);
         }
 
         public CleanupPreview Preview(CancellationToken token)
@@ -171,27 +189,45 @@ namespace DiskDesk
                 if (summary.Count != 0)
                     preview.Items.Add(new CleanupItem
                     {
-                        Id = source.Id, Name = source.Name, Path = source.Path, Count = summary.Count,
+                        Id = source.Id, Name = source.Name, Category = "系统与临时", Path = source.Path, Count = summary.Count,
                         Bytes = summary.Bytes, Rule = "最后修改超过 7 天的普通文件"
                     });
             }
             if (!String.IsNullOrWhiteSpace(localCaches))
             {
-                var group = new CleanupItem { Id = ChromiumCache.Category, Name = ChromiumCache.Title, Rule = ChromiumCache.Rule };
-                foreach (var source in CacheSources(token))
+                var group = new CleanupItem
                 {
-                    var summary = scanner.MeasureCandidate(drive, source.Path, DateTime.UtcNow, token, topLevelOnly: true,
-                        constructCandidate: path =>
-                        {
-                            var format = ChromiumCache.Format(path);
-                            FileIdentity ignored;
-                            return format != CacheFormat.None && FileIdentity.Read(path, out ignored, format);
-                        });
-                    group.Count += summary.Count;
-                    group.Bytes += summary.Bytes;
+                    Id = ChromiumCache.Category, Name = ChromiumCache.Title, Category = "浏览器缓存", Rule = ChromiumCache.Rule
+                };
+                MeasureVerifiedCacheGroup(CacheSources(token), group, preview.Notes, token);
+                preview.Items.Add(group);
+
+                var gpu = new CleanupItem
+                {
+                    Id = GpuShaderCache.Category, Name = GpuShaderCache.Title, Category = "GPU 缓存", Rule = GpuShaderCache.Rule
+                };
+                foreach (var source in GpuSources())
+                {
+                    var summary = scanner.MeasureCandidate(drive, source.Path, cutoff, token, constructCandidate: path =>
+                    {
+                        FileIdentity ignored;
+                        return FileIdentity.Read(path, out ignored, CacheFormat.None);
+                    });
+                    gpu.Count += summary.Count;
+                    gpu.Bytes += summary.Bytes;
                     if (summary.Note != null) preview.Notes.Add(source.Name + "：" + summary.Note);
                 }
-                preview.Items.Add(group);
+                if (gpu.Count != 0) preview.Items.Add(gpu);
+            }
+            if (!String.IsNullOrWhiteSpace(roamingCaches))
+            {
+                var electron = new CleanupItem
+                {
+                    Id = ChromiumCache.ElectronCategory, Name = ChromiumCache.ElectronTitle,
+                    Category = "应用缓存", Rule = ChromiumCache.ElectronRule
+                };
+                MeasureVerifiedCacheGroup(ElectronCacheSources(token), electron, preview.Notes, token);
+                if (electron.Count != 0) preview.Items.Add(electron);
             }
             token.ThrowIfCancellationRequested();
             if (recycle != null)
@@ -200,12 +236,29 @@ namespace DiskDesk
                 if (bin.ItemCount > 0)
                     preview.Items.Add(new CleanupItem
                     {
-                        Id = recycle.Id, Name = recycle.Name, Path = recycle.Path, Count = bin.ItemCount, Bytes = bin.Size,
+                        Id = recycle.Id, Name = recycle.Name, Category = "回收站", Path = recycle.Path, Count = bin.ItemCount, Bytes = bin.Size,
                         Rule = "Windows 统计，确认时复核普通文件。回收站中的文件夹不在本次清理范围内。"
                     });
                 else if (bin.ItemCount < 0) preview.Notes.Add("Windows 未提供 " + DiskLayout.DriveName(drive) + "回收站统计。");
             }
             return preview;
+        }
+
+        private void MeasureVerifiedCacheGroup(IEnumerable<CleanupSource> cacheSources, CleanupItem group, List<string> notes, CancellationToken token)
+        {
+            foreach (var source in cacheSources)
+            {
+                var summary = scanner.MeasureCandidate(drive, source.Path, DateTime.UtcNow, token, topLevelOnly: true,
+                    constructCandidate: path =>
+                    {
+                        var format = ChromiumCache.Format(path);
+                        FileIdentity ignored;
+                        return format != CacheFormat.None && FileIdentity.Read(path, out ignored, format);
+                    });
+                group.Count += summary.Count;
+                group.Bytes += summary.Bytes;
+                if (summary.Note != null) notes.Add(source.Name + "：" + summary.Note);
+            }
         }
 
         public CleanupPlan Prepare(IEnumerable<string> selected, CancellationToken token)
@@ -218,6 +271,8 @@ namespace DiskDesk
             var cutoff = DateTime.UtcNow.AddDays(-7);
             var selectedSources = sources.Where(source => wanted.Contains(source.Id));
             if (wanted.Contains(ChromiumCache.Category)) selectedSources = selectedSources.Concat(CacheSources(token));
+            if (wanted.Contains(ChromiumCache.ElectronCategory)) selectedSources = selectedSources.Concat(ElectronCacheSources(token));
+            if (wanted.Contains(GpuShaderCache.Category)) selectedSources = selectedSources.Concat(GpuSources());
             foreach (var source in selectedSources)
             {
                 var deadline = source.IsCache ? DateTime.UtcNow : cutoff;
@@ -352,31 +407,66 @@ namespace DiskDesk
                 return "文件已超出本次清理范围";
             if (file.RecycleId != null)
                 return file.Source == recycle ? null : "回收站项目不在本次清理范围";
+            if (file.Source.Kind == CleanupSourceKind.GpuShaderCache)
+            {
+                return GpuSources().Any(gpu => String.Equals(gpu.Path, file.Source.Path, StringComparison.OrdinalIgnoreCase))
+                    ? null : "着色器缓存目录已不在允许清理的范围内";
+            }
             if (!file.Source.IsCache)
                 return sources.Contains(file.Source) ? null : "文件来源不在本次清理范围";
-            if (!caches.Any(cache => cache.Browser == file.Source.Browser &&
+            if (!caches.Any(cache => cache.Kind == file.Source.Kind && cache.Browser == file.Source.Browser &&
                 String.Equals(cache.Path, file.Source.Path, StringComparison.OrdinalIgnoreCase)))
                 return "缓存目录已不在允许清理的范围内";
             format = ChromiumCache.Format(file.Path);
             if (format == CacheFormat.None) return "文件名不符合已知缓存格式";
             try
             {
-                if (browserRunning(file.Source.Browser)) return "浏览器正在运行，请关闭后再清理对应缓存";
+                var processes = (file.Source.Browser ?? "").Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries);
+                foreach (var processName in processes)
+                {
+                    if (browserRunning(processName))
+                    {
+                        return file.Source.Kind == CleanupSourceKind.BrowserCache
+                            ? "浏览器正在运行，请关闭后再清理对应缓存"
+                            : (file.Source.ProcessLabel ?? processName) + " 正在运行，请关闭后再清理对应缓存";
+                    }
+                }
             }
-            catch (System.ComponentModel.Win32Exception) { return "无法确认浏览器是否已关闭"; }
-            catch (InvalidOperationException) { return "无法确认浏览器是否已关闭"; }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                return file.Source.Kind == CleanupSourceKind.BrowserCache ? "无法确认浏览器是否已关闭" : "无法确认应用是否已关闭";
+            }
+            catch (InvalidOperationException)
+            {
+                return file.Source.Kind == CleanupSourceKind.BrowserCache ? "无法确认浏览器是否已关闭" : "无法确认应用是否已关闭";
+            }
             return null;
         }
 
         private List<CleanupSource> CurrentCaches(List<CleanupFile> files, CancellationToken token)
         {
-            return !token.IsCancellationRequested && files.Any(file => file.Source.IsCache)
-                ? CacheSources(token).ToList() : new List<CleanupSource>();
+            var result = new List<CleanupSource>();
+            if (token.IsCancellationRequested) return result;
+            if (files.Any(file => file.Source.Kind == CleanupSourceKind.BrowserCache))
+                result.AddRange(CacheSources(token));
+            if (files.Any(file => file.Source.Kind == CleanupSourceKind.ElectronCache))
+                result.AddRange(ElectronCacheSources(token));
+            return result;
         }
 
         private IEnumerable<CleanupSource> CacheSources(CancellationToken token)
         {
             return ChromiumCache.Sources(scanner, drive, localCaches, token);
+        }
+
+        private IEnumerable<CleanupSource> ElectronCacheSources(CancellationToken token)
+        {
+            return ChromiumCache.ElectronSources(drive, roamingCaches, token);
+        }
+
+        private IEnumerable<CleanupSource> GpuSources()
+        {
+            return GpuShaderCache.Sources(drive, localCaches);
         }
 
         private long? FreeSpace()

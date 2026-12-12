@@ -36,7 +36,7 @@ namespace DiskDesk
             if (!String.IsNullOrEmpty(snapshotStatus)) AddNote(snapshotStatus);
 
             var captureOption = new StackPanel();
-            var hasReusableTree = lastDriveScan != null && lastDriveScan.Tree != null;
+            var hasReusableTree = SnapshotStore.CanReuseScan(lastDriveScan, scanDrive);
             if (hasReusableTree)
             {
                 captureOption.Children.Add(ui.Text("保存快照时将直接复用当前已完成的「" + lastDriveScan.Root + "」"
@@ -46,7 +46,9 @@ namespace DiskDesk
             {
                 var box = new CheckBox
                 {
-                    Content = "未扫描时同步采集系统盘快速目录摘要（前 3 层 ≥ 10 MiB 目录，用于后续空间增量追踪）",
+                    Content = ScanIsSystem
+                        ? "未扫描时同步采集" + ScanDriveName + "快速目录摘要（前 3 层 ≥ 10 MiB 目录，用于后续空间增量追踪）"
+                        : "未扫描时同步采集" + ScanDriveName + "目录摘要（前 3 层 ≥ 10 MiB 目录，用于后续空间增量追踪）",
                     IsChecked = captureWithQuickDirectories,
                     IsEnabled = captureOperation == null,
                     FontSize = 13,
@@ -145,6 +147,8 @@ namespace DiskDesk
                 + " · 体积暴涨 " + comparisonDiff.SurgingDirectories.Count + " 项 · 新增大目录 "
                 + comparisonDiff.AddedLargeDirectories.Count + " 项 · 明显缩减 " + comparisonDiff.ShrunkDirectories.Count + " 项";
             ui.LabelIn(tracking, headerText, 13, ui.Muted, new Thickness(0, 4, 0, 0));
+            ui.LabelIn(tracking, "统计口径：快照仅记录前 3 层、体积 ≥ 10 MiB 的 Top 200 目录。未达到阈值或未入榜的目录在对比中按未收录（0 B）展示，不一定代表目录新建或已删除。",
+                12, ui.Muted, new Thickness(0, 4, 0, 0));
             if (!String.IsNullOrEmpty(comparisonDiff.DirectoryNotice))
                 ui.LabelIn(tracking, comparisonDiff.DirectoryNotice, 12, ui.BlueInk, new Thickness(0, 4, 0, 0));
 
@@ -176,7 +180,14 @@ namespace DiskDesk
             var open = ui.Button("打开所选目录", () =>
             {
                 var selected = grid.SelectedItem as DirectoryDelta;
-                if (selected != null) OpenFolderPath(selected.Path);
+                if (selected == null) return;
+                if (!Directory.Exists(selected.Path))
+                {
+                    MessageBox.Show(window, "目录当前已不存在或已被移动：\n" + selected.Path, "无法打开目录",
+                        MessageBoxButton.OK, MessageBoxImage.Information);
+                    return;
+                }
+                OpenFolderPath(selected.Path);
             }, available: false);
             grid.SelectionChanged += (sender, args) => open.IsEnabled = grid.SelectedItem != null;
             var actions = ui.Actions();
@@ -233,7 +244,7 @@ namespace DiskDesk
             snapshotStatus = "正在读取系统、磁盘和软件信息…";
             viewport.ScrollToTop();
             Render();
-            var reusableScan = lastDriveScan;
+            var reusableScan = SnapshotStore.CanReuseScan(lastDriveScan, scanDrive) ? lastDriveScan : null;
             var collectOnDemand = captureWithQuickDirectories;
             var targetDrive = scanDrive;
             try

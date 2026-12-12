@@ -367,7 +367,18 @@ namespace DiskDesk
                 var box = new CheckBox { IsChecked = item.Picked, IsEnabled = item.Count > 0, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 11, 0) };
                 AutomationProperties.SetName(box, item.Name);
                 var detail = new StackPanel();
-                detail.Children.Add(ui.Text(item.Name, 14, ui.Ink, true));
+                var titleLine = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+                if (!String.IsNullOrEmpty(item.Category))
+                {
+                    var pill = ui.Pill(item.Category, item.Id == GpuShaderCache.Category ? "BadgeNeutral" : "BadgeInfo");
+                    pill.Margin = new Thickness(0, 0, 8, 0);
+                    pill.VerticalAlignment = VerticalAlignment.Center;
+                    titleLine.Children.Add(pill);
+                }
+                var itemTitle = ui.Text(item.Name, 14, ui.Ink, true);
+                itemTitle.VerticalAlignment = VerticalAlignment.Center;
+                titleLine.Children.Add(itemTitle);
+                detail.Children.Add(titleLine);
                 detail.Children.Add(ui.Text(String.IsNullOrEmpty(item.Path) ? item.Rule : item.Path + "\n" + item.Rule, 12, ui.Muted));
                 panel.Children.Add(ui.DetailRow(box, detail, ui.Text(item.Size + " · " + item.Count.ToString("N0") + " 项", 13, ui.Ink, true)));
                 box.Checked += (sender, args) => { item.Picked = true; UpdatePicked(panel); };

@@ -468,6 +468,11 @@ internal static class ReadOnlyChecks
         Require(legacyDiff.VolumeChanges.Any(line => line.Contains("剩余空间")),
             "Degraded comparison must still report volume differences.");
 
+        var scanForC = new ScanResult { Root = @"C:\", Tree = treeRoot };
+        Require(SnapshotStore.CanReuseScan(scanForC, @"c:"), "CanReuseScan must match normalized drive roots.");
+        Require(!SnapshotStore.CanReuseScan(scanForC, @"D:\"), "CanReuseScan must reject a different target drive.");
+        Require(!SnapshotStore.CanReuseScan(new ScanResult { Root = @"C:\" }, @"C:\"), "CanReuseScan must require a non-null Tree.");
+
         Console.WriteLine("PASS: snapshot directory summaries, space-delta tracking, and legacy JSON compatibility.");
     }
 

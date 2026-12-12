@@ -87,6 +87,11 @@ namespace DiskDesk
 
             var review = new StackPanel();
             review.Children.Add(ui.Text("本次文件清单", 17, ui.Ink, true));
+            var groupSummary = String.Join(" · ", cleanupChoices
+                .GroupBy(choice => choice.Group)
+                .Select(group => group.Key + " " + group.Count().ToString("N0") + " 项（" + Units.Size(group.Sum(item => item.Bytes)) + "）"));
+            if (!String.IsNullOrEmpty(groupSummary))
+                ui.LabelIn(review, "包含来源：" + groupSummary, 12, ui.Muted, new Thickness(0, 4, 0, 0));
             if (cleanupPlan.Excluded > 0)
                 ui.LabelIn(review, "核对时跳过 " + cleanupPlan.Excluded.ToString("N0") + " 项，原因包括文件占用、硬链接或回收站文件夹。", 12, ui.Muted, new Thickness(0, 5, 0, 0));
             foreach (var note in cleanupPlan.Notes) ui.LabelIn(review, note, 12, ui.Muted, new Thickness(0, 5, 0, 0));
