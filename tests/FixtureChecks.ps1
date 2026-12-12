@@ -14,11 +14,22 @@ try {
     New-Item -ItemType Junction -Path (Join-Path $fixture 'Link') -Target $target | Out-Null
 
     $workspace = Split-Path -Parent $PSScriptRoot
-    $sources = @('src/DiskScanner.cs', 'src/Snapshot.cs', 'src/PortableCopy.cs', 'src/CopyObject.cs', 'src/DiskLayout.cs', 'src/TransferPlan.cs',
-        'src/CleanupEngine.cs', 'src/ChromiumCache.cs', 'src/RecycleItems.cs', 'src/PartitionResize.cs', 'src/StoreMigration.cs', 'src/Win32Migration.cs',
-        'src/PartitionCommands.cs', 'src/PartitionInput.cs', 'src/WindowsPowerShell.cs', 'src/MigrationJunction.cs', 'src/Win32Execution.cs', 'src/Win32BackupCleanup.cs',
-        'tests/ReadOnlyChecks.cs', 'tests/ExpansionChecks.cs', 'tests/CleanupChecks.cs') |
+    $srcRoot = Join-Path $workspace 'src'
+    $uiRoot = (Join-Path $srcRoot 'Ui') + [IO.Path]::DirectorySeparatorChar
+    $excludedSources = @(
+        (Join-Path $srcRoot 'Core/Program.cs'),
+        (Join-Path $srcRoot 'Core/AssemblyInfo.cs')
+    ) | ForEach-Object { [IO.Path]::GetFullPath($_) }
+    $appSources = Get-ChildItem -LiteralPath $srcRoot -Filter '*.cs' -Recurse -File |
+        Where-Object {
+            -not $_.FullName.StartsWith($uiRoot, [StringComparison]::OrdinalIgnoreCase) -and
+            $excludedSources -notcontains $_.FullName
+        } |
+        Sort-Object FullName |
+        Select-Object -ExpandProperty FullName
+    $testSources = @('tests/ReadOnlyChecks.cs', 'tests/ExpansionChecks.cs', 'tests/CleanupChecks.cs') |
         ForEach-Object { Join-Path $workspace $_ }
+    $sources = @($appSources) + @($testSources)
     $runtime = if ([Environment]::Is64BitOperatingSystem) { 'Framework64' } else { 'Framework' }
     $compiler = Join-Path $env:WINDIR "Microsoft.NET/$runtime/v4.0.30319/csc.exe"
     foreach ($entry in 'ReadOnlyChecks', 'ExpansionChecks', 'CleanupChecks') {

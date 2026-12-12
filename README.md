@@ -2,7 +2,7 @@
 
 轻量、便携、以防误删为先的 Windows 磁盘分析、安全清理、软件迁移与分区管理工具。
 
-- **零第三方依赖**：纯 C# + 中文 WPF 原生桌面界面，直接调用 Windows 系统自带的 `.NET Framework 4.x` `csc.exe` 编译单文件 EXE，不使用 `.csproj`、NuGet 或外部打包链。
+- **零第三方依赖**：纯 C# + 中文 WPF 原生桌面界面，通过 `build.ps1` 直接调用 Windows 系统自带的 `.NET Framework 4.x` `csc.exe` 编译单文件 EXE，不依赖 NuGet 或重型构建链（根目录提供的 `DiskDesk.csproj` 仅用于 IDE 代码补全与跳转）。
 - **便携与低权限**：清单固定 `asInvoker`，日常扫描、预览与环境快照无需管理员权限；本地快照与迁移记录统一保存在可执行文件同级的 `data/` 目录中。
 - **只读预演与句柄级校验**：所有破坏性操作前均提供只读预览与明确确认，文件删除与目录切换基于 Win32 句柄与对象身份复核，防范 TOCTOU 竞态与路径劫持。
 
@@ -59,18 +59,18 @@
 
 以下安全约束均直接在源码中强制执行，而非仅靠界面提示：
 
-1. **Win32 句柄级防 TOCTOU 删除**（[CleanupEngine.cs](src/CleanupEngine.cs)、[CopyObject.cs](src/CopyObject.cs)、[RecycleItems.cs](src/RecycleItems.cs)）
+1. **Win32 句柄级防 TOCTOU 删除**（[CleanupEngine.cs](src/Cleanup/CleanupEngine.cs)、[CopyObject.cs](src/Migration/CopyObject.cs)、[RecycleItems.cs](src/Cleanup/RecycleItems.cs)）
    - 预览阶段以 `FILE_FLAG_OPEN_REPARSE_POINT` 打开文件，采集卷序列号、128 位文件 ID（`FileIdInfo` / 文件索引）、文件大小、创建/写入/变更时间戳（`FileBasicInfo`）以及 `GetFinalPathNameByHandleW` 规范路径，并强制要求硬链接数为 `1`。
    - 执行删除时以**独占共享模式（`dwShareMode = 0`）**重新打开句柄，在**同一个句柄**上复核上述全部身份信息与（缓存文件的）魔数文件头无变化后，才通过 `SetFileInformationByHandle`（`FileDispositionInfo` / 只读副本 `FileDispositionInfoEx`）标记删除。预览后新增、被替换、内容或元数据改变、或正被占用的文件一律跳过，绝不使用基于路径的递归删除。
    - 回收站文件通过 `IShellItem` 捕获 PIDL 并核对文件身份，再以无递归、无提示、无关联项标志（`0x00803414`）调用 `IFileOperation` 逐项删除。
-2. **严格跳过符号链接、重解析点与云盘占位符**（[DiskScanner.cs](src/DiskScanner.cs)、[CleanupEngine.cs](src/CleanupEngine.cs)、[PortableCopy.cs](src/PortableCopy.cs)）
+2. **严格跳过符号链接、重解析点与云盘占位符**（[DiskScanner.cs](src/Scan/DiskScanner.cs)、[CleanupEngine.cs](src/Cleanup/CleanupEngine.cs)、[PortableCopy.cs](src/Migration/PortableCopy.cs)）
    - 扫描器逐段核验路径属性，遇到 `FILE_ATTRIBUTE_REPARSE_POINT (0x400)`（符号链接、目录联接、OneDrive 等云盘占位符）直接跳过并计入「跳过项」，绝不跟随目录穿越。
    - 清理过滤明确排除 `Directory | ReparsePoint | Offline | System | ReadOnly | Device`；复制与回滚清理同样拦截 `ReparsePoint | Offline`，调用 `CopyFileExW` 时指定 `COPY_FILE_FAIL_IF_EXISTS | COPY_FILE_COPY_SYMLINK`。
-3. **Win32 迁移限定 HKCU / LocalAppData 与 NTFS 双端校验**（[Win32Migration.cs](src/Win32Migration.cs)、[Win32Execution.cs](src/Win32Execution.cs)、[Win32BackupCleanup.cs](src/Win32BackupCleanup.cs)）
+3. **Win32 迁移限定 HKCU / LocalAppData 与 NTFS 双端校验**（[Win32Migration.cs](src/Migration/Win32Migration.cs)、[Win32Execution.cs](src/Migration/Win32Execution.cs)、[Win32BackupCleanup.cs](src/Migration/Win32BackupCleanup.cs)）
    - 实际迁移仅允许具有明确安装路径的 `CurrentUser`（HKCU）登记软件，且安装目录必须位于当前用户的 `%LocalAppData%` 内，禁止系统目录、共享程序目录、根目录及与其他安装登记重叠的路径。
    - 源盘与目标盘均强制为本机固定 **NTFS** 卷；通过 `Directory.GetAccessControl` 校验源目录、父目录及目标目录仅允许当前用户、`SYSTEM` 与 `Administrators` 拥有写/删/改权权限（拒绝共享写入目录）；执行前检测目标目录内无运行中的软件进程。
    - 目录重命名、NTFS 联接切换、回滚及副本删除全程绑定 48 位十六进制对象 Key，并通过 `PinDirectory` 持有目录句柄防中途替换。
-4. **高危提权确认机制与参数白名单**（[app.manifest](src/app.manifest)、[NativeToolsPage.cs](src/NativeToolsPage.cs)、[UiComponents.cs](src/UiComponents.cs)、[PartitionInput.cs](src/PartitionInput.cs)、[WindowsPowerShell.cs](src/WindowsPowerShell.cs)）
+4. **高危提权确认机制与参数白名单**（[app.manifest](src/Core/app.manifest)、[NativeToolsPage.cs](src/Ui/NativeToolsPage.cs)、[UiComponents.cs](src/Ui/UiComponents.cs)、[PartitionInput.cs](src/Partition/PartitionInput.cs)、[WindowsPowerShell.cs](src/Core/WindowsPowerShell.cs)）
    - 清单固定 `requestedExecutionLevel level="asInvoker"`，不默认申请管理员权限。
    - 非管理员状态下点击提权或分区执行按钮时，先弹出只读「将要执行的命令 / 变更摘要」确认对话框（默认焦点位于「取消」按钮），明文展示程序路径、启动动作及本次预览的分区操作详情，经用户主动点击「继续请求 UAC」后才通过 `runas` 打开管理员窗口，且要求在管理员窗口中**重新预览并再次确认**。
    - 所有 PowerShell 调用固定指向系统目录 `WindowsPowerShell\v1.0\powershell.exe`，使用 `-NoLogo -NoProfile -NonInteractive -EncodedCommand`，隔离 `PSModulePath` 并清除继承的 `DISKDESK_*` 环境变量；动态参数先经 `PartitionInput` / `StoreMigration` 正则与范围白名单校验，再以 `DISKDESK_*` 环境变量传参，禁止拼接进脚本文本；执行前再次复核管理员权限、磁盘/分区身份与偏移、分页文件及 BitLocker 未加密状态。
@@ -109,7 +109,9 @@
 .\build.ps1 -OutputName 'DiskDesk-local.exe'
 ```
 
-构建脚本会收集 `src/` 下所有 `.cs` 源码，将 `src/Window.xaml` 嵌入为 `DiskDesk.Window.xaml`，并应用 `src/app.manifest`。
+构建脚本会递归收集 `src/` 下所有 `.cs` 源码，将 `src/Ui/Window.xaml` 嵌入为 `DiskDesk.Window.xaml`，并应用 `src/Core/app.manifest`。
+
+> **IDE 开发提示**：根目录的 [DiskDesk.csproj](DiskDesk.csproj) 仅用于 Visual Studio、Rider 或 VS Code（C# Dev Kit）提供代码补全与跳转，**发布构建请始终使用 `.\build.ps1`**。
 
 > 便携运行时，快照保存在 `便携版\data\snapshots`，Win32 迁移记录保存在 `便携版\data\win32-migrations`。移动程序目录时请一并保留 `data` 文件夹，且切勿将包含本机路径与软件清单的 `data` 目录提交到公开仓库。
 
@@ -127,7 +129,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\FixtureChecks.ps
 if ($LASTEXITCODE) { throw 'FixtureChecks failed' }
 ```
 
-> **开发提示**：`tests/FixtureChecks.ps1` 显式列出了参与测试编译的 `src/*.cs` 业务文件列表；新增业务类文件时，请同步检查并更新该列表。
+> **开发提示**：`tests/FixtureChecks.ps1` 会自动递归收集 `src/` 下除 `src/Ui/`、`src/Core/Program.cs`、`src/Core/AssemblyInfo.cs` 外的全部非界面业务 `.cs` 文件参与测试编译。
 
 ### 2. 桌面 UI 自动化测试（`tests/LiveChecks.ps1`）
 通过 Windows `UIAutomationClient` 启动并操控真实 WPF 窗口，**必须在交互式 Windows 桌面会话中运行**（不适用于无头 CI Runner），包含两类模式：
@@ -144,8 +146,8 @@ $references = @(
     'System.Windows.Forms.dll', 'WPF/PresentationFramework.dll',
     'WPF/PresentationCore.dll', 'WPF/WindowsBase.dll'
 ) | ForEach-Object { '/reference:' + (Join-Path $runtime $_) }
-$sources = Get-ChildItem -LiteralPath src -Filter '*.cs' | Select-Object -ExpandProperty FullName
-$view = (Resolve-Path src/Window.xaml).Path
+$sources = Get-ChildItem -LiteralPath src -Filter '*.cs' -Recurse -File | Sort-Object FullName | Select-Object -ExpandProperty FullName
+$view = (Resolve-Path src/Ui/Window.xaml).Path
 $hostSource = (Resolve-Path tests/CleanupUiHost.cs).Path
 $testFolder = Join-Path $env:TEMP ('DiskDeskUiHost-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testFolder | Out-Null
@@ -172,11 +174,15 @@ foreach ($mode in 'Win32PreviewFixture', 'Win32ExecutionFixture', 'Win32BackupCl
 
 ```text
 .
-├── build.ps1                    # 调用系统 .NET Framework 4.x csc.exe 构建单文件 EXE
-├── src/                         # WPF 界面、磁盘分析、安全清理、快照、迁移与分区源码
-│   ├── Window.xaml              # 嵌入主窗口与公共样式资源
-│   ├── AssemblyInfo.cs          # 程序集元数据与版本号
-│   └── app.manifest             # asInvoker 权限与 Windows 兼容性清单
+├── build.ps1                    # 官方发布构建入口：调用系统 .NET Framework 4.x csc.exe 编译单文件 EXE
+├── DiskDesk.csproj              # 轻量 IDE 项目文件（仅用于代码补全与跳转，不用于发布构建）
+├── src/
+│   ├── Core/                    # 入口 Program.cs、AssemblyInfo.cs、app.manifest、WindowsPowerShell.cs
+│   ├── Scan/                    # DiskScanner.cs、DiskLayout.cs、Snapshot.cs
+│   ├── Cleanup/                 # CleanupEngine.cs、ChromiumCache.cs、RecycleItems.cs
+│   ├── Migration/               # Store / Win32 迁移、联接、绿色复制与对象校验
+│   ├── Partition/               # PartitionCommands.cs、PartitionInput.cs、PartitionResize.cs、TransferPlan.cs
+│   └── Ui/                      # Window.xaml、Workspace.cs、UiComponents.cs 及各 *Page.cs / ToolsPages.cs
 ├── tests/
 │   ├── FixtureChecks.ps1        # 无头离线夹具测试入口（CI 运行项）
 │   ├── ReadOnlyChecks.cs        # 扫描、联接跳过、预演与快照对比校验

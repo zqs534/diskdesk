@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- 仅供 Visual Studio / Rider / VS Code (C# Dev Kit) 代码补全与跳转使用。
+       官方发布构建请始终使用根目录的 .\build.ps1（系统 .NET Framework 4.x csc.exe，零外部依赖）。 -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <RootNamespace>DiskDesk</RootNamespace>
+    <AssemblyName>DiskDesk</AssemblyName>
+    <LangVersion>5</LangVersion>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <EnableDefaultPageItems>false</EnableDefaultPageItems>
+    <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <ApplicationManifest>src\Core\app.manifest</ApplicationManifest>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="src\**\*.cs" />
+    <EmbeddedResource Include="src\Ui\Window.xaml" LogicalName="DiskDesk.Window.xaml" />
+    <None Include="src\Core\app.manifest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Management" />
+    <Reference Include="System.Runtime.Serialization" />
+    <Reference Include="System.Xaml" />
+  </ItemGroup>
+</Project>

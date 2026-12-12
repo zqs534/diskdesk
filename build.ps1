@@ -19,9 +19,9 @@ $references = 'System.Xaml.dll', 'System.Management.dll', 'System.Runtime.Serial
 $references += 'PresentationFramework.dll', 'PresentationCore.dll', 'WindowsBase.dll' | ForEach-Object {
     "/reference:$(Join-Path (Join-Path $runtime 'WPF') $_)"
 }
-$sources = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.cs' | Select-Object -ExpandProperty FullName
-$view = Join-Path $PSScriptRoot 'src/Window.xaml'
-$manifest = Join-Path $PSScriptRoot 'src/app.manifest'
+$sources = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.cs' -Recurse -File | Sort-Object FullName | Select-Object -ExpandProperty FullName
+$view = Join-Path $PSScriptRoot 'src/Ui/Window.xaml'
+$manifest = Join-Path $PSScriptRoot 'src/Core/app.manifest'
 & $compiler /nologo /codepage:65001 /utf8output /target:winexe /platform:anycpu /optimize+ "/out:$program" "/resource:$view,DiskDesk.Window.xaml" "/win32manifest:$manifest" $references $sources
 if ($LASTEXITCODE) { throw "Compilation failed (exit $LASTEXITCODE)." }
 Get-Item -LiteralPath $program

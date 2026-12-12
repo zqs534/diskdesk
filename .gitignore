@@ -2,5 +2,12 @@
 data/
 bin/
 obj/
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.DotSettings.user
 *.pending
 *.exe
