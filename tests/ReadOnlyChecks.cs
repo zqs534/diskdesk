@@ -59,6 +59,7 @@ internal static class ReadOnlyChecks
         Require(SnapshotStore.Compare(previousDisk, relocatedDisk).Any(line => line.Contains("较早快照未记录") && line.Contains("Microsoft 保留分区")),
             "A partition omitted by the older compatibility provider should not be presented as newly created.");
         SpaceDiagnosticsChecks(Path.GetDirectoryName(root));
+        DirectoryTreeChecks(Path.GetDirectoryName(root));
         Console.WriteLine("PASS: full and quick size totals, junction, stale file preview, cancellation, and snapshot round trip/diff.");
     }
 
@@ -222,6 +223,89 @@ internal static class ReadOnlyChecks
                 if (Directory.Exists(link)) Directory.Delete(link);
             if (File.Exists(offlinePlaceholder))
                 File.SetAttributes(offlinePlaceholder, FileAttributes.Normal);
+        }
+    }
+
+    private static void DirectoryTreeChecks(string testRoot)
+    {
+        var treeRoot = Path.Combine(testRoot, "tree-drill-fixture");
+        var outside = Path.Combine(testRoot, "tree-drill-outside");
+        var alpha = Path.Combine(treeRoot, "Alpha");
+        var subSmall = Path.Combine(alpha, "SubSmall");
+        var subBig = Path.Combine(alpha, "SubBig");
+        var deep = Path.Combine(subBig, "Deep");
+        var beta = Path.Combine(treeRoot, "Beta");
+        var empty = Path.Combine(treeRoot, "EmptyDir");
+        foreach (var dir in new[] { outside, subSmall, deep, beta, empty })
+            Directory.CreateDirectory(dir);
+
+        File.WriteAllBytes(Path.Combine(outside, "outside-huge.bin"), new byte[4096]);
+        File.WriteAllBytes(Path.Combine(treeRoot, "root.bin"), new byte[11]);
+        File.WriteAllBytes(Path.Combine(alpha, "a-direct.bin"), new byte[10]);
+        File.WriteAllBytes(Path.Combine(subSmall, "s1.bin"), new byte[15]);
+        File.WriteAllBytes(Path.Combine(subBig, "b1.bin"), new byte[40]);
+        File.WriteAllBytes(Path.Combine(deep, "d1.bin"), new byte[60]);
+        File.WriteAllBytes(Path.Combine(deep, "d2.bin"), new byte[25]);
+        File.WriteAllBytes(Path.Combine(beta, "x1.bin"), new byte[30]);
+        File.WriteAllBytes(Path.Combine(beta, "x2.bin"), new byte[20]);
+
+        var cloudFile = Path.Combine(alpha, "cloud.bin");
+        File.WriteAllBytes(cloudFile, new byte[500]);
+        File.SetAttributes(cloudFile, File.GetAttributes(cloudFile) | FileAttributes.Offline);
+
+        var junction = Path.Combine(alpha, "LinkedOutside");
+        MigrationJunction.Create(junction, outside);
+        try
+        {
+            var scanner = new DiskScanner();
+            var full = scanner.Scan(treeRoot, null, CancellationToken.None, null);
+            Require(full.Tree != null && full.Tree.Parent == null, "ScanResult.Tree must provide a root DirectoryNode.");
+            Require(full.Tree.SelfBytes == 11 && full.Tree.SelfFileCount == 1,
+                "Root node must track direct root files separately.");
+            Require(full.Tree.TotalBytes == 211 && full.Tree.TotalFileCount == 8 && full.Tree.SubdirectoryCount == 6,
+                "Root node must aggregate recursive bytes, files, and subdirectories while skipping junctions and offline placeholders.");
+            Require(full.Rows.Sum(r => r.Bytes) == full.Tree.TotalBytes,
+                "Tree total bytes must match existing ScanResult.Rows total.");
+            Require(full.LinkCount >= 2, "Junction and offline placeholder must be counted in LinkCount.");
+
+            Require(full.Tree.Children.Count == 3 &&
+                full.Tree.Children[0].Name == "Alpha" && full.Tree.Children[0].TotalBytes == 150 &&
+                full.Tree.Children[1].Name == "Beta" && full.Tree.Children[1].TotalBytes == 50 &&
+                full.Tree.Children[2].Name == "EmptyDir" && full.Tree.Children[2].TotalBytes == 0,
+                "Top-level tree children must be sorted descending by TotalBytes.");
+
+            var alphaNode = full.Tree.Children[0];
+            Require(alphaNode.Parent == full.Tree && alphaNode.SelfBytes == 10 && alphaNode.SelfFileCount == 1 &&
+                alphaNode.TotalBytes == 150 && alphaNode.TotalFileCount == 5 && alphaNode.SubdirectoryCount == 3,
+                "Alpha node must aggregate self and nested totals without double counting.");
+            Require(alphaNode.Children.Count == 2 &&
+                alphaNode.Children[0].Name == "SubBig" && alphaNode.Children[0].TotalBytes == 125 &&
+                alphaNode.Children[1].Name == "SubSmall" && alphaNode.Children[1].TotalBytes == 15,
+                "Nested children under Alpha must be sorted descending and exclude the junction.");
+
+            var subBigNode = alphaNode.Children[0];
+            Require(subBigNode.Parent == alphaNode && subBigNode.SelfBytes == 40 && subBigNode.SelfFileCount == 1 &&
+                subBigNode.TotalBytes == 125 && subBigNode.TotalFileCount == 3 && subBigNode.SubdirectoryCount == 1,
+                "SubBig node must combine direct and Deep totals.");
+
+            var deepNode = subBigNode.Children.Single();
+            Require(deepNode.Name == "Deep" && deepNode.Parent == subBigNode && deepNode.SelfBytes == 85 &&
+                deepNode.SelfFileCount == 2 && deepNode.TotalBytes == 85 && deepNode.TotalFileCount == 2 &&
+                deepNode.SubdirectoryCount == 0 && deepNode.Children.Count == 0,
+                "Leaf Deep node must reflect accurate totals and parent chain.");
+
+            var quick = scanner.Scan(treeRoot, new[] { alpha, beta }, CancellationToken.None, null);
+            Require(quick.Tree != null && quick.Tree.TotalBytes == 200 && quick.Tree.TotalFileCount == 7 &&
+                quick.Tree.Children.Count == 2 && quick.Tree.Children[0].Name == "Alpha" &&
+                quick.Tree.Children[0].Children[0].Children[0].Name == "Deep",
+                "Quick scan must also build a drillable directory tree for selected folders.");
+
+            Console.WriteLine("PASS: directory tree aggregates nested sizes, file counts, sorting, and skips junctions and cloud placeholders.");
+        }
+        finally
+        {
+            if (Directory.Exists(junction)) Directory.Delete(junction);
+            if (File.Exists(cloudFile)) File.SetAttributes(cloudFile, FileAttributes.Normal);
         }
     }
 

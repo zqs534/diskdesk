@@ -18,11 +18,27 @@ namespace DiskDesk
         public string ExactSize { get { return Bytes.ToString("N0") + " 字节"; } }
     }
 
+    internal sealed class DirectoryNode
+    {
+        public string Name { get; set; }
+        public string Path { get; set; }
+        public DirectoryNode Parent { get; set; }
+        public long SelfBytes;
+        public long SelfFileCount;
+        public long TotalBytes;
+        public long TotalFileCount;
+        public int SubdirectoryCount;
+        public readonly List<DirectoryNode> Children = new List<DirectoryNode>();
+        public string Size { get { return Units.Size(TotalBytes); } }
+        public string ExactSize { get { return TotalBytes.ToString("N0") + " 字节"; } }
+    }
+
     internal sealed class ScanResult
     {
         public readonly List<SizeRow> Rows = new List<SizeRow>();
         public readonly List<SizeRow> LargeFiles = new List<SizeRow>();
         public readonly List<string> Skipped = new List<string>();
+        public DirectoryNode Tree;
         public long FileCount;
         public int ErrorCount;
         public int LinkCount;
@@ -69,6 +85,8 @@ namespace DiskDesk
     {
         private const int LargeFileLimit = 100;
         private const uint InvalidAttributes = 0xffffffff;
+        // Skip reparse points, offline files, and cloud Files-On-Demand placeholders.
+        private const uint LinkOrCloudAttributes = 0x400 | 0x1000 | 0x40000 | 0x400000;
         private static readonly IntPtr InvalidHandle = new IntPtr(-1);
 
         public ScanResult Scan(string root, string[] quickFolders, CancellationToken token, Action<string> progress)
@@ -76,13 +94,14 @@ namespace DiskDesk
             token.ThrowIfCancellationRequested();
             var result = new ScanResult { Root = root, Mode = quickFolders == null ? "完整目录扫描" : "快速扫描" };
             if (!Reachable(root, result, false)) return result;
+            var rootNode = new DirectoryNode { Name = DirectoryDisplayName(root), Path = root };
             if (quickFolders != null)
             {
                 foreach (var folder in quickFolders.Distinct(StringComparer.OrdinalIgnoreCase))
                 {
                     token.ThrowIfCancellationRequested();
                     if (IsWithin(root, folder) && Reachable(folder, result, true))
-                        AddFolder(folder, result, token, progress);
+                        AddFolder(folder, rootNode, result, token, progress);
                 }
             }
             else
@@ -90,12 +109,19 @@ namespace DiskDesk
                 var rootFiles = new SizeRow { Name = "根目录文件", Path = root };
                 Visit(root, result, token, (entry, path) =>
                 {
-                    if (entry.IsDirectory) AddFolder(path, result, token, progress);
-                    else AddFile(entry, path, rootFiles, result);
+                    if (entry.IsDirectory) AddFolder(path, rootNode, result, token, progress);
+                    else
+                    {
+                        rootNode.SelfBytes += entry.Length;
+                        rootNode.SelfFileCount++;
+                        AddFile(entry, path, rootFiles, result);
+                    }
                 });
                 if (rootFiles.Count != 0) result.Rows.Add(rootFiles);
             }
             token.ThrowIfCancellationRequested();
+            FinalizeNode(rootNode);
+            result.Tree = rootNode;
             result.Rows.Sort((a, b) => b.Bytes.CompareTo(a.Bytes));
             result.LargeFiles.Sort((a, b) => b.Bytes.CompareTo(a.Bytes));
             result.CompletedAt = DateTime.Now;
@@ -162,12 +188,78 @@ namespace DiskDesk
             return paths;
         }
 
-        private static void AddFolder(string folder, ScanResult result, CancellationToken token, Action<string> progress)
+        private static void AddFolder(string folder, DirectoryNode parent, ScanResult result, CancellationToken token, Action<string> progress)
         {
             if (progress != null) progress(folder);
-            var row = new SizeRow { Name = Path.GetFileName(folder), Path = folder, Folder = true };
-            Walk(folder, result, token, (entry, path) => AddFile(entry, path, row, result));
+            var row = new SizeRow { Name = DirectoryDisplayName(folder), Path = folder, Folder = true };
+            var node = new DirectoryNode { Name = row.Name, Path = folder, Parent = parent };
+            WalkTree(node, row, result, token);
+            parent.Children.Add(node);
             result.Rows.Add(row);
+        }
+
+        private static string DirectoryDisplayName(string path)
+        {
+            if (String.IsNullOrEmpty(path)) return "";
+            var trimmed = path.TrimEnd('\\');
+            var name = Path.GetFileName(trimmed);
+            return String.IsNullOrEmpty(name) ? trimmed : name;
+        }
+
+        private static void WalkTree(DirectoryNode rootNode, SizeRow bucket, ScanResult result, CancellationToken token)
+        {
+            var remaining = new Stack<DirectoryNode>();
+            var visited = new List<DirectoryNode>();
+            remaining.Push(rootNode);
+            while (remaining.Count != 0)
+            {
+                token.ThrowIfCancellationRequested();
+                var node = remaining.Pop();
+                if (!DirectorySafe(node.Path, result, false)) continue;
+                visited.Add(node);
+                Visit(node.Path, result, token, (entry, path) =>
+                {
+                    if (entry.IsDirectory)
+                    {
+                        var child = new DirectoryNode { Name = entry.Name, Path = path, Parent = node };
+                        node.Children.Add(child);
+                        remaining.Push(child);
+                    }
+                    else
+                    {
+                        node.SelfBytes += entry.Length;
+                        node.SelfFileCount++;
+                        AddFile(entry, path, bucket, result);
+                    }
+                });
+            }
+            for (int i = visited.Count - 1; i >= 0; i--)
+                FinalizeNode(visited[i]);
+        }
+
+        private static void FinalizeNode(DirectoryNode node)
+        {
+            long totalBytes = node.SelfBytes;
+            long totalFiles = node.SelfFileCount;
+            int totalDirs = 0;
+            for (int i = 0; i < node.Children.Count; i++)
+            {
+                var child = node.Children[i];
+                totalBytes += child.TotalBytes;
+                totalFiles += child.TotalFileCount;
+                totalDirs += 1 + child.SubdirectoryCount;
+            }
+            node.TotalBytes = totalBytes;
+            node.TotalFileCount = totalFiles;
+            node.SubdirectoryCount = totalDirs;
+            if (node.Children.Count > 1)
+            {
+                node.Children.Sort((a, b) =>
+                {
+                    int bySize = b.TotalBytes.CompareTo(a.TotalBytes);
+                    return bySize != 0 ? bySize : String.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+                });
+            }
         }
 
         private static void AddFile(FindData entry, string path, SizeRow bucket, ScanResult result)
@@ -262,7 +354,7 @@ namespace DiskDesk
                 if (!(missingIsNormal && (error == 2 || error == 3))) Skip(result, path, error, false);
                 return false;
             }
-            if ((attributes & 0x400) != 0)
+            if ((attributes & LinkOrCloudAttributes) != 0)
             {
                 Skip(result, path, 0, true);
                 return false;
@@ -300,7 +392,7 @@ namespace DiskDesk
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
             [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string AlternateName;
             public bool IsDirectory { get { return (Attributes & 0x10) != 0; } }
-            public bool IsLink { get { return (Attributes & 0x400) != 0; } }
+            public bool IsLink { get { return (Attributes & LinkOrCloudAttributes) != 0; } }
             public long Length { get { return ((long)SizeHigh << 32) | SizeLow; } }
         }
 

@@ -108,6 +108,8 @@ namespace DiskDesk
             diagnosticsReport = null;
             diagnosticsStatus = "";
             diagnosticsNotice = "";
+            treeNode = null;
+            treeVisibleLimit = 100;
             scanStatus = "";
             Render();
             StartDiagnosticsIfNeeded();
@@ -271,7 +273,7 @@ namespace DiskDesk
 
             var panel = new StackPanel();
             var options = new WrapPanel { Margin = new Thickness(0, 0, 0, 13) };
-            foreach (var name in new[] { "按目录", "大文件", "空间大户", "可清理项", "跳过项", "预演记录" })
+            foreach (var name in new[] { "按目录", "目录占用", "大文件", "空间大户", "可清理项", "跳过项", "预演记录" })
             {
                 var selectedTab = name;
                 var pick = ui.Button(name, () =>
@@ -284,6 +286,7 @@ namespace DiskDesk
             }
             panel.Children.Add(options);
             if (tab == "可清理项") CleanupTab(panel);
+            else if (tab == "目录占用") DirectoryTreeTab(panel);
             else if (tab == "空间大户") DiagnosticsTab(panel);
             else if (tab == "预演记录") RehearsalTab(panel);
             else if (tab == "按目录") FolderTab(panel);
@@ -430,6 +433,8 @@ namespace DiskDesk
                     parents.Clear();
                     lastDriveScan = outcome.Item1;
                     cleanup = outcome.Item2;
+                    treeNode = outcome.Item1.Tree;
+                    treeVisibleLimit = 100;
                 }
                 current = outcome.Item1;
                 scanStatus = "扫描完成 · 跳过 " + current.ErrorCount + " 处无法读取的位置和 " + current.LinkCount + " 处链接或云占位。";
