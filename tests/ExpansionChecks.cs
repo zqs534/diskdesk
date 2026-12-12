@@ -76,9 +76,94 @@ internal static class ExpansionChecks
         ResizeChecks();
         StoreMoveChecks();
         Win32PreviewChecks(root, args.Length > 1 ? args[1] : null);
+        Win32ExecutionChecks(root);
         GeneralPartitionChecks();
         Console.WriteLine("PASS: partition resize bounds, adjacent space, encryption and paging gates, stale partition rejection, and frozen Store move preview.");
         Console.WriteLine("PASS: portable copy preview, cancellation, verified copy, collision protection, source integrity, junctions, and partition extension checks.");
+    }
+
+    private static void Win32ExecutionChecks(string root)
+    {
+        var fixture = Path.Combine(root, "migration execution");
+        using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent())
+        {
+            var security = new System.Security.AccessControl.DirectorySecurity();
+            security.SetAccessRuleProtection(true, false);
+            security.SetOwner(identity.User);
+            security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(identity.User,
+                System.Security.AccessControl.FileSystemRights.FullControl,
+                System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+                System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+            Directory.CreateDirectory(fixture, security);
+        }
+        var target = Directory.CreateDirectory(Path.Combine(fixture, "target")).FullName;
+        var original = Directory.CreateDirectory(Path.Combine(fixture, "app")).FullName;
+        var payload = Path.Combine(original, "app.dat");
+        File.WriteAllText(payload, "approved test data");
+        var app = new InstalledApp { Key = "CurrentUser|test-fixture", Name = "Test application", Version = "1", Location = original };
+        var registration = new[] { app };
+        var journal = Path.Combine(fixture, "journal");
+        Func<CancellationToken, System.Collections.Generic.IReadOnlyList<InstalledApp>> apps = token => registration;
+        var migration = new Win32Migration(journal, fixture, path => { });
+        var plan = Win32MigrationPlan.Create(registration, app.Key, "", target, CancellationToken.None);
+        var receipt = migration.Execute(plan, apps, CancellationToken.None, null);
+        Require(File.GetAttributes(original).HasFlag(FileAttributes.ReparsePoint) && File.ReadAllText(payload) == "approved test data",
+            "Cutover must preserve the opening path and use a junction.");
+        File.WriteAllText(Path.Combine(receipt.Destination, "app.dat"), "new test data");
+        Require(File.ReadAllText(payload) == "new test data" && File.ReadAllText(Path.Combine(receipt.Backup, "app.dat")) == "approved test data",
+            "The old path must use the destination while retaining the original for recovery.");
+        var restarted = new Win32Migration(journal, fixture, path => { });
+        var saved = restarted.List().Single();
+        restarted.Rollback(saved, apps, CancellationToken.None);
+        Require(!File.GetAttributes(original).HasFlag(FileAttributes.ReparsePoint) && File.ReadAllText(payload) == "approved test data" &&
+            File.ReadAllText(Path.Combine(receipt.Destination, "app.dat")) == "new test data",
+            "Rollback must recover the original directory and retain newer destination data.");
+        restarted.Rollback(saved, apps, CancellationToken.None);
+
+        var fallback = Directory.CreateDirectory(Path.Combine(fixture, "fail-target")).FullName;
+        var failingPlan = Win32MigrationPlan.Create(registration, app.Key, "", fallback, CancellationToken.None);
+        var failing = new Win32Migration(journal, fixture, path => { }, () => { throw new IOException("fixture switch failure"); });
+        Expect<IOException>(() => failing.Execute(failingPlan, apps, CancellationToken.None, null), "An error after the first rename must be reported.");
+        Require(!File.GetAttributes(original).HasFlag(FileAttributes.ReparsePoint) && File.ReadAllText(payload) == "approved test data",
+            "Cutover failure must automatically restore the original path.");
+
+        var collisionTarget = Directory.CreateDirectory(Path.Combine(fixture, "collision-target")).FullName;
+        var collisionPlan = Win32MigrationPlan.Create(registration, app.Key, "", collisionTarget, CancellationToken.None);
+        var collision = new Win32Migration(journal, fixture, path => { }, () =>
+        {
+            Directory.CreateDirectory(original);
+            File.WriteAllText(Path.Combine(original, "outside.dat"), "replacement fixture");
+            throw new IOException("fixture source replacement");
+        });
+        Expect<IOException>(() => collision.Execute(collisionPlan, apps, CancellationToken.None, null),
+            "Cutover must report when an outside directory blocks rollback.");
+        var interrupted = restarted.List().Single();
+        Require(File.ReadAllText(Path.Combine(original, "outside.dat")) == "replacement fixture" &&
+            File.ReadAllText(Path.Combine(interrupted.Backup, "app.dat")) == "approved test data",
+            "Interrupted rollback must preserve both the outside directory and the original backup.");
+        File.Delete(Path.Combine(original, "outside.dat"));
+        Directory.Delete(original);
+        restarted.Rollback(interrupted, apps, CancellationToken.None);
+        Require(File.ReadAllText(payload) == "approved test data", "A new process must be able to resume an interrupted rollback.");
+
+        var changedTarget = Directory.CreateDirectory(Path.Combine(fixture, "changed-target")).FullName;
+        var changedPlan = Win32MigrationPlan.Create(registration, app.Key, "", changedTarget, CancellationToken.None);
+        var changedDuringSwitch = new Win32Migration(journal, fixture, path => { }, () =>
+            File.WriteAllText(Path.Combine(changedPlan.Destination, "app.dat"), "changed after copying"));
+        Expect<IOException>(() => changedDuringSwitch.Execute(changedPlan, apps, CancellationToken.None, null),
+            "A changed target must not become the active installation.");
+        Require(File.ReadAllText(payload) == "approved test data" && !File.GetAttributes(original).HasFlag(FileAttributes.ReparsePoint),
+            "A changed target must restore the original source directory.");
+
+        var cancelledTarget = Directory.CreateDirectory(Path.Combine(fixture, "cancel-target")).FullName;
+        var cancelledPlan = Win32MigrationPlan.Create(registration, app.Key, "", cancelledTarget, CancellationToken.None);
+        Expect<OperationCanceledException>(() => migration.Execute(cancelledPlan, apps, new CancellationToken(true), null),
+            "Cancellation before cutover must leave the installation alone.");
+        Require(!Directory.Exists(cancelledPlan.Destination), "An already cancelled migration must not publish a target.");
+        var blocked = new Win32Migration(journal, fixture, path => { throw new IOException("fixture software in use"); });
+        Expect<IOException>(() => blocked.Execute(cancelledPlan, apps, CancellationToken.None, null), "Running software must prevent cutover.");
+        Require(!Directory.Exists(cancelledPlan.Destination), "An occupied installation must not be published.");
+        Console.WriteLine("PASS: actual Win32 migration of fixture files, persisted rollback, post-rename failure recovery, and cancellation.");
     }
 
     private static void GeneralPartitionChecks()

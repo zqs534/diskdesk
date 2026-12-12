@@ -1,0 +1,306 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Threading;
+
+namespace DiskDesk
+{
+    [DataContract]
+    internal sealed class Win32MigrationReceipt
+    {
+        [DataMember] public Guid Id { get; private set; }
+        [DataMember] public string AppKey { get; private set; }
+        [DataMember] public string Name { get; private set; }
+        [DataMember] public string Source { get; private set; }
+        [DataMember] public string Destination { get; private set; }
+        [DataMember] internal string SourceKey { get; private set; }
+        [DataMember] internal string DestinationKey { get; private set; }
+        [DataMember] internal string LinkKey { get; private set; }
+        public string Backup { get { return WorkPath(Source, Id, "-backup"); } }
+        internal string ParkedLink { get { return WorkPath(Source, Id, "-link"); } }
+
+        public Win32MigrationReceipt(Guid id, Win32MigrationPlan plan, string destinationKey, string linkKey)
+        {
+            Id = id;
+            AppKey = plan.AppKey;
+            Name = plan.AppName;
+            Source = plan.Source;
+            Destination = plan.Destination;
+            SourceKey = plan.SourceKey;
+            DestinationKey = destinationKey;
+            LinkKey = linkKey;
+        }
+
+        internal static string WorkPath(string source, Guid id, string suffix)
+        {
+            return Path.Combine(Path.GetDirectoryName(source), ".DiskDesk-" + id.ToString("N") + suffix);
+        }
+
+        public override string ToString() { return Name + " · " + Source; }
+    }
+
+    internal sealed class Win32Migration
+    {
+        private readonly string journal, sourceScope;
+        private readonly Action<string> requireClosed;
+        private readonly Action beforeLink;
+
+        public Win32Migration(string journal, string sourceScope, Action<string> requireClosed = null, Action beforeLink = null)
+        {
+            this.journal = journal;
+            this.sourceScope = sourceScope;
+            this.requireClosed = requireClosed ?? RequireClosedApp;
+            this.beforeLink = beforeLink;
+        }
+
+        public string ExecutionBlock(Win32MigrationPlan plan)
+        {
+            if (plan.Block != null) return plan.Block;
+            if (plan.UsesManualPath || !IsCurrentUser(plan.AppKey))
+                return "实际迁移仅支持具有明确安装路径的当前用户软件。";
+            if (!InSourceScope(plan.Source))
+                return "实际迁移需要软件位于当前用户的本地应用数据目录中。";
+            return null;
+        }
+
+        public Win32MigrationReceipt Execute(Win32MigrationPlan plan, Func<CancellationToken, IReadOnlyList<InstalledApp>> apps,
+            CancellationToken token, Action<string> progress)
+        {
+            token.ThrowIfCancellationRequested();
+            var blocked = ExecutionBlock(plan);
+            if (blocked != null) throw new IOException(blocked);
+            RequireNtfs(plan.Source);
+            RequireNtfs(plan.Destination);
+            using (LockJournal())
+            {
+                var parent = Path.GetDirectoryName(plan.Source);
+                RequirePrivateDirectory(parent);
+                RequirePrivateDirectory(plan.Source);
+                RequirePrivateDirectory(Path.GetDirectoryName(plan.Destination));
+                requireClosed(plan.Source);
+                plan.Verify(apps(token), token);
+                PortableCopy.Execute(plan.CopyLayout, token, progress);
+                var destinationKey = CopyObject.ReadPath(plan.Destination, true).Key;
+                RequirePrivateDirectory(plan.Destination);
+                plan.VerifyTree(plan.Destination, false, token);
+                plan.VerifyTree(plan.Source, true, token);
+                plan.CheckRoots();
+                plan.VerifyRegistration(apps(token));
+                requireClosed(plan.Source);
+                requireClosed(plan.Destination);
+
+                var id = Guid.NewGuid();
+                var parked = Win32MigrationReceipt.WorkPath(plan.Source, id, "-link");
+                MigrationJunction.Create(parked, plan.Destination);
+                var linkKey = CopyObject.ReadJunctionKey(parked, plan.Destination);
+                var receipt = new Win32MigrationReceipt(id, plan, destinationKey, linkKey);
+                Save(receipt);
+                token.ThrowIfCancellationRequested();
+                if (progress != null) progress("正在切换安装路径…");
+                try
+                {
+                    CheckDestination(receipt);
+                    CopyObject.RenameOwnedDirectory(receipt.Source, receipt.Backup, receipt.SourceKey);
+                    if (beforeLink != null) beforeLink();
+                    plan.VerifyTree(receipt.Backup, true, CancellationToken.None);
+                    plan.VerifyTree(receipt.Destination, false, CancellationToken.None);
+                    CheckDestination(receipt);
+                    CopyObject.RenameOwnedDirectory(receipt.ParkedLink, receipt.Source, receipt.LinkKey, receipt.Destination);
+                    if (CopyObject.ReadJunctionKey(receipt.Source, receipt.Destination) != receipt.LinkKey)
+                        throw new IOException("切换后的安装路径无法复核。");
+                    CheckDestination(receipt);
+                    return receipt;
+                }
+                catch (Exception error)
+                {
+                    try { Restore(receipt); }
+                    catch (Exception restoreError)
+                    {
+                        throw new IOException("自动回滚受阻。请保留恢复记录及原目录副本 " + receipt.Backup + "。"
+                            + restoreError.Message + " · " + error.Message, error);
+                    }
+                    throw new IOException("迁移失败，原安装路径已恢复。目标副本保留在 " + receipt.Destination + "。 " + error.Message, error);
+                }
+            }
+        }
+
+        public IReadOnlyList<Win32MigrationReceipt> List()
+        {
+            if (!Directory.Exists(journal)) return new Win32MigrationReceipt[0];
+            CopyObject.ReadPath(journal, true);
+            var results = new List<Win32MigrationReceipt>();
+            foreach (var file in Directory.EnumerateFiles(journal, "*.json"))
+            {
+                Guid id;
+                if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(file), "N", out id)) continue;
+                try
+                {
+                    var receipt = Read(id);
+                    if (Exists(receipt.Backup)) results.Add(receipt);
+                }
+                catch (SerializationException) { }
+                catch (IOException) { }
+                catch (System.Xml.XmlException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            return results;
+        }
+
+        public void Rollback(Win32MigrationReceipt receipt, Func<CancellationToken, IReadOnlyList<InstalledApp>> apps, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            using (LockJournal())
+            {
+                var saved = Read(receipt.Id);
+                var current = apps(token).Where(app => String.Equals(app.Key, saved.AppKey, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+                if (current.Length != 1 || !SamePath(Win32MigrationPlan.Normalize(current[0].Location), saved.Source))
+                    throw new IOException("当前安装登记与回滚记录不一致。原始副本和目标副本已保留。");
+                RequirePrivateDirectory(Path.GetDirectoryName(saved.Source));
+                requireClosed(saved.Source);
+                requireClosed(saved.Destination);
+                token.ThrowIfCancellationRequested();
+                Restore(saved);
+            }
+        }
+
+        private static void Restore(Win32MigrationReceipt receipt)
+        {
+            if (!Exists(receipt.Backup))
+            {
+                if (Exists(receipt.Source) && CopyObject.ReadPath(receipt.Source, true).Key == receipt.SourceKey) return;
+                throw new IOException("找不到原安装目录的回滚副本。");
+            }
+            if (CopyObject.ReadPath(receipt.Backup, true).Key != receipt.SourceKey)
+                throw new IOException("原目录副本身份已改变。");
+            bool removedLink = false;
+            if (Exists(receipt.Source))
+            {
+                CopyObject.RenameOwnedDirectory(receipt.Source, receipt.ParkedLink, receipt.LinkKey, receipt.Destination);
+                removedLink = true;
+            }
+            try { CopyObject.RenameOwnedDirectory(receipt.Backup, receipt.Source, receipt.SourceKey); }
+            catch (IOException)
+            {
+                if (removedLink && !Exists(receipt.Source))
+                {
+                    try
+                    {
+                        CheckDestination(receipt);
+                        CopyObject.RenameOwnedDirectory(receipt.ParkedLink, receipt.Source, receipt.LinkKey, receipt.Destination);
+                    }
+                    catch (IOException) { }
+                }
+                throw;
+            }
+        }
+
+        private static void CheckDestination(Win32MigrationReceipt receipt)
+        {
+            if (CopyObject.ReadPath(receipt.Destination, true).Key != receipt.DestinationKey)
+                throw new IOException("迁移目标身份已改变。");
+        }
+
+        private FileStream LockJournal()
+        {
+            Directory.CreateDirectory(journal);
+            CopyObject.ReadPath(journal, true);
+            var path = Path.Combine(journal, "migration.lock");
+            if (Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("迁移记录锁路径不安全。");
+            return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+
+        private void Save(Win32MigrationReceipt receipt)
+        {
+            using (var file = new FileStream(RecordPath(receipt.Id), FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                new DataContractJsonSerializer(typeof(Win32MigrationReceipt)).WriteObject(file, receipt);
+                file.Flush(true);
+            }
+        }
+
+        private Win32MigrationReceipt Read(Guid id)
+        {
+            var record = RecordPath(id);
+            if ((File.GetAttributes(record) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("迁移记录路径不安全。");
+            using (var file = File.OpenRead(record))
+            {
+                if (file.Length > 65536) throw new IOException("迁移记录无效。");
+                var receipt = (Win32MigrationReceipt)new DataContractJsonSerializer(typeof(Win32MigrationReceipt)).ReadObject(file);
+                if (receipt == null || receipt.Id != id || !IsCurrentUser(receipt.AppKey) || !InSourceScope(receipt.Source)
+                    || !SamePath(Win32MigrationPlan.Normalize(receipt.Source), receipt.Source)
+                    || String.IsNullOrEmpty(receipt.Destination) || !SamePath(Win32MigrationPlan.Normalize(receipt.Destination), receipt.Destination)
+                    || !ValidKey(receipt.SourceKey) || !ValidKey(receipt.DestinationKey) || !ValidKey(receipt.LinkKey))
+                    throw new IOException("迁移记录无效。");
+                return receipt;
+            }
+        }
+
+        private string RecordPath(Guid id) { return Path.Combine(journal, id.ToString("N") + ".json"); }
+        private bool InSourceScope(string source)
+        {
+            return !String.IsNullOrWhiteSpace(sourceScope) && !String.IsNullOrWhiteSpace(source) &&
+                !SamePath(sourceScope, source) && PortableCopy.Within(sourceScope, source) &&
+                !PortableCopy.Within(journal, source) && !PortableCopy.Within(source, journal);
+        }
+
+        private static bool IsCurrentUser(string key) { return key != null && key.StartsWith("CurrentUser|", StringComparison.OrdinalIgnoreCase); }
+        private static bool ValidKey(string key) { return key != null && key.Length == 48 && key.All(Uri.IsHexDigit); }
+        private static bool SamePath(string left, string right) { return String.Equals(left, right, StringComparison.OrdinalIgnoreCase); }
+
+        private static bool Exists(string path)
+        {
+            try { File.GetAttributes(path); return true; }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+        }
+
+        private static void RequireNtfs(string path)
+        {
+            var drive = new DriveInfo(Path.GetPathRoot(path));
+            if (drive.DriveType != DriveType.Fixed || !drive.DriveFormat.Equals("NTFS", StringComparison.OrdinalIgnoreCase))
+                throw new IOException("实际迁移要求源盘和目标盘均为本机 NTFS 固定卷。");
+        }
+
+        private static void RequirePrivateDirectory(string path)
+        {
+            CopyObject.ReadPath(path, true);
+            var security = Directory.GetAccessControl(path, AccessControlSections.Owner | AccessControlSections.Access);
+            using (var user = WindowsIdentity.GetCurrent())
+            {
+                var allowed = new[] { user.User, new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                    new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null) };
+                var owner = (SecurityIdentifier)security.GetOwner(typeof(SecurityIdentifier));
+                var rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>();
+                const FileSystemRights change = FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
+                    FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
+                if (!allowed.Contains(owner) || rules.Any(rule => rule.AccessControlType == AccessControlType.Allow &&
+                    (rule.FileSystemRights & change) != 0 && !allowed.Contains((SecurityIdentifier)rule.IdentityReference) &&
+                    !((SecurityIdentifier)rule.IdentityReference).IsWellKnown(WellKnownSidType.CreatorOwnerSid)))
+                    throw new IOException("目录具有共享写入权限。请选择当前用户专用目录：" + path);
+            }
+        }
+
+        private static void RequireClosedApp(string folder)
+        {
+            foreach (var process in Process.GetProcesses())
+                using (process)
+                {
+                    string image;
+                    try { image = process.MainModule == null ? null : process.MainModule.FileName; }
+                    catch (Win32Exception) { continue; }
+                    catch (InvalidOperationException) { continue; }
+                    if (image != null && PortableCopy.Within(folder, image))
+                        throw new IOException("请先关闭该软件及其后台进程：" + process.ProcessName);
+                }
+        }
+    }
+}

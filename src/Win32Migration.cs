@@ -20,6 +20,10 @@ namespace DiskDesk
         public long Available { get { return layout.Available; } }
         public string Block { get { return layout.Block; } }
         public bool UsesManualPath { get { return String.IsNullOrWhiteSpace(registeredPath); } }
+        internal string AppKey { get { return appKey; } }
+        internal string AppName { get { return appName; } }
+        internal CopyPlan CopyLayout { get { return layout; } }
+        internal string SourceKey { get { return sourceRoot.Key; } }
 
         private Win32MigrationPlan(InstalledApp app, CopyPlan plan, CancellationToken token)
         {
@@ -55,28 +59,38 @@ namespace DiskDesk
         {
             token.ThrowIfCancellationRequested();
             if (Block != null) throw new IOException(Block);
+            VerifyRegistration(apps);
+            CheckRoots();
+            var current = PortableCopy.Prepare(Source, layout.Parent, token);
+            if (current.Block != null) throw new IOException(current.Block);
+            VerifyTree(Source, true, token);
+            CheckRoots();
+            PortableCopy.ConfirmDestination(current);
+        }
+
+        internal void VerifyRegistration(IReadOnlyList<InstalledApp> apps)
+        {
             var app = FindApp(apps, appKey);
             if (app.Name != appName || app.Version != version || app.Publisher != publisher ||
                 !SamePath(app.Location ?? "", registeredPath))
                 throw new IOException("安装登记已变化，请重新读取软件并生成预览。");
             CheckSourceScope(apps, appKey, Source);
-            CheckRoots();
-            var current = PortableCopy.Prepare(Source, layout.Parent, token);
-            if (current.Block != null) throw new IOException(current.Block);
-            var fresh = PortableCopy.ReadSourceStamps(current, token);
+        }
+
+        internal void VerifyTree(string root, bool sameFiles, CancellationToken token)
+        {
+            var fresh = PortableCopy.ReadTreeStamps(root, token);
             if (entries.Count != fresh.Count) throw new IOException("文件或目录清单已变化，请重新生成预览。");
             foreach (var saved in entries)
             {
                 token.ThrowIfCancellationRequested();
                 PortableCopy.ReadStamp now;
-                if (!fresh.TryGetValue(saved.Key, out now) || !saved.Value.Matches(now))
+                if (!fresh.TryGetValue(saved.Key, out now) || !(sameFiles ? saved.Value.Matches(now) : saved.Value.SameContent(now)))
                     throw new IOException("安装目录内容已变化，请重新生成预览：" + saved.Key);
             }
-            CheckRoots();
-            PortableCopy.ConfirmDestination(current);
         }
 
-        private void CheckRoots()
+        internal void CheckRoots()
         {
             if (!sourceRoot.SameObject(CopyObject.ReadPath(Source, true)) ||
                 !targetParent.SameObject(CopyObject.ReadPath(layout.Parent, true)))

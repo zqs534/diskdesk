@@ -32,9 +32,9 @@ internal static class CleanupUiHost
                 token.ThrowIfCancellationRequested();
                 return new[]
                 {
-                    new InstalledApp { Key = "win32", Name = "测试 Win32 软件", Version = "1.0", Location = Path.Combine(root, "Win32 Installed") }
+                    new InstalledApp { Key = "CurrentUser|win32-test", Name = "测试 Win32 软件", Version = "1.0", Location = Path.Combine(root, "Win32 Installed") }
                 };
-            });
+            }, new Win32Migration(Path.Combine(root, "data", "win32-migrations"), root, path => { }));
             app.Run(window);
         }
     }

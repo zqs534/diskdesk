@@ -21,6 +21,8 @@ namespace DiskDesk
         private uint attributes;
         private uint links;
 
+        public string Key { get { return identity.Volume.ToString("X16") + identity.High.ToString("X16") + identity.Low.ToString("X16"); } }
+
         public bool SameObject(CopyObject other)
         {
             return identity.Volume == other.identity.Volume && identity.Low == other.identity.Low && identity.High == other.identity.High;
@@ -34,9 +36,15 @@ namespace DiskDesk
 
         public static bool ReadHandle(SafeFileHandle handle, bool directory, out CopyObject result)
         {
+            return ReadHandle(handle, directory, false, out result);
+        }
+
+        private static bool ReadHandle(SafeFileHandle handle, bool directory, bool junction, out CopyObject result)
+        {
             result = default(CopyObject);
             ByHandle info;
-            if (handle.IsInvalid || !GetFileInformationByHandle(handle, out info) || (info.Attributes & NotPlain) != 0
+            if (handle.IsInvalid || !GetFileInformationByHandle(handle, out info) ||
+                (info.Attributes & NotPlain) != (junction ? (uint)FileAttributes.ReparsePoint : 0)
                 || ((info.Attributes & (uint)FileAttributes.Directory) != 0) != directory) return false;
             Identity id;
             if (!GetFileInformationByHandleEx(handle, 18, out id, Marshal.SizeOf(typeof(Identity))))
@@ -68,6 +76,49 @@ namespace DiskDesk
             CopyObject stamp;
             if (ReadHandle(stream.SafeFileHandle, false, out stamp) && HasPath(stream.SafeFileHandle, path)) return stamp;
             throw new IOException("无法核对临时复制文件：" + path);
+        }
+
+        public static string ReadJunctionKey(string path, string target)
+        {
+            using (var handle = Open(path, ReadAttributes, 7))
+                return ReadOwnedDirectory(handle, path, target).Key;
+        }
+
+        internal static bool IsPlainDirectoryAt(SafeFileHandle handle, string path)
+        {
+            CopyObject identity;
+            return ReadHandle(handle, true, out identity) && HasPath(handle, path);
+        }
+
+        public static void RenameOwnedDirectory(string source, string destination, string key, string junctionTarget = null)
+        {
+            var parent = Path.GetDirectoryName(source);
+            if (!String.Equals(parent, Path.GetDirectoryName(destination), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("只能在同一父目录内切换迁移对象。");
+            using (var parentHandle = Open(parent, ReadAttributes, 3))
+            using (var handle = Open(source, ReadAttributes | DeleteAccess, 3))
+            {
+                ReadOwnedDirectory(parentHandle, parent, null);
+                if (ReadOwnedDirectory(handle, source, junctionTarget).Key != key)
+                    throw new IOException("待切换的目录身份已改变：" + source);
+                var name = Encoding.Unicode.GetBytes(@"\\?\" + destination);
+                int lengthOffset = 2 * IntPtr.Size;
+                int nameOffset = lengthOffset + sizeof(uint);
+                var info = new byte[nameOffset + name.Length];
+                Buffer.BlockCopy(BitConverter.GetBytes(name.Length), 0, info, lengthOffset, sizeof(uint));
+                Buffer.BlockCopy(name, 0, info, nameOffset, name.Length);
+                if (!RenameByHandle(handle, 3, info, (uint)info.Length))
+                    throw new IOException("无法切换目录 " + source + " · " + new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()).Message);
+            }
+        }
+
+        private static CopyObject ReadOwnedDirectory(SafeFileHandle handle, string path, string junctionTarget)
+        {
+            CopyObject info;
+            if (!ReadHandle(handle, true, junctionTarget != null, out info) || !HasPath(handle, path) ||
+                (junctionTarget != null && !MigrationJunction.PointsTo(handle, junctionTarget)))
+                throw new IOException("无法核对迁移目录：" + path);
+            return info;
         }
 
         public static bool RemoveOwned(string path, bool directory, CopyObject createdObject, CopyObject? revision)
@@ -141,5 +192,7 @@ namespace DiskDesk
         private static extern bool SetDisposition(SafeFileHandle file, int kind, ref byte flags, uint size);
         [DllImport("kernel32.dll", EntryPoint = "SetFileInformationByHandle")]
         private static extern bool SetDispositionEx(SafeFileHandle file, int kind, ref uint flags, uint size);
+        [DllImport("kernel32.dll", EntryPoint = "SetFileInformationByHandle", SetLastError = true)]
+        private static extern bool RenameByHandle(SafeFileHandle file, int kind, byte[] info, uint size);
     }
 }

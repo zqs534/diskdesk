@@ -107,16 +107,32 @@ namespace DiskDesk
                 if (digest == null) return other.digest == null && identity.SameObject(other.identity);
                 return other.digest != null && identity.SameRevision(other.identity) && digest.SequenceEqual(other.digest);
             }
+
+            public bool SameContent(ReadStamp other)
+            {
+                if (digest == null) return other.digest == null;
+                return other.digest != null && digest.SequenceEqual(other.digest);
+            }
         }
 
         internal static Dictionary<string, ReadStamp> ReadSourceStamps(CopyPlan plan, CancellationToken token)
         {
+            return ReadStamps(plan.Source, plan.Entries, token);
+        }
+
+        internal static Dictionary<string, ReadStamp> ReadTreeStamps(string folder, CancellationToken token)
+        {
+            return ReadStamps(folder, ReadTree(folder, token), token);
+        }
+
+        private static Dictionary<string, ReadStamp> ReadStamps(string root, List<CopyEntry> entries, CancellationToken token)
+        {
             var stamps = new Dictionary<string, ReadStamp>(StringComparer.Ordinal);
             var bytes = new byte[ChunkSize];
-            foreach (var entry in plan.Entries)
+            foreach (var entry in entries)
             {
                 token.ThrowIfCancellationRequested();
-                var path = Path.Combine(plan.Source, entry.Relative);
+                var path = Path.Combine(root, entry.Relative);
                 if (entry.IsFolder)
                 {
                     stamps.Add(entry.Relative, new ReadStamp(CopyObject.ReadPath(path, true), null));
@@ -135,7 +151,7 @@ namespace DiskDesk
                     stamps.Add(entry.Relative, new ReadStamp(before, digest));
                 }
             }
-            ConfirmSource(plan, token);
+            ConfirmSource(root, entries, token);
             return stamps;
         }
 
@@ -200,9 +216,14 @@ namespace DiskDesk
 
         private static void ConfirmSource(CopyPlan plan, CancellationToken token)
         {
-            var latest = ReadTree(plan.Source, token).ToDictionary(entry => entry.Relative, StringComparer.Ordinal);
-            if (latest.Count != plan.Entries.Count) throw new IOException("源目录已发生变化，请重新检查。");
-            foreach (var entry in plan.Entries)
+            ConfirmSource(plan.Source, plan.Entries, token);
+        }
+
+        private static void ConfirmSource(string root, List<CopyEntry> entries, CancellationToken token)
+        {
+            var latest = ReadTree(root, token).ToDictionary(entry => entry.Relative, StringComparer.Ordinal);
+            if (latest.Count != entries.Count) throw new IOException("源目录已发生变化，请重新检查。");
+            foreach (var entry in entries)
             {
                 token.ThrowIfCancellationRequested();
                 CopyEntry actual;

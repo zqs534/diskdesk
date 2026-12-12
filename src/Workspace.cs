@@ -44,7 +44,7 @@ namespace DiskDesk
         private readonly UiComponents ui;
 
         public Workspace(Window window, string snapshots, DiskScanner scanner, Func<string, CleanupEngine> cleanupForDrive = null,
-            Func<CancellationToken, IReadOnlyList<InstalledApp>> readWin32Apps = null)
+            Func<CancellationToken, IReadOnlyList<InstalledApp>> readWin32Apps = null, Win32Migration win32Migration = null)
         {
             this.window = window;
             ui = new UiComponents(window);
@@ -52,6 +52,8 @@ namespace DiskDesk
             this.cleanupForDrive = cleanupForDrive ?? (root => CleanupEngine.ForDrive(scanner, root));
             cleanupEngine = this.cleanupForDrive(scanDrive);
             this.readWin32Apps = readWin32Apps ?? (token => Inventory.ReadApps(token));
+            var localApps = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            this.win32Migration = win32Migration ?? new Win32Migration(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(snapshots), "win32-migrations"), localApps);
             store = new SnapshotStore(snapshots);
             content = (StackPanel)window.FindName("Content");
             navigation = (StackPanel)window.FindName("Navigation");
@@ -59,7 +61,7 @@ namespace DiskDesk
             breadcrumb = (TextBlock)window.FindName("Breadcrumb");
             window.Closing += CancelCopyBeforeClosing;
             window.Closing += CancelCleanupBeforeClosing;
-            window.Closing += (sender, args) => { if (nativeApplying) args.Cancel = true; };
+            window.Closing += (sender, args) => { if (nativeApplying || win32Applying) args.Cancel = true; };
             window.Closed += (sender, args) =>
             {
                 closed = true;
@@ -103,7 +105,7 @@ namespace DiskDesk
 
         private void Show(string target, string resultTab = null)
         {
-            if (cleaning || nativeApplying) return;
+            if (cleaning || nativeApplying || win32Applying) return;
             if (page == "清理预览" && target != page)
             {
                 if (cleanupOperation != null) cleanupOperation.Cancel();
@@ -145,7 +147,7 @@ namespace DiskDesk
 
         private void Nav(string label, string glyph, Action action, bool active)
         {
-            var button = ui.Button(label, action, "Nav", available: !cleaning && !nativeApplying);
+            var button = ui.Button(label, action, "Nav", available: !cleaning && !nativeApplying && !win32Applying);
             AutomationProperties.SetName(button, label);
             if (active) AutomationProperties.SetItemStatus(button, "当前页面");
             var row = new DockPanel();

@@ -1,4 +1,4 @@
-﻿param([Parameter(Mandatory=$true)][string]$Program, [switch]$Expansion, [switch]$CleanupFixture, [switch]$PartitionPreview, [switch]$CacheFixture, [switch]$CachePreview, [switch]$DryRunFixture, [switch]$NativePreview, [switch]$Win32PreviewFixture, [switch]$GeneralPartitionPreview, [switch]$ScanTargetFixture, [switch]$ElevationPreview)
+﻿param([Parameter(Mandatory=$true)][string]$Program, [switch]$Expansion, [switch]$CleanupFixture, [switch]$PartitionPreview, [switch]$CacheFixture, [switch]$CachePreview, [switch]$DryRunFixture, [switch]$NativePreview, [switch]$Win32PreviewFixture, [switch]$GeneralPartitionPreview, [switch]$ScanTargetFixture, [switch]$ElevationPreview, [switch]$Win32ExecutionFixture)
 
 $ErrorActionPreference = 'Stop'
 $configuredSystemDrive = ([string]$env:SystemDrive).Trim()
@@ -93,6 +93,29 @@ function Read-Partitions {
     Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_Partition
 }
 
+function Get-OwnedDialog([string]$Title) {
+    if (-not ('DiskDeskTestWindow' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class DiskDeskTestWindow {
+    [DllImport("user32.dll", EntryPoint = "FindWindowW", CharSet = CharSet.Unicode)]
+    public static extern IntPtr Find(IntPtr windowClass, string title);
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+}
+'@
+    }
+    Wait-Until {
+        $ownedHandle = [DiskDeskTestWindow]::Find([IntPtr]::Zero, $Title)
+        [uint32]$ownerId = 0
+        if ($ownedHandle -ne [IntPtr]::Zero) {
+            $null = [DiskDeskTestWindow]::GetWindowThreadProcessId($ownedHandle, [ref]$ownerId)
+            if ($ownerId -eq $process.Id) { [System.Windows.Automation.AutomationElement]::FromHandle($ownedHandle) }
+        }
+    } $Title
+}
+
 function Read-PagingVolumes {
     Get-CimInstance -ClassName Win32_PageFileUsage | ForEach-Object { [IO.Path]::GetPathRoot($_.Name).TrimEnd('\') } | Select-Object -Unique
 }
@@ -114,26 +137,9 @@ try {
     $handle = Wait-Until { $process.Refresh(); if ($process.MainWindowHandle -ne [IntPtr]::Zero) { $process.MainWindowHandle } } 'window'
     $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
     if ($ElevationPreview) {
-        Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class DiskDeskTestWindow {
-    [DllImport("user32.dll", EntryPoint = "FindWindowW", CharSet = CharSet.Unicode)]
-    public static extern IntPtr Find(IntPtr windowClass, string title);
-    [DllImport("user32.dll")]
-    public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
-}
-'@
         Invoke-Control '磁盘分区'
         Invoke-Control '以管理员身份启动'
-        $dialog = Wait-Until {
-            $ownedHandle = [DiskDeskTestWindow]::Find([IntPtr]::Zero, '请求管理员权限')
-            [uint32]$ownerId = 0
-            if ($ownedHandle -ne [IntPtr]::Zero) {
-                $null = [DiskDeskTestWindow]::GetWindowThreadProcessId($ownedHandle, [ref]$ownerId)
-                if ($ownerId -eq $process.Id) { [System.Windows.Automation.AutomationElement]::FromHandle($ownedHandle) }
-            }
-        } 'pre-UAC confirmation'
+        $dialog = Get-OwnedDialog '请求管理员权限'
         $owner = $window
         $window = $dialog
         $field = Wait-Until {
@@ -188,7 +194,16 @@ public static class DiskDeskTestWindow {
         Write-Output 'PASS: general partition controls appear independently of the transfer preview.'
         return
     }
-    if ($Win32PreviewFixture) {
+    if ($Win32PreviewFixture -or $Win32ExecutionFixture) {
+        if ($Win32ExecutionFixture) {
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+            $security = [Security.AccessControl.DirectorySecurity]::new()
+            $security.SetAccessRuleProtection($true, $false)
+            $security.SetOwner($sid)
+            $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+            $security.AddAccessRule($rule)
+            Set-Acl -LiteralPath $root -AclObject $security
+        }
         $source = Join-Path $root 'Win32 Installed'
         $target = Join-Path $root 'Win32 Destination'
         New-Item -ItemType Directory -Path $source,$target | Out-Null
@@ -205,9 +220,31 @@ public static class DiskDeskTestWindow {
         if ((Get-Content -LiteralPath $file -Raw) -ne 'test data only' -or @(Get-ChildItem $target -Force).Count) {
             throw 'Win32 validation modified the source or target fixture.'
         }
+        if ($Win32ExecutionFixture) {
+            Invoke-Control '执行 Win32 迁移'
+            $owner = $window
+            $window = Get-OwnedDialog '确认 Win32 迁移'
+            Invoke-Control '开始迁移'
+            $window = $owner
+            $null = Wait-Until { Find-Control '回滚 Win32 迁移' ([System.Windows.Automation.ControlType]::Button) } 'verified Win32 migration'
+            $destination = Join-Path $target 'Win32 Installed/fake-app.exe'
+            if (-not ((Get-Item -LiteralPath $source).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                (Get-Content -LiteralPath $destination -Raw) -ne 'test data only') { throw 'Execution did not switch the fixture installation path.' }
+            Invoke-Control '回滚 Win32 迁移'
+            $window = Get-OwnedDialog '确认 Win32 迁移回滚'
+            Invoke-Control '恢复原目录'
+            $window = $owner
+            $null = Wait-Until { Find-Control 'Win32 回滚完成。目标目录已保留。' } 'Win32 rollback'
+            if (((Get-Item -LiteralPath $source).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                (Get-Content -LiteralPath $file -Raw) -ne 'test data only' -or !(Test-Path -LiteralPath $destination)) {
+                throw 'Win32 rollback should restore the original directory and preserve the target copy.'
+            }
+            Write-Output 'PASS: Win32 WPF migration and rollback change only the isolated fixture installation.'
+            return
+        }
         [IO.File]::WriteAllText($file, 'fake data only')
         Invoke-Control '校验 Win32 预览'
-        $null = Wait-Until { Find-Control 'Win32 检查未通过 · 安装目录内容已变化，请重新生成预览：fake-app.exe' } 'Win32 modified-file rejection'
+        $null = Wait-Until { Find-Control 'Win32 操作未完成 · 安装目录内容已变化，请重新生成预览：fake-app.exe' } 'Win32 modified-file rejection'
         if (@(Get-ChildItem $target -Force).Count) { throw 'Win32 preview created a target.' }
         Write-Output 'PASS: Win32 UI lists fixture software, previews and verifies by reading only, and blocks changed content.'
         return
