@@ -12,6 +12,7 @@ namespace DiskDesk
         public int SkippedConflicts { get; set; }
         public int SkippedUnsafe { get; set; }
         public readonly List<string> ImportedItems = new List<string>();
+        public readonly List<string> ConflictItems = new List<string>();
         public readonly List<string> FailedItems = new List<string>();
         public readonly List<string> Details = new List<string>();
     }
@@ -138,6 +139,7 @@ namespace DiskDesk
             if (File.Exists(dstFile) || Directory.Exists(dstFile))
             {
                 result.SkippedConflicts++;
+                result.ConflictItems.Add(relativeLabel);
                 result.Details.Add("保留当前已有同名文件（未覆盖）：" + dstFile);
                 return;
             }

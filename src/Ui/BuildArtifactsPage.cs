@@ -24,9 +24,19 @@ namespace DiskDesk
         private bool artifactDryRunning;
         private bool artifactDeleting;
         private int artifactVisibleCount = 50;
+        private string artifactPreviewQuery = "";
+        private int artifactPreviewLimit = 50;
         private string artifactStatus = "";
         private bool artifactStatusDanger;
         private TextBlock artifactProgressView;
+
+        private void ResetArtifactPlanState()
+        {
+            artifactPlan = null;
+            artifactDryRun = null;
+            artifactPreviewQuery = "";
+            artifactPreviewLimit = 50;
+        }
 
         private sealed class StaleFilterChoice
         {
@@ -66,8 +76,7 @@ namespace DiskDesk
             {
                 if (artifactScan == null && artifactPlan == null && artifactDryRun == null && artifactOutcome == null) return;
                 artifactScan = null;
-                artifactPlan = null;
-                artifactDryRun = null;
+                ResetArtifactPlanState();
                 artifactOutcome = null;
                 artifactVisibleCount = 50;
                 artifactCategoryFilter = BuildArtifactCleaner.AllCategories;
@@ -96,8 +105,7 @@ namespace DiskDesk
                 artifactVisibleCount = 50;
                 artifactCategoryFilter = BuildArtifactCleaner.AllCategories;
                 ClearHiddenArtifactSelections();
-                artifactPlan = null;
-                artifactDryRun = null;
+                ResetArtifactPlanState();
                 Render();
             };
             var staleWrap = ui.WithLabel("陈旧项目筛选（依据真实源码扩展名与 .git 活跃度）", staleCombo);
@@ -153,9 +161,13 @@ namespace DiskDesk
 
             content.Children.Add(results);
             if (artifactOutcome != null) results.Children.Add(BuildArtifactOutcomeCard(artifactOutcome));
-            var preview = artifactDryRun == null ? null : BuildArtifactDryRunCard(artifactDryRun, artifactPlan);
+            Action syncArtifactButtons = null;
+            var preview = artifactDryRun == null ? null : BuildArtifactDryRunCard(artifactDryRun, artifactPlan, () =>
+            {
+                if (syncArtifactButtons != null) syncArtifactButtons();
+            });
             if (preview != null) results.Children.Add(preview);
-            if (artifactScan != null) results.Children.Add(BuildArtifactResultsCard(artifactScan, preview));
+            if (artifactScan != null) results.Children.Add(BuildArtifactResultsCard(artifactScan, preview, action => syncArtifactButtons = action));
         }
 
         private void OnKeepRustReleaseToggled(bool nextValue)
@@ -169,8 +181,7 @@ namespace DiskDesk
             }
             if (artifactPlan != null || artifactDryRun != null)
             {
-                artifactPlan = null;
-                artifactDryRun = null;
+                ResetArtifactPlanState();
                 artifactStatusDanger = false;
                 artifactStatus = "Rust release 保留设置已更改，请重新预演以核对预计释放空间并锁定文件清单。";
             }
@@ -225,8 +236,7 @@ namespace DiskDesk
         private void InvalidateArtifactPreview(Border preview)
         {
             if (artifactPlan == null && artifactDryRun == null) return;
-            artifactPlan = null;
-            artifactDryRun = null;
+            ResetArtifactPlanState();
             if (preview != null) preview.Visibility = Visibility.Collapsed;
             artifactStatusDanger = false;
             artifactStatus = "勾选已更改，请重新预演以核对并锁定当前选择的文件清单。";
@@ -235,7 +245,7 @@ namespace DiskDesk
             artifactProgressView.Visibility = Visibility.Visible;
         }
 
-        private Border BuildArtifactResultsCard(BuildArtifactScanResult scan, Border preview)
+        private Border BuildArtifactResultsCard(BuildArtifactScanResult scan, Border preview, Action<Action> registerSync)
         {
             var panel = new StackPanel();
             panel.Children.Add(ui.Text("可清理开发构建产物（按占用体积降序）", 17, ui.Ink, true));
@@ -271,8 +281,7 @@ namespace DiskDesk
                 artifactGroupView = true;
                 artifactVisibleCount = 50;
                 ClearHiddenArtifactSelections();
-                artifactPlan = null;
-                artifactDryRun = null;
+                ResetArtifactPlanState();
                 Render();
             }, primary: artifactGroupView, available: NativeIdle);
             groupedBtn.Padding = new Thickness(12, 5, 12, 5);
@@ -284,8 +293,7 @@ namespace DiskDesk
                 artifactGroupView = false;
                 artifactVisibleCount = 50;
                 ClearHiddenArtifactSelections();
-                artifactPlan = null;
-                artifactDryRun = null;
+                ResetArtifactPlanState();
                 Render();
             }, primary: !artifactGroupView, available: NativeIdle);
             flatBtn.Padding = new Thickness(12, 5, 12, 5);
@@ -303,8 +311,7 @@ namespace DiskDesk
                 artifactCategoryFilter = BuildArtifactCleaner.AllCategories;
                 artifactVisibleCount = 50;
                 ClearHiddenArtifactSelections();
-                artifactPlan = null;
-                artifactDryRun = null;
+                ResetArtifactPlanState();
                 Render();
             }, primary: allSelected, available: NativeIdle);
             allPillBtn.Margin = new Thickness(0, 0, 6, 6);
@@ -326,8 +333,7 @@ namespace DiskDesk
                     artifactCategoryFilter = catName;
                     artifactVisibleCount = 50;
                     ClearHiddenArtifactSelections();
-                    artifactPlan = null;
-                    artifactDryRun = null;
+                    ResetArtifactPlanState();
                     Render();
                 }, primary: active, available: NativeIdle);
                 btn.Margin = new Thickness(0, 0, 6, 6);
@@ -377,16 +383,29 @@ namespace DiskDesk
                     artifactDryRun.MatchesSelection(scan) && artifactPlan.KeepRustRelease == artifactKeepRustRelease;
                 if (!hasValidPlan && (artifactPlan != null || artifactDryRun != null))
                     InvalidateArtifactPreview(preview);
+                bool hasActiveFiles = artifactPlan != null && (artifactPlan.LockedFileCount == 0 || artifactPlan.ActiveLockedFileCount > 0);
                 var selectedItems = scan.Items.Where(item => item.Selected).ToList();
                 long selectedBytes = selectedItems.Sum(item => item.EffectiveBytes(artifactKeepRustRelease));
+                string exclusionNote = "";
+                if (hasValidPlan && artifactPlan != null)
+                {
+                    if (artifactPlan.LockedFileCount > 0 && artifactPlan.ActiveLockedFileCount == 0)
+                        exclusionNote = " · 已排除全部锁定文件（已禁用删除）";
+                    else if (artifactPlan.ExcludedLockedFileCount > 0)
+                        exclusionNote = " · 预演待删 " + artifactPlan.ActiveLockedFileCount.ToString("N0") +
+                            " 个文件（" + Units.Size(artifactPlan.ActiveLockedBytes) + "，已排除 " +
+                            artifactPlan.ExcludedLockedFileCount.ToString("N0") + " 个）";
+                }
                 selectedSummary.Text = (artifactGroupView
                     ? "项目视图命中 " + filteredGroups.Count + " 个项目（已展示前 " + shownCount + " 个项目 / " + visibleArtifacts.Count + " 项产物）"
                     : "列表视图命中 " + filteredFlat.Count + " 项（已展示前 " + shownCount + " 项）") +
                     " · 已勾选 " + selectedItems.Count + " 项 · 预计释放 " + Units.Size(selectedBytes) +
-                    (selectedItems.Count > 0 && !hasValidPlan ? " · 请先点击「仅预演」锁定文件清单" : "");
+                    (selectedItems.Count > 0 && !hasValidPlan ? " · 请先点击「仅预演」锁定文件清单" : "") +
+                    exclusionNote;
                 dryRunBtn.IsEnabled = NativeIdle && selectedItems.Count > 0;
-                deleteBtn.IsEnabled = NativeIdle && hasValidPlan;
+                deleteBtn.IsEnabled = NativeIdle && hasValidPlan && hasActiveFiles;
             };
+            if (registerSync != null) registerSync(refreshSummary);
 
             var refUtc = scan.CompletedAtUtc == default(DateTime) ? DateTime.UtcNow : scan.CompletedAtUtc;
             if (artifactGroupView)
@@ -584,7 +603,7 @@ namespace DiskDesk
             return box;
         }
 
-        private Border BuildArtifactDryRunCard(BuildArtifactDryRunResult dry, BuildArtifactPlan plan)
+        private Border BuildArtifactDryRunCard(BuildArtifactDryRunResult dry, BuildArtifactPlan plan, Action onExclusionChanged)
         {
             var body = new StackPanel();
             body.Children.Add(ui.Pill("只读演练结果", "BadgeInfo"));
@@ -598,16 +617,170 @@ namespace DiskDesk
             }
             if (plan != null && plan.LockedFileCount > 0)
             {
-                int extraCount;
-                var previewLines = plan.LockedFilePreviewLines(50, out extraCount);
-                ui.LabelIn(body, "待删锁定文件清单预览（按体积降序，共锁定 " + plan.LockedFileCount.ToString("N0") + " 个文件）：",
-                    12, ui.Ink, new Thickness(0, 8, 0, 4), true);
-                body.Children.Add(ui.List(previewLines, 180));
-                if (extraCount > 0)
+                var activeSummary = ui.Text("", 12, ui.Ink, true);
+                activeSummary.Margin = new Thickness(0, 10, 0, 4);
+                body.Children.Add(activeSummary);
+
+                var searchRow = new DockPanel { Margin = new Thickness(0, 2, 0, 4) };
+                var searchBox = new TextBox
                 {
-                    ui.LabelIn(body, "另有 " + extraCount.ToString("N0") + " 个已锁定文件（执行时均按句柄身份复核后删除）。",
-                        12, ui.Muted, new Thickness(0, 4, 0, 0));
-                }
+                    Text = artifactPreviewQuery ?? "",
+                    Padding = new Thickness(9, 5, 9, 5),
+                    MinHeight = 32,
+                    BorderBrush = ui.Line,
+                    VerticalContentAlignment = VerticalAlignment.Center,
+                    IsEnabled = NativeIdle
+                };
+                AutomationProperties.SetName(searchBox, "搜索已锁定待删文件");
+
+                var clearSearchBtn = ui.Button("清空搜索", () =>
+                {
+                    searchBox.Text = "";
+                    searchBox.Focus();
+                }, available: NativeIdle);
+                clearSearchBtn.Margin = new Thickness(8, 0, 0, 0);
+                clearSearchBtn.Padding = new Thickness(10, 4, 10, 4);
+                clearSearchBtn.MinHeight = 32;
+                DockPanel.SetDock(clearSearchBtn, Dock.Right);
+                searchRow.Children.Add(clearSearchBtn);
+                searchRow.Children.Add(searchBox);
+                body.Children.Add(searchRow);
+
+                var matchInfo = ui.Text("", 12, ui.Muted, true);
+                matchInfo.Margin = new Thickness(0, 0, 0, 4);
+                body.Children.Add(matchInfo);
+
+                var listHost = new StackPanel();
+                var listScroller = new ScrollViewer
+                {
+                    MaxHeight = 240,
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                    HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                    Content = listHost
+                };
+                var listBoxBorder = new Border
+                {
+                    BorderBrush = ui.Line,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(6, 4, 6, 4),
+                    Background = ui.Brush("NavigationSurface"),
+                    Child = listScroller
+                };
+                body.Children.Add(listBoxBorder);
+
+                Action rebuildList = null;
+                var moreBtn = ui.Button("显示更多 +100 条", () =>
+                {
+                    artifactPreviewLimit += 100;
+                    if (rebuildList != null) rebuildList();
+                }, available: NativeIdle);
+                moreBtn.Padding = new Thickness(12, 5, 12, 5);
+                moreBtn.MinHeight = 30;
+                var moreActions = ui.Actions();
+                moreActions.Margin = new Thickness(0, 6, 0, 0);
+                moreActions.Children.Add(moreBtn);
+                body.Children.Add(moreActions);
+
+                Action updateHeader = () =>
+                {
+                    int activeFiles = plan.ActiveLockedFileCount;
+                    long activeBytes = plan.ActiveLockedBytes;
+                    int excludedFiles = plan.ExcludedLockedFileCount;
+                    if (activeFiles == 0)
+                    {
+                        activeSummary.Foreground = ui.Brush("Danger");
+                        activeSummary.Text = "已锁定 " + plan.LockedFileCount.ToString("N0") +
+                            " 个文件，当前已全部排除保留（待删 0 个文件 / 0 B，已禁用删除按钮）。";
+                    }
+                    else
+                    {
+                        activeSummary.Foreground = ui.Ink;
+                        activeSummary.Text = "待删锁定文件清单（勾选 = 删除，取消勾选 = 排除保留）：共锁定 " +
+                            plan.LockedFileCount.ToString("N0") + " 个，当前待删 " + activeFiles.ToString("N0") +
+                            " 个（" + Units.Size(activeBytes) + "）" +
+                            (excludedFiles > 0 ? "，已排除保留 " + excludedFiles.ToString("N0") + " 个" : "");
+                    }
+                    if (onExclusionChanged != null) onExclusionChanged();
+                };
+
+                rebuildList = () =>
+                {
+                    int totalMatched;
+                    var matched = plan.SearchLockedFiles(artifactPreviewQuery, artifactPreviewLimit, out totalMatched);
+                    listHost.Children.Clear();
+                    if (matched.Count == 0)
+                    {
+                        listHost.Children.Add(ui.Text("未匹配到包含该关键字的已锁定文件。", 12, ui.Muted, true));
+                    }
+                    else
+                    {
+                        for (int i = 0; i < matched.Count; i++)
+                        {
+                            var itemFile = matched[i];
+                            var rowLabel = new TextBlock
+                            {
+                                Text = itemFile.SizeDisplay + "  ·  " + itemFile.RelativePath,
+                                Foreground = itemFile.Excluded ? ui.Muted : ui.Ink,
+                                TextWrapping = TextWrapping.NoWrap
+                            };
+                            var cb = new CheckBox
+                            {
+                                IsChecked = !itemFile.Excluded,
+                                IsEnabled = NativeIdle,
+                                Margin = new Thickness(2, 3, 2, 3),
+                                ToolTip = itemFile.Path,
+                                Content = rowLabel
+                            };
+                            cb.Checked += (sender, args) =>
+                            {
+                                itemFile.Excluded = false;
+                                rowLabel.Foreground = ui.Ink;
+                                updateHeader();
+                            };
+                            cb.Unchecked += (sender, args) =>
+                            {
+                                itemFile.Excluded = true;
+                                rowLabel.Foreground = ui.Muted;
+                                updateHeader();
+                            };
+                            listHost.Children.Add(cb);
+                        }
+                    }
+
+                    if (String.IsNullOrWhiteSpace(artifactPreviewQuery))
+                    {
+                        matchInfo.Text = "当前展示按体积降序前 " + matched.Count.ToString("N0") + " 条（共 " +
+                            totalMatched.ToString("N0") + " 个已锁定文件）。可通过上方搜索框过滤路径或小型脚本文件。";
+                    }
+                    else
+                    {
+                        matchInfo.Text = "关键字 “" + artifactPreviewQuery.Trim() + "” 命中 " + totalMatched.ToString("N0") +
+                            " 个文件，当前展示前 " + matched.Count.ToString("N0") + " 条。";
+                    }
+
+                    if (totalMatched > matched.Count)
+                    {
+                        int remainingFiles = totalMatched - matched.Count;
+                        int nextBatch = Math.Min(100, remainingFiles);
+                        moreBtn.Content = "显示更多 +" + nextBatch + " 条（剩余 " + remainingFiles.ToString("N0") + "）";
+                        moreActions.Visibility = Visibility.Visible;
+                    }
+                    else
+                    {
+                        moreActions.Visibility = Visibility.Collapsed;
+                    }
+                };
+
+                searchBox.TextChanged += (sender, args) =>
+                {
+                    artifactPreviewQuery = searchBox.Text ?? "";
+                    artifactPreviewLimit = 50;
+                    rebuildList();
+                };
+
+                updateHeader();
+                rebuildList();
             }
             return ui.Card(body);
         }
@@ -648,8 +821,7 @@ namespace DiskDesk
             var operation = new CancellationTokenSource();
             artifactOperation = operation;
             artifactScan = null;
-            artifactPlan = null;
-            artifactDryRun = null;
+            ResetArtifactPlanState();
             artifactOutcome = null;
             artifactVisibleCount = 50;
             artifactCategoryFilter = BuildArtifactCleaner.AllCategories;
@@ -725,8 +897,7 @@ namespace DiskDesk
             var operation = new CancellationTokenSource();
             artifactOperation = operation;
             artifactDryRunning = true;
-            artifactPlan = null;
-            artifactDryRun = null;
+            ResetArtifactPlanState();
             artifactStatusDanger = false;
             artifactStatus = "正在后台锁定待删文件清单并只读复核迁移保护、Git 索引与目录身份…";
             Render();
@@ -741,6 +912,7 @@ namespace DiskDesk
                 }, operation.Token);
                 operation.Token.ThrowIfCancellationRequested();
                 if (artifactOperation != operation) return;
+                ResetArtifactPlanState();
                 artifactPlan = preparedPlan;
                 artifactDryRun = result;
                 artifactStatusDanger = false;
@@ -751,8 +923,7 @@ namespace DiskDesk
             {
                 if (artifactOperation == operation)
                 {
-                    artifactPlan = null;
-                    artifactDryRun = null;
+                    ResetArtifactPlanState();
                     artifactStatusDanger = false;
                     artifactStatus = "只读演练已取消。";
                 }
@@ -761,8 +932,7 @@ namespace DiskDesk
             {
                 if (artifactOperation == operation)
                 {
-                    artifactPlan = null;
-                    artifactDryRun = null;
+                    ResetArtifactPlanState();
                     artifactStatusDanger = true;
                     artifactStatus = "只读演练失败：" + error.Message;
                 }
@@ -785,24 +955,33 @@ namespace DiskDesk
                 artifactDryRun.MatchesSelection(artifactScan) && plan.KeepRustRelease == artifactKeepRustRelease;
             if (!planValid)
             {
-                artifactPlan = null;
-                artifactDryRun = null;
+                ResetArtifactPlanState();
                 artifactStatusDanger = true;
                 artifactStatus = "请先点击「仅预演」锁定当前文件清单后再执行删除。";
                 Render();
                 return;
             }
+            if (plan.LockedFileCount > 0 && plan.ActiveLockedFileCount == 0)
+            {
+                artifactStatusDanger = true;
+                artifactStatus = "所有已锁定文件均已取消勾选（已排除保留），未执行任何删除。";
+                Render();
+                return;
+            }
 
+            int activeFiles = plan.ActiveLockedFileCount;
+            long activeBytes = plan.ActiveLockedBytes;
+            int excludedFiles = plan.ExcludedLockedFileCount;
             var summary = "工作区目录：" + artifactScan.Root +
-                "\n即将清理：" + plan.Items.Count + " 项开发构建/依赖产物" +
-                "\n已锁定文件：" + plan.LockedFileCount.ToString("N0") + " 个文件（总体积 " + Units.Size(plan.Bytes) + "）" +
+                "\n涉及产物目录：" + plan.Items.Count + " 项" +
+                "\n本次将删除：" + activeFiles.ToString("N0") + " 个已锁定文件（预计释放 " + Units.Size(activeBytes) + "）" +
+                (excludedFiles > 0 ? "\n已排除保留：" + excludedFiles.ToString("N0") + " 个文件及其所在目录将完好保留" : "") +
                 (plan.KeepRustRelease ? "\nRust 保护：已开启保留 target\\release 与交叉编译 release 产物" : "") +
-                "\n\n安全约束：本次将严格仅删除已预演锁定的 " + plan.LockedFileCount.ToString("N0") + " 个文件，绝不删除预演后新建的文件；项目源码、.git、.env 与 .ssh 目录及文件、内部重解析点/联接点（如 npm/pnpm link）与多硬链接文件均会自动跳过。";
-            if (!ui.ConfirmCommand("确认删除所选构建产物", "将永久移除预演已锁定的构建产物文件（不经过回收站），后续可通过包管理器或重新编译恢复。", summary, "确认安全删除"))
+                "\n\n安全约束：本次将严格仅删除上述未排除的 " + activeFiles.ToString("N0") + " 个已锁定文件，绝不删除已排除文件及预演后新建的文件；项目源码、.git、.env 与 .ssh 目录及文件、内部重解析点/联接点（如 npm/pnpm link）与多硬链接文件均会自动跳过。";
+            if (!ui.ConfirmCommand("确认删除所选构建产物", "将永久移除预演已锁定且未排除的构建产物文件（不经过回收站），后续可通过包管理器或重新编译恢复。", summary, "确认安全删除"))
                 return;
 
-            artifactPlan = null;
-            artifactDryRun = null;
+            ResetArtifactPlanState();
             var operation = new CancellationTokenSource();
             artifactOperation = operation;
             artifactDeleting = true;

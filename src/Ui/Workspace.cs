@@ -54,6 +54,7 @@ namespace DiskDesk
         private bool portableImporting;
         private string portableImportStatus = "";
         private bool portableImportDanger;
+        private IReadOnlyList<string> portableImportConflicts;
         private IReadOnlyList<string> portableImportFailures;
 
         public Workspace(Window window, string snapshots, DiskScanner scanner, Func<string, CleanupEngine> cleanupForDrive = null,
@@ -315,6 +316,14 @@ namespace DiskDesk
                 12, ui.Muted, new Thickness(0, 3, 0, 0));
             if (!String.IsNullOrEmpty(portableImportStatus))
                 ui.LabelIn(panel, portableImportStatus, 13, portableImportDanger ? ui.Brush("Danger") : ui.BlueInk, new Thickness(0, 8, 0, 0), true);
+            if (portableImportConflicts != null && portableImportConflicts.Count > 0)
+            {
+                int conflictTotal = portableImportConflicts.Count;
+                ui.LabelIn(panel, "同名冲突已跳过明细（共 " + conflictTotal + " 项" +
+                    (conflictTotal > 20 ? "，仅展示前 20 项" : "") + "）：",
+                    12, ui.Muted, new Thickness(0, 6, 0, 4));
+                panel.Children.Add(ui.List(portableImportConflicts.Take(20).ToList(), 120));
+            }
             if (portableImportFailures != null && portableImportFailures.Count > 0)
             {
                 ui.LabelIn(panel, "导入失败明细：", 12, ui.Muted, new Thickness(0, 6, 0, 4));
@@ -341,6 +350,7 @@ namespace DiskDesk
 
             portableImporting = true;
             portableImportDanger = false;
+            portableImportConflicts = null;
             portableImportFailures = null;
             portableImportStatus = "正在安全检查并导入便携版数据目录…";
             Render();
@@ -352,6 +362,9 @@ namespace DiskDesk
                 auditEntries = null;
                 win32Receipts = null;
                 devCacheReceipts = null;
+                portableImportConflicts = result.ConflictItems.Count > 0
+                    ? new List<string>(result.ConflictItems).AsReadOnly()
+                    : null;
                 if (result.FailedItems.Count > 0)
                 {
                     portableImportDanger = true;
@@ -369,6 +382,7 @@ namespace DiskDesk
             }
             catch (Exception error)
             {
+                portableImportConflicts = null;
                 portableImportFailures = null;
                 portableImportDanger = true;
                 portableImportStatus = "导入便携版数据失败：" + error.Message;

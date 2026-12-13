@@ -148,7 +148,10 @@ namespace DiskDesk
     internal sealed class LockedArtifactFile
     {
         public string Path;
+        public string RelativePath;
         public FileIdentity Identity;
+        public bool Excluded;
+        public string SizeDisplay { get { return Units.Size(Identity.Bytes); } }
     }
 
     internal sealed class LockedArtifactItem
@@ -166,6 +169,7 @@ namespace DiskDesk
     internal sealed class BuildArtifactPlan
     {
         private int consumed;
+        private readonly List<LockedArtifactFile> sortedLockedFiles;
         public readonly BuildArtifactScanResult Scan;
         public readonly IReadOnlyList<BuildArtifactEntry> Items;
         internal readonly IReadOnlyList<LockedArtifactItem> LockedItems;
@@ -173,21 +177,73 @@ namespace DiskDesk
         public readonly int LockedFileCount;
         public readonly long Bytes;
 
+        public int ActiveLockedFileCount
+        {
+            get
+            {
+                int count = 0;
+                for (int i = 0; i < sortedLockedFiles.Count; i++)
+                {
+                    if (!sortedLockedFiles[i].Excluded) count++;
+                }
+                return count;
+            }
+        }
+
+        public long ActiveLockedBytes
+        {
+            get
+            {
+                long total = 0;
+                for (int i = 0; i < sortedLockedFiles.Count; i++)
+                {
+                    if (!sortedLockedFiles[i].Excluded) total += sortedLockedFiles[i].Identity.Bytes;
+                }
+                return total;
+            }
+        }
+
+        public int ExcludedLockedFileCount
+        {
+            get { return LockedFileCount - ActiveLockedFileCount; }
+        }
+
         internal BuildArtifactPlan(BuildArtifactScanResult scan, List<LockedArtifactItem> lockedItems, bool keepRustRelease)
         {
             Scan = scan;
             KeepRustRelease = keepRustRelease;
             LockedItems = new List<LockedArtifactItem>(lockedItems).AsReadOnly();
             Items = lockedItems.Select(x => x.Entry).ToList().AsReadOnly();
+            var rootPrefix = (scan != null && !String.IsNullOrEmpty(scan.Root))
+                ? scan.Root.TrimEnd('\\') + "\\"
+                : null;
             long total = 0;
             int fileCount = 0;
             for (int i = 0; i < lockedItems.Count; i++)
+                fileCount += lockedItems[i].Files.Count;
+
+            sortedLockedFiles = new List<LockedArtifactFile>(fileCount);
+            for (int i = 0; i < lockedItems.Count; i++)
             {
                 var files = lockedItems[i].Files;
-                fileCount += files.Count;
                 for (int j = 0; j < files.Count; j++)
-                    total += files[j].Identity.Bytes;
+                {
+                    var f = files[j];
+                    f.RelativePath = (rootPrefix != null && f.Path != null && f.Path.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                        ? f.Path.Substring(rootPrefix.Length)
+                        : f.Path;
+                    sortedLockedFiles.Add(f);
+                    total += f.Identity.Bytes;
+                }
             }
+
+            sortedLockedFiles.Sort((a, b) =>
+            {
+                int byBytes = b.Identity.Bytes.CompareTo(a.Identity.Bytes);
+                if (byBytes != 0) return byBytes;
+                return String.Compare(a.Path, b.Path, StringComparison.OrdinalIgnoreCase);
+            });
+
             LockedFileCount = fileCount;
             Bytes = total;
         }
@@ -198,36 +254,37 @@ namespace DiskDesk
                 throw new InvalidOperationException("此构建产物清理计划仅限执行一次，请重新预览或扫描。");
         }
 
+        public IReadOnlyList<LockedArtifactFile> SearchLockedFiles(string query, int limit, out int totalMatched)
+        {
+            var trimmed = query == null ? "" : query.Trim();
+            bool hasQuery = !String.IsNullOrEmpty(trimmed);
+            var matched = new List<LockedArtifactFile>(limit > 0 ? Math.Min(limit, sortedLockedFiles.Count) : 0);
+            int total = 0;
+            for (int i = 0; i < sortedLockedFiles.Count; i++)
+            {
+                var f = sortedLockedFiles[i];
+                if (hasQuery)
+                {
+                    bool hitRel = f.RelativePath != null && f.RelativePath.IndexOf(trimmed, StringComparison.OrdinalIgnoreCase) >= 0;
+                    bool hitFull = !hitRel && f.Path != null && f.Path.IndexOf(trimmed, StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!hitRel && !hitFull) continue;
+                }
+                total++;
+                if (limit > 0 && matched.Count < limit)
+                    matched.Add(f);
+            }
+            totalMatched = total;
+            return matched.AsReadOnly();
+        }
+
         public IReadOnlyList<string> LockedFilePreviewLines(int maxItems, out int extraCount)
         {
-            var all = new List<LockedArtifactFile>(LockedFileCount);
-            for (int i = 0; i < LockedItems.Count; i++)
-            {
-                var files = LockedItems[i].Files;
-                for (int j = 0; j < files.Count; j++)
-                    all.Add(files[j]);
-            }
-            all.Sort((a, b) =>
-            {
-                int byBytes = b.Identity.Bytes.CompareTo(a.Identity.Bytes);
-                if (byBytes != 0) return byBytes;
-                return String.Compare(a.Path, b.Path, StringComparison.OrdinalIgnoreCase);
-            });
-
-            int take = maxItems > 0 ? Math.Min(maxItems, all.Count) : 0;
-            var rootPrefix = (Scan != null && !String.IsNullOrEmpty(Scan.Root))
-                ? Scan.Root.TrimEnd('\\') + "\\"
-                : null;
-            var lines = new List<string>(take);
-            for (int i = 0; i < take; i++)
-            {
-                var f = all[i];
-                var display = (rootPrefix != null && f.Path.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
-                    ? f.Path.Substring(rootPrefix.Length)
-                    : f.Path;
-                lines.Add(Units.Size(f.Identity.Bytes) + "  ·  " + display);
-            }
-            extraCount = Math.Max(0, LockedFileCount - lines.Count);
+            int totalMatched;
+            var hits = SearchLockedFiles(null, maxItems, out totalMatched);
+            var lines = new List<string>(hits.Count);
+            for (int i = 0; i < hits.Count; i++)
+                lines.Add(hits[i].SizeDisplay + "  ·  " + hits[i].RelativePath);
+            extraCount = Math.Max(0, totalMatched - lines.Count);
             return lines.AsReadOnly();
         }
     }
@@ -784,6 +841,13 @@ namespace DiskDesk
             plan.Consume();
 
             var outcome = new BuildArtifactDeleteOutcome { FreeBefore = ReadFreeSpace(plan.Scan.DriveRoot) };
+
+            if (plan.LockedFileCount > 0 && plan.ActiveLockedFileCount == 0)
+            {
+                AddDetail(outcome.Details, "所有已锁定文件均已被用户排除，未执行删除。");
+                outcome.FreeAfter = ReadFreeSpace(plan.Scan.DriveRoot);
+                return outcome;
+            }
 
             for (int i = 0; i < plan.LockedItems.Count; i++)
             {
@@ -1445,6 +1509,8 @@ namespace DiskDesk
             var rootPath = locked.Entry.Path.TrimEnd('\\');
             var activeEnv = env ?? DuplicatePathEnvironment.FromSystem();
             bool hadSkipped = locked.SkippedAtPrepare > 0;
+            int excludedFiles = 0;
+            var effectivePreservedAncestors = new HashSet<string>(locked.PreservedAncestors, StringComparer.OrdinalIgnoreCase);
             outcome.SkippedFiles += locked.SkippedAtPrepare;
             for (int i = 0; i < locked.PrepareNotes.Count; i++)
                 AddDetail(outcome.Details, locked.PrepareNotes[i]);
@@ -1454,6 +1520,13 @@ namespace DiskDesk
             {
                 token.ThrowIfCancellationRequested();
                 var lockedFile = locked.Files[i];
+                if (lockedFile.Excluded)
+                {
+                    excludedFiles++;
+                    AddPreservedAncestors(effectivePreservedAncestors, rootPath, Path.GetDirectoryName(lockedFile.Path));
+                    AddDetail(outcome.Details, "已按用户排除保留文件 · " + lockedFile.Path);
+                    continue;
+                }
                 long deletedBytes;
                 string reason = FileIdentity.DeleteArtifactVerified(lockedFile.Path, lockedFile.Identity, out deletedBytes);
                 if (reason == null)
@@ -1475,7 +1548,7 @@ namespace DiskDesk
             {
                 token.ThrowIfCancellationRequested();
                 var dirPath = locked.DirectoriesBottomUp[i];
-                if (locked.PreservedAncestors.Contains(dirPath))
+                if (effectivePreservedAncestors.Contains(dirPath))
                     continue;
 
                 string dirReason;
@@ -1503,7 +1576,13 @@ namespace DiskDesk
                     (locked.PreserveRustRelease
                         ? rem.TotalFileCountRaw > rem.RustReleaseFileCount || rem.TotalBytesRaw > rem.RustReleaseBytes
                         : rem.TotalFileCountRaw > 0 || rem.TotalBytesRaw > 0);
-                if (!hadSkipped && !hadUnremovedNonRelease && locked.PreservedReleaseDirs.Count > 0 && !hasCleanableRemaining)
+                if (excludedFiles > 0)
+                {
+                    outcome.SkippedItems++;
+                    if (rem != null) outcome.RemainingItems[locked.Entry.Path] = rem;
+                    AddDetail(outcome.Details, "已按用户排除保留 " + excludedFiles + " 个文件及其所在目录 · " + locked.Entry.Path);
+                }
+                else if (!hadSkipped && !hadUnremovedNonRelease && locked.PreservedReleaseDirs.Count > 0 && !hasCleanableRemaining)
                 {
                     outcome.DeletedItems++;
                     outcome.PreservedItemPaths.Add(locked.Entry.Path);

@@ -1197,6 +1197,7 @@ internal static class ReadOnlyChecks
         var imported = PortableDataImporter.Import(oldPortable, installedData);
         Require(imported.CopiedFiles == 6 && imported.SkippedConflicts == 1 && imported.SkippedUnsafe == 0 &&
             imported.ImportedItems.Count == 6 && imported.FailedItems.Count == 0 &&
+            imported.ConflictItems.Count == 1 && imported.ConflictItems[0] == @"snapshots\s1.json" &&
             File.ReadAllText(conflictPath) == "existing-keep" &&
             File.ReadAllText(Path.Combine(dstSnap, "s2.json")) == "old-s2" &&
             File.Exists(Path.Combine(installedData, "win32-migrations", "r1.json.cleaned")) &&

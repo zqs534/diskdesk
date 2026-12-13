@@ -1491,8 +1491,57 @@ internal static class CleanupChecks
         Require(treeDry.Eligible == 1 && treeOutcome.DeletedItems == 1 && !Directory.Exists(treeDist),
             "Manually selected generic dist inside verified Git repo must preview and delete cleanly.");
 
+        // 7. v1.3.3: searchable locked files + per-file exclusion preserves excluded files & ancestors, and all-excluded deletes 0.
+        var exWs = Directory.CreateDirectory(Path.Combine(sandbox, "ExcludeSearchWork")).FullName;
+        var exProj = Directory.CreateDirectory(Path.Combine(exWs, "ex-proj")).FullName;
+        File.WriteAllText(Path.Combine(exProj, "package.json"), "{}");
+        var exMods = Directory.CreateDirectory(Path.Combine(exProj, "node_modules")).FullName;
+        var exNested = Directory.CreateDirectory(Path.Combine(exMods, "nested")).FullName;
+        var exBig = Path.Combine(exMods, "big.js");
+        var exOther = Path.Combine(exMods, "other.js");
+        var exKeep = Path.Combine(exNested, "keep-me.sh");
+        File.WriteAllBytes(exBig, new byte[4096]);
+        File.WriteAllBytes(exOther, new byte[256]);
+        File.WriteAllBytes(exKeep, new byte[64]);
+        foreach (var f in new[] { exBig, exOther, exKeep })
+            File.SetLastWriteTimeUtc(f, oldUtc);
+
+        var exScan = BuildArtifactCleaner.Scan(exWs, CancellationToken.None, null, env);
+        var exEntry = exScan.Items.Single(i => i.Path == exMods);
+        var exPlan = BuildArtifactCleaner.Prepare(exScan, new[] { exEntry });
+        int searchTotal;
+        var searchHits = exPlan.SearchLockedFiles("keep-me", 50, out searchTotal);
+        Require(exPlan.LockedFileCount == 3 && searchTotal == 1 && searchHits.Count == 1 &&
+            searchHits[0].Path == exKeep && searchHits[0].RelativePath.Contains("keep-me.sh"),
+            "SearchLockedFiles must match small files beyond any top-N cap by keyword.");
+
+        searchHits[0].Excluded = true;
+        Require(exPlan.ActiveLockedFileCount == 2 && exPlan.ExcludedLockedFileCount == 1 && exPlan.ActiveLockedBytes == 4352,
+            "Excluding a locked file must update ActiveLockedFileCount and ActiveLockedBytes dynamically.");
+
+        var exOutcome = BuildArtifactCleaner.Execute(exPlan, CancellationToken.None);
+        Require(!File.Exists(exBig) && !File.Exists(exOther) &&
+            File.Exists(exKeep) && Directory.Exists(exNested) && Directory.Exists(exMods) &&
+            exOutcome.DeletedFiles == 2 && exOutcome.DeletedBytes == 4352 && exOutcome.SkippedItems == 1,
+            "Execute must preserve user-excluded files and their ancestor directories while deleting remaining active locked files.");
+
+        // Rescan remaining item with only keep-me.sh, exclude all locked files, and confirm Execute deletes nothing.
+        var allExScan = BuildArtifactCleaner.Scan(exWs, CancellationToken.None, null, env);
+        var allExEntry = allExScan.Items.Single(i => i.Path == exMods);
+        var allExPlan = BuildArtifactCleaner.Prepare(allExScan, new[] { allExEntry });
+        int allTotal;
+        var allHits = allExPlan.SearchLockedFiles("", 50, out allTotal);
+        Require(allTotal == 1 && allHits.Count == 1, "Remaining item should contain 1 locked file.");
+        allHits[0].Excluded = true;
+        Require(allExPlan.ActiveLockedFileCount == 0 && allExPlan.ActiveLockedBytes == 0,
+            "Excluding all locked files must report 0 active files and bytes.");
+        var allExOutcome = BuildArtifactCleaner.Execute(allExPlan, CancellationToken.None);
+        Require(allExOutcome.DeletedFiles == 0 && allExOutcome.DeletedItems == 0 && File.Exists(exKeep),
+            "Execute with all locked files excluded must delete zero files and preserve disk state.");
+
         Console.WriteLine("PASS: v1.2.1 Git index guard, post-prepare locked file protection, Rust cross-compile release preservation, and CleanupEngine case-insensitivity.");
         Console.WriteLine("PASS: v1.3.2 generic-dir manual review, DryRun locked file preview, and Git split-index Fail-Closed guard.");
+        Console.WriteLine("PASS: v1.3.3 searchable DryRun locked file exclusion and all-excluded no-op protection.");
     }
 
     private static void WriteGitIndexV2(string indexPath, params string[] trackedRelPaths)
