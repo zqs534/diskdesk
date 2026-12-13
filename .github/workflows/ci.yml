@@ -90,7 +90,46 @@ jobs:
             }
           }
 
-      - name: Build portable EXE and generate SHA256SUMS.txt
+      - name: Ensure Inno Setup (ISCC.exe) is installed
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(
+            'ISCC.exe',
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+            "${env:LocalAppData}\Programs\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $null
+          foreach ($candidate in $candidates) {
+            $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source; break }
+            if (Test-Path -LiteralPath $candidate) { $iscc = $candidate; break }
+          }
+          if (-not $iscc) {
+            Write-Host 'ISCC.exe not preinstalled; installing Inno Setup via Chocolatey...'
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco install innosetup failed with exit code $LASTEXITCODE"
+            }
+            $postCandidates = @(
+              'ISCC.exe',
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+              "${env:ChocolateyInstall}\bin\ISCC.exe"
+            )
+            foreach ($candidate in $postCandidates) {
+              $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+              if ($cmd) { $iscc = $cmd.Source; break }
+              if (Test-Path -LiteralPath $candidate) { $iscc = $candidate; break }
+            }
+          }
+          if (-not $iscc) {
+            throw 'Unable to locate ISCC.exe after Inno Setup check/installation.'
+          }
+          Write-Host "Using ISCC: $iscc"
+          "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build portable EXE, Windows installer, and generate SHA256SUMS.txt
         env:
           TAG_NAME: ${{ github.ref_name }}
         run: |
@@ -105,17 +144,31 @@ jobs:
           New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
 
           # GitHub Releases API 会规范化/替换非 ASCII（含中文）资产文件名，
-          # 为避免上传后文件名被改写并与 SHA256SUMS.txt 不匹配（同时延续 v0.8.0 的 DiskDesk-v0.8.0.exe 命名习惯），
-          # 将刚构建出的 便携版\磁盘管家.exe 原样复制为 ASCII 版本文件名 DiskDesk-<tag>.exe 并计算 SHA-256。
+          # 为避免上传后文件名被改写并与 SHA256SUMS.txt 不匹配，
+          # 将刚构建出的 便携版\磁盘管家.exe 复制为 DiskDesk-<tag>.exe，并打包生成安装版 DiskDesk-<tag>-Setup.exe。
           $releaseExeName = "DiskDesk-$env:TAG_NAME.exe"
           $releaseExePath = Join-Path $releaseDir $releaseExeName
           Copy-Item -LiteralPath $builtExe -Destination $releaseExePath -Force
 
-          $hash = (Get-FileHash -LiteralPath $releaseExePath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $sumsPath = Join-Path $releaseDir 'SHA256SUMS.txt'
-          [IO.File]::WriteAllText($sumsPath, "$hash  $releaseExeName`n", [Text.UTF8Encoding]::new($false))
+          $appVersion = $env:TAG_NAME.TrimStart('v')
+          $setupBaseName = "DiskDesk-$env:TAG_NAME-Setup"
+          $setupExeName = "$setupBaseName.exe"
+          $setupExePath = Join-Path $releaseDir $setupExeName
+          & $env:ISCC_PATH "/DAppVersion=$appVersion" "/DSourceExe=$releaseExePath" "/DOutputDir=$releaseDir" "/DOutputBaseFilename=$setupBaseName" 'installer\DiskDesk.iss'
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $setupExePath)) {
+            throw "Inno Setup compilation failed (exit $LASTEXITCODE)."
+          }
 
-          Write-Host "Release EXE: $releaseExeName"
+          $sumsLines = foreach ($assetPath in @($releaseExePath, $setupExePath)) {
+            $name = Split-Path -Leaf $assetPath
+            $hash = (Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $sumsPath = Join-Path $releaseDir 'SHA256SUMS.txt'
+          [IO.File]::WriteAllText($sumsPath, (($sumsLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+
+          Write-Host "Release assets:"
+          Get-Item -LiteralPath $releaseExePath, $setupExePath | Format-Table Name, Length
           Write-Host "SHA256SUMS.txt:"
           Get-Content -LiteralPath $sumsPath
 
@@ -127,6 +180,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $releaseDir = Join-Path $PWD 'release-assets'
           $releaseExe = Join-Path $releaseDir "DiskDesk-$env:TAG_NAME.exe"
+          $setupExe = Join-Path $releaseDir "DiskDesk-$env:TAG_NAME-Setup.exe"
           $sumsFile = Join-Path $releaseDir 'SHA256SUMS.txt'
 
           $prevEap = $ErrorActionPreference
@@ -136,9 +190,9 @@ jobs:
           $ErrorActionPreference = $prevEap
 
           if ($releaseExists) {
-            gh release upload "$env:TAG_NAME" $releaseExe $sumsFile --clobber
+            gh release upload "$env:TAG_NAME" $releaseExe $setupExe $sumsFile --clobber
           } else {
-            gh release create "$env:TAG_NAME" $releaseExe $sumsFile --title "DiskDesk $env:TAG_NAME" --generate-notes
+            gh release create "$env:TAG_NAME" $releaseExe $setupExe $sumsFile --title "DiskDesk $env:TAG_NAME" --generate-notes
           }
           if ($LASTEXITCODE -ne 0) {
             throw "Failed to publish GitHub Release for $env:TAG_NAME (exit $LASTEXITCODE)"

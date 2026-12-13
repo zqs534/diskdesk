@@ -46,11 +46,15 @@ namespace DiskDesk
         private readonly UiComponents ui;
         private readonly Func<DirectoryProtection> migrationProtection;
         private readonly CleanupAuditLog auditLog;
+        private readonly string dataDirectory;
+        private readonly bool installedMode;
+        private readonly string runtimeModeLabel;
 
         public Workspace(Window window, string snapshots, DiskScanner scanner, Func<string, CleanupEngine> cleanupForDrive = null,
             Func<CancellationToken, IReadOnlyList<InstalledApp>> readWin32Apps = null, Win32Migration win32Migration = null,
             Func<string, CancellationToken, Action<string>, SpaceDiagnosticsReport> inspectSpace = null,
-            DevCacheMigration devCacheMigration = null, IDiskHealthProvider diskHealthProvider = null, CleanupAuditLog auditLog = null)
+            DevCacheMigration devCacheMigration = null, IDiskHealthProvider diskHealthProvider = null, CleanupAuditLog auditLog = null,
+            AppDataLocation appDataLocation = null)
         {
             this.window = window;
             ui = new UiComponents(window);
@@ -59,6 +63,9 @@ namespace DiskDesk
             this.readWin32Apps = readWin32Apps ?? (token => Inventory.ReadApps(token));
             var localApps = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             var snapshotDir = System.IO.Path.GetDirectoryName(snapshots);
+            this.dataDirectory = snapshotDir;
+            this.installedMode = appDataLocation != null && appDataLocation.IsInstalledMode;
+            this.runtimeModeLabel = appDataLocation != null ? appDataLocation.ModeLabel : AppDataPaths.PortableModeLabel;
             this.win32Migration = win32Migration ?? new Win32Migration(System.IO.Path.Combine(snapshotDir, "win32-migrations"), localApps);
             this.devCacheMigration = devCacheMigration ?? new DevCacheMigration(System.IO.Path.Combine(snapshotDir, "dev-cache-migrations"));
             this.auditLog = auditLog ?? new CleanupAuditLog(System.IO.Path.Combine(snapshotDir, "cleanup-audit.json"));
@@ -263,8 +270,37 @@ namespace DiskDesk
             }
             Pair(ui.Card(sizes), ui.Card(disks));
             content.Children.Add(DiagnosticExportCard());
+            content.Children.Add(RuntimeModeCard());
             if (!String.IsNullOrEmpty(scanStatus)) AddNote(scanStatus);
             if (lastDriveScan != null) content.Children.Add(ui.Text("最近扫描   " + lastDriveScan.CompletedAt.ToString("yyyy-MM-dd HH:mm:ss"), 12, ui.Muted));
+        }
+
+        private Border RuntimeModeCard()
+        {
+            var panel = new StackPanel();
+            var header = new DockPanel();
+            bool hasDataDir = !String.IsNullOrEmpty(dataDirectory) && Directory.Exists(dataDirectory);
+            var openBtn = ui.Button("打开数据目录", () => OpenFolderPath(dataDirectory), available: hasDataDir);
+            openBtn.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(openBtn, Dock.Right);
+            header.Children.Add(openBtn);
+
+            var titleRow = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+            var modePill = ui.Pill(runtimeModeLabel, installedMode ? "BadgeSuccess" : "BadgeInfo");
+            modePill.Margin = new Thickness(0, 0, 9, 0);
+            titleRow.Children.Add(modePill);
+            titleRow.Children.Add(ui.Text("运行模式与本地数据目录", 16, ui.Ink, true));
+            header.Children.Add(titleRow);
+            panel.Children.Add(header);
+
+            ui.LabelIn(panel, "当前数据目录：" + dataDirectory +
+                (hasDataDir ? "" : "（首次保存快照、迁移或清理时自动创建）"),
+                13, ui.Muted, new Thickness(0, 6, 0, 0));
+            ui.LabelIn(panel, installedMode
+                ? "检测到安装标记或受保护系统程序目录，快照、Win32/开发缓存迁移回执及清理审计日志保存在当前用户的 AppData\\Local\\DiskDesk\\data 目录中。"
+                : "当前为免安装便携运行，快照、Win32/开发缓存迁移回执及清理审计日志全部保存在程序同级 data 目录中。",
+                12, ui.Muted, new Thickness(0, 3, 0, 0));
+            return ui.Card(panel);
         }
 
         private void Analysis()

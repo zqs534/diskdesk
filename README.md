@@ -3,10 +3,21 @@
 轻量、便携、以防误删为先的 Windows 磁盘分析、只读诊断、安全清理、软件与缓存迁移及分区管理工具。
 
 - **零第三方依赖**：纯 C# 5 + 中文 WPF 原生桌面界面，通过 `build.ps1` 直接调用 Windows 系统自带的 `.NET Framework 4.x` `csc.exe` 编译单文件 EXE，不依赖 NuGet 或重型构建链（根目录 [DiskDesk.csproj](DiskDesk.csproj) 仅用于 IDE 代码补全与跳转）。
-- **便携与低权限**：清单固定 `asInvoker`，日常扫描、只读诊断、预览与环境快照无需管理员权限；本地快照与迁移回执统一保存在可执行文件同级的 `data\` 目录中。
+- **便携与双模式运行**：清单固定 `asInvoker`，日常扫描、只读诊断、预览与环境快照无需管理员权限；支持**绿色便携模式**（数据保存在程序同级 `data\` 目录）与**已安装模式**（检测到 `installed.marker` 或位于受限程序目录时自动路由至 `%LocalAppData%\DiskDesk\data\`），总览页实时展示当前模式与数据目录。
 - **只读预演与句柄级校验**：所有破坏性操作前均提供只读预览与明确确认，文件删除与目录切换基于 Win32 句柄与对象身份复核，防范 TOCTOU 竞态与路径劫持。
 
 ---
+
+## 下载与版本选择
+
+GitHub Releases 每次发版同步提供两种发行形态（附带统一 `SHA256SUMS.txt` 校验文件）：
+
+| 版本形态 | 文件名示例 | 适用场景与特点 | 数据目录位置 |
+| :--- | :--- | :--- | :--- |
+| **绿色便携版** | `DiskDesk-vX.Y.Z.exe` | **开箱即用、免安装**；可放 U 盘或任意自建文件夹，随取随走，不写注册表 | 可执行文件同级 `data\` |
+| **Windows 安装版** | `DiskDesk-vX.Y.Z-Setup.exe` | 基于 Inno Setup，支持“仅当前用户安装（无需管理员，写入 `%LocalAppData%\Programs\DiskDesk`）”或“为所有用户安装（写入 `Program Files\DiskDesk`）”；自动创建开始菜单项与可选桌面快捷方式，支持在 Windows“设置 → 应用”标准卸载 | `%LocalAppData%\DiskDesk\data\` |
+
+> **卸载安全设计**：Windows 安装版卸载时仅清理安装目录与快捷方式，**刻意保留** `%LocalAppData%\DiskDesk\data\`，防止误删 Win32/开发缓存迁移回执、环境快照与清理审计日志；若已全部回滚且确认不再需要，可按卸载结束弹窗提示手动删除。
 
 ## 核心功能
 
@@ -163,7 +174,7 @@
 
 > **IDE 开发提示**：根目录 [DiskDesk.csproj](DiskDesk.csproj) 仅用于 Visual Studio、Rider 或 VS Code（C# Dev Kit）的代码补全与跳转，**发布构建请始终使用 `.\build.ps1`**。
 
-> **便携运行数据目录**：程序同级 `data\` 下会按模块保存 `data\snapshots\`（环境快照）、`data\win32-migrations\`（Win32 迁移回执）、`data\dev-cache-migrations\`（开发缓存环境变量迁移回执）与 `data\cleanup-audit.json`（清理审计日志）。迁移便携目录时请一并保留 `data\`，且切勿将包含本机路径与软件清单的 `data\` 目录提交到公开仓库。
+> **双模式本地数据目录**：`AppDataPaths.ResolveDataDirectory` 自动判断当前运行形态——绿色便携版（无 `installed.marker` 且不在 `Program Files` / `Program Files (x86)` / `%LocalAppData%\Programs` 下）保存在程序同级 `data\`；Windows 安装版保存在 `%LocalAppData%\DiskDesk\data\`。其下包含 `snapshots\`（环境快照）、`win32-migrations\`（Win32 迁移回执）、`dev-cache-migrations\`（开发缓存环境变量迁移回执）与 `cleanup-audit.json`（清理审计日志）。迁移或备份前请保留该目录，且切勿将包含本机路径与软件清单的 `data\` 提交到公开仓库。
 
 ---
 
@@ -209,9 +220,10 @@ foreach ($mode in 'Win32PreviewFixture', 'Win32ExecutionFixture', 'Win32BackupCl
 ```text
 .
 ├── build.ps1                    # 官方发布与测试宿主构建入口（调用系统 .NET Framework 4.x csc.exe）
+├── installer/                   # Windows 可选安装版脚本（DiskDesk.iss、installed.marker）
 ├── DiskDesk.csproj              # 轻量 IDE 项目文件（仅用于代码补全与跳转，不用于发布构建）
 ├── src/
-│   ├── Core/                    # 入口与平台基础（Program.cs、AssemblyInfo.cs、app.manifest、ExplorerLaunch.cs、WindowsPowerShell.cs）
+│   ├── Core/                    # 入口与平台基础（Program.cs、AppDataPaths.cs、AssemblyInfo.cs、app.manifest、ExplorerLaunch.cs、WindowsPowerShell.cs）
 │   ├── Scan/                    # 只读扫描、诊断与健康（DiskScanner.cs、LargeFileClassifier.cs、DiskHealthMonitor.cs、NvmeHealth.cs、DiskLayout.cs、Snapshot.cs、SpaceDiagnostics.cs、DiagnosticReportExporter.cs）
 │   ├── Cleanup/                 # 句柄级安全清理、查重、构建产物清理、Git 索引校验与审计日志（CleanupEngine.cs、DuplicateFinder.cs、BuildArtifactCleaner.cs、GitIndexReader.cs、CleanupAuditLog.cs、ChromiumCache.cs、GpuShaderCache.cs、RecycleItems.cs）
 │   ├── Migration/               # Store / Win32 / 绿色 / 开发缓存迁移与 Fail-Closed 保护（StoreMigration.cs、Win32*.cs、DevCacheMigration.cs、DirectoryProtection.cs、MigrationJunction.cs、PortableCopy.cs、CopyObject.cs）

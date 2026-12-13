@@ -19,8 +19,8 @@ namespace DiskDesk
             {
                 var window = (Window)XamlReader.Load(reader);
                 var scanner = new DiskScanner();
-                new Workspace(window, Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "data", "snapshots"),
-                    scanner);
+                var dataLocation = AppDataPaths.ResolveCurrent();
+                new Workspace(window, dataLocation.SnapshotsDirectory, scanner, appDataLocation: dataLocation);
                 app.Run(window);
             }
         }

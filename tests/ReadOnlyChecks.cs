@@ -67,6 +67,7 @@ internal static class ReadOnlyChecks
         DiagnosticReportExporterChecks(Path.GetDirectoryName(root));
         LargeFileClassifierChecks();
         DiskHealthMonitorChecks();
+        AppDataPathsChecks(Path.GetDirectoryName(root));
         Console.WriteLine("PASS: full and quick size totals, junction, stale file preview, cancellation, and snapshot round trip/diff.");
     }
 
@@ -1117,5 +1118,55 @@ internal static class ReadOnlyChecks
             Partitions = { new PartitionInfo { Index = 1, Offset = offset, Bytes = 8192, Letters = "F:", Type = "基本数据分区" } }
         });
         return snapshot;
+    }
+
+    private static void AppDataPathsChecks(string testRoot)
+    {
+        var sandbox = Directory.CreateDirectory(Path.Combine(testRoot, "app-data-paths")).FullName;
+        var portableDir = Directory.CreateDirectory(Path.Combine(sandbox, "PortableApp")).FullName;
+        var markedDir = Directory.CreateDirectory(Path.Combine(sandbox, "InstalledMarkedApp")).FullName;
+        File.WriteAllText(Path.Combine(markedDir, AppDataPaths.InstalledMarkerFileName), "");
+
+        var fakeLocalAppData = Path.Combine(sandbox, "Users", "Demo", "AppData", "Local");
+        var fakePf = @"C:\Program Files";
+        var fakePf86 = @"C:\Program Files (x86)";
+        var expectedInstalledData = Path.Combine(fakeLocalAppData, "DiskDesk", "data");
+
+        // 1. Plain directory without installed.marker -> portable mode (<baseDir>\data).
+        var portableLoc = AppDataPaths.Resolve(portableDir, fakeLocalAppData, fakePf, fakePf86);
+        Require(!portableLoc.IsInstalledMode && portableLoc.ModeLabel == "绿色便携模式" &&
+            String.Equals(portableLoc.DataDirectory, Path.Combine(portableDir, "data"), StringComparison.OrdinalIgnoreCase) &&
+            String.Equals(AppDataPaths.ResolveDataDirectory(portableDir, fakeLocalAppData, fakePf, fakePf86),
+                Path.Combine(portableDir, "data"), StringComparison.OrdinalIgnoreCase),
+            "Plain directory without installed.marker must stay in portable mode under <baseDir>\\data.");
+
+        // 2. Directory with installed.marker -> installed mode (%LocalAppData%\DiskDesk\data).
+        var markedLoc = AppDataPaths.Resolve(markedDir, fakeLocalAppData, fakePf, fakePf86);
+        Require(markedLoc.IsInstalledMode && markedLoc.ModeLabel == "已安装模式" &&
+            String.Equals(markedLoc.DataDirectory, expectedInstalledData, StringComparison.OrdinalIgnoreCase) &&
+            String.Equals(markedLoc.SnapshotsDirectory, Path.Combine(expectedInstalledData, "snapshots"), StringComparison.OrdinalIgnoreCase),
+            "Directory containing installed.marker must route to LocalAppData\\DiskDesk\\data.");
+
+        // 3. Program Files / Program Files (x86) / LocalAppData\Programs -> installed mode even without marker.
+        foreach (var installBase in new[]
+        {
+            @"C:\Program Files\DiskDesk",
+            @"C:\Program Files (x86)\DiskDesk",
+            Path.Combine(fakeLocalAppData, "Programs", "DiskDesk")
+        })
+        {
+            var loc = AppDataPaths.Resolve(installBase, fakeLocalAppData, fakePf, fakePf86, _ => false);
+            Require(loc.IsInstalledMode && String.Equals(loc.DataDirectory, expectedInstalledData, StringComparison.OrdinalIgnoreCase),
+                "Managed program location must activate installed mode: " + installBase);
+        }
+
+        // 4. Sibling prefix path (e.g. C:\Program Files Extra\DiskDesk) must NOT trigger installed mode.
+        var siblingDir = @"C:\Program Files Extra\DiskDesk";
+        var siblingLoc = AppDataPaths.Resolve(siblingDir, fakeLocalAppData, fakePf, fakePf86, _ => false);
+        Require(!siblingLoc.IsInstalledMode &&
+            String.Equals(siblingLoc.DataDirectory, Path.Combine(siblingDir, "data"), StringComparison.OrdinalIgnoreCase),
+            "Sibling directory prefix must stay in portable mode.");
+
+        Console.WriteLine("PASS: dual-mode data directory resolves portable vs installed (marker, Program Files, LocalAppData\\Programs) accurately.");
     }
 }

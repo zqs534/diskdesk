@@ -22,7 +22,7 @@ namespace DiskDesk
             headerActions.Children.Add(ui.Button("清空审计日志", ClearCleanupAudit,
                 available: NativeIdle && auditEntries != null && auditEntries.Count > 0));
             Heading("清理审计",
-                "记录常规清理、重复文件去重与构建产物清理的本地原子审计摘要（最多保留最近 200 条，保存在便携目录 data\\cleanup-audit.json）。",
+                "记录常规清理、重复文件去重与构建产物清理的本地原子审计摘要（最多保留最近 200 条，保存在 " + auditLog.FilePath + "）。",
                 headerActions);
 
             if (!String.IsNullOrEmpty(auditStatus)) AddNote(auditStatus);
