@@ -468,7 +468,9 @@ namespace DiskDesk
         {
             if (String.IsNullOrWhiteSpace(value)) throw new IOException("请选择一个本地路径。");
             value = value.Trim().Replace('/', '\\');
-            if (value.Length < 3 || !Char.IsLetter(value[0]) || value[1] != ':' || value[2] != '\\')
+            bool asciiLetter = value.Length >= 1 &&
+                ((value[0] >= 'A' && value[0] <= 'Z') || (value[0] >= 'a' && value[0] <= 'z'));
+            if (value.Length < 3 || !asciiLetter || value[1] != ':' || value[2] != '\\')
                 throw new IOException("请选择带盘符的本地绝对路径。");
             var path = Path.GetFullPath(value);
             var drive = new DriveInfo(Path.GetPathRoot(path));
@@ -479,8 +481,11 @@ namespace DiskDesk
 
         internal static bool Within(string directory, string path)
         {
-            return path.Equals(directory, StringComparison.OrdinalIgnoreCase) ||
-                path.StartsWith(directory.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
+            if (String.IsNullOrWhiteSpace(directory) || String.IsNullOrWhiteSpace(path)) return false;
+            var normDir = directory.TrimEnd('\\');
+            var normPath = path.TrimEnd('\\');
+            return normPath.Equals(normDir, StringComparison.OrdinalIgnoreCase) ||
+                normPath.StartsWith(normDir + "\\", StringComparison.OrdinalIgnoreCase);
         }
 
         private static void RequireDirectory(string path)

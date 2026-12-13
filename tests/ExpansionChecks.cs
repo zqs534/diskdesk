@@ -687,6 +687,11 @@ function Set-Partition {
         CheckPartitionScript(fakeStorage, "overlap", PartitionCommands.CreationScript, creating, "blocked:");
         CheckPartitionScript(fakeStorage, "already-formatted", PartitionCommands.CreationScript, creating, "blocked:create");
         CheckPartitionScript(fakeStorage, "occupied", PartitionCommands.CreationScript, creating, "blocked:");
+        var notCreated = PartitionCommands.InterpretCreateFailure('G', "所选区域已不满足新建分区条件。");
+        var createdUnformatted = PartitionCommands.InterpretCreateFailure('G', "[DISKDESK_STAGE:CREATED_UNFORMATTED] 无法确认新建分区仍为空白，已停止格式化。");
+        Require(notCreated.Stage == PartitionCreateStage.NotCreated && notCreated.StageLabel == "未创建" &&
+            createdUnformatted.Stage == PartitionCreateStage.CreatedUnformatted && createdUnformatted.StageLabel == "已创建、未格式化",
+            "Partition creation failures must clearly distinguish NotCreated from CreatedUnformatted.");
         CheckPartitionScript(fakeStorage, "normal", PartitionCommands.LetterScript, changing, "ok:change");
         CheckPartitionScript(fakeStorage, "paging", PartitionCommands.LetterScript, changing, "blocked:");
         CheckPartitionScript(fakeStorage, "encrypted", PartitionCommands.LetterScript, changing, "blocked:");
@@ -1267,6 +1272,35 @@ function Set-Partition {
             missingRolled.RestoredDirectoryMissing && !String.IsNullOrEmpty(missingRolled.RollbackWarning) &&
             missingRolled.RollbackWarning.Contains(missingOrigDir) && missingRolled.RollbackWarning.Contains("不存在"),
             "Rollback to a deleted original directory must restore env var and surface a clear missing-directory warning.");
+
+        // 11. ReadProtectedReceipts must skip rolled-back records with .restored marker, and PortableCopy gates trailing/non-ASCII bounds.
+        var protDir = Directory.CreateDirectory(Path.Combine(fixture, "prot-after-rollback")).FullName;
+        var protSrc = Directory.CreateDirectory(Path.Combine(protDir, "uv-src")).FullName;
+        File.WriteAllBytes(Path.Combine(protSrc, "pkg.bin"), new byte[64]);
+        var protDestParent = Directory.CreateDirectory(Path.Combine(protDir, "uv-dest")).FullName;
+        var protReceipts = Path.Combine(protDir, "receipts");
+        var protEnv = new MemoryEnvironmentStore();
+        protEnv.Set("UV_CACHE_DIR", protSrc);
+        var protMigrator = new DevCacheMigration(protReceipts, protEnv, paths);
+        var protPlan = protMigrator.Prepare("uv", protDestParent, CancellationToken.None);
+        var protReceipt = protMigrator.Execute(protPlan, CancellationToken.None);
+        var protDataDir = Path.Combine(protDir, "data");
+        Require(protMigrator.ReadProtectedReceipts().Count == 1 &&
+            DirectoryProtection.Read(null, protMigrator, protDataDir).Contains(protSrc) &&
+            DirectoryProtection.Read(null, protMigrator, protDataDir).Contains(protReceipt.Destination),
+            "Active DevCacheMigration receipt must protect both Source and Destination.");
+        protMigrator.Rollback(protReceipt.Id, protReceipt);
+        Require(protMigrator.ReadProtectedReceipts().Count == 0 &&
+            !DirectoryProtection.Read(null, protMigrator, protDataDir).Contains(protSrc) &&
+            !DirectoryProtection.Read(null, protMigrator, protDataDir).Contains(protReceipt.Destination),
+            "Rolled-back DevCacheMigration receipt (.restored) must no longer lock original or destination directories.");
+
+        Require(PortableCopy.Within(@"C:\SampleRoot\", @"C:\SampleRoot") &&
+            PortableCopy.Within(@"C:\SampleRoot\", @"C:\SampleRoot\sub\file.txt") &&
+            !PortableCopy.Within(@"C:\SampleRoot\", @"C:\SampleRoot2\file.txt"),
+            "PortableCopy.Within must normalize trailing backslashes safely.");
+        Expect<IOException>(() => PortableCopy.LocalPath(@"中:\NonAsciiDrive\test"),
+            "PortableCopy.LocalPath must reject non-ASCII drive letters.");
 
         Console.WriteLine("PASS: isolated dev-cache migration enforces overlap/space/reparse gates, copies+verifies, persists receipts, and rolls back env vars safely.");
     }

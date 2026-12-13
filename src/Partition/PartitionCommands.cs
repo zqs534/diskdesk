@@ -140,6 +140,20 @@ namespace DiskDesk
         }
     }
 
+    internal enum PartitionCreateStage
+    {
+        NotCreated,
+        CreatedUnformatted,
+        Completed
+    }
+
+    internal sealed class PartitionCreateResult
+    {
+        public PartitionCreateStage Stage { get; set; }
+        public string StageLabel { get; set; }
+        public string Message { get; set; }
+    }
+
     internal static class PartitionCommands
     {
         private const string StorageModule = "Import-Module (Join-Path $PSHOME 'Modules\\CimCmdlets\\CimCmdlets.psd1')\n" +
@@ -161,12 +175,59 @@ namespace DiskDesk
                 throw new InvalidOperationException("请选择当前未占用的 D 至 Z 盘符。");
         }
 
+        private const string CreatedUnformattedMarker = "[DISKDESK_STAGE:CREATED_UNFORMATTED]";
+
         public static void Create(NewDataPartitionPlan plan)
         {
-            EnsureElevated();
-            var disks = DiskLayout.ReadDisks(CancellationToken.None);
-            plan.Verify(disks, AvailableLetters(disks));
-            WindowsPowerShell.Run(StorageModule + CreationScript, parameters: CreationParameters(plan));
+            var result = CreateWithResult(plan);
+            if (result.Stage != PartitionCreateStage.Completed)
+                throw new InvalidOperationException(result.Message);
+        }
+
+        public static PartitionCreateResult CreateWithResult(NewDataPartitionPlan plan)
+        {
+            try
+            {
+                EnsureElevated();
+                var disks = DiskLayout.ReadDisks(CancellationToken.None);
+                plan.Verify(disks, AvailableLetters(disks));
+                WindowsPowerShell.Run(StorageModule + CreationScript, parameters: CreationParameters(plan));
+                return new PartitionCreateResult
+                {
+                    Stage = PartitionCreateStage.Completed,
+                    StageLabel = "已完成",
+                    Message = "状态：已完成 — Windows 已确认新建并格式化 " + plan.Letter + ": NTFS 数据分区。"
+                };
+            }
+            catch (Exception error)
+            {
+                return InterpretCreateFailure(plan.Letter, error.Message);
+            }
+        }
+
+        internal static PartitionCreateResult InterpretCreateFailure(char letter, string errorMessage)
+        {
+            var raw = errorMessage ?? "";
+            int idx = raw.IndexOf(CreatedUnformattedMarker, StringComparison.Ordinal);
+            if (idx >= 0)
+            {
+                var detail = raw.Substring(idx + CreatedUnformattedMarker.Length).Trim();
+                return new PartitionCreateResult
+                {
+                    Stage = PartitionCreateStage.CreatedUnformatted,
+                    StageLabel = "已创建、未格式化",
+                    Message = "状态：已创建、未格式化 — Windows 已在磁盘新建 " + letter + ": 分区，但格式化未完成" +
+                        (detail.Length > 0 ? "（" + detail + "）" : "") + "。切勿重复点击新建，请核对刷新后的磁盘布局。"
+                };
+            }
+            var trimmed = raw.Trim();
+            return new PartitionCreateResult
+            {
+                Stage = PartitionCreateStage.NotCreated,
+                StageLabel = "未创建",
+                Message = "状态：未创建 — 新建 " + letter + ": 分区未执行" +
+                    (trimmed.Length > 0 ? "（" + trimmed + "）" : "") + "。"
+            };
         }
 
         public static void ChangeLetter(ChangeDriveLetterPlan plan)
@@ -272,21 +333,25 @@ $created = @(New-Partition -InputObject $disk -Offset $start -Alignment 1MB -Siz
 if ($created.Count -ne 1 -or -not $created[0].Guid -or @($prior.Guid) -contains $created[0].Guid) {
     throw '无法核对 Windows 新建的分区。请刷新磁盘布局核对。'
 }
-$newPartition = @(Get-Partition -DiskNumber $disk.Number | Where-Object Guid -eq $created[0].Guid)
-if ($newPartition.Count -ne 1 -or $newPartition[0].DiskId -ne $devicePath -or $newPartition[0].Offset -ne $start -or
-    $newPartition[0].Size -ne $length -or $newPartition[0].GptType -ne $basicData -or $newPartition[0].DriveLetter -ne $letter) {
-    throw '新分区与预览不符，未格式化。请刷新磁盘布局核对。'
-}
-$newVolume = @(Get-Volume -Partition $newPartition[0])
-if ($newVolume.Count -ne 1 -or $newVolume[0].DriveLetter -ne $letter -or
-    [string]$newVolume[0].FileSystem -notin @('', 'RAW', 'Unknown') -or
-    [string]$newVolume[0].FileSystemType -notin @('', 'RAW', 'Unknown')) {
-    throw '无法确认新建分区仍为空白，已停止格式化。'
-}
-Format-Volume -InputObject $newVolume[0] -FileSystem NTFS -NewFileSystemLabel $env:DISKDESK_VOLUME_LABEL -Confirm:$false | Out-Null
-$formatted = @(Get-Volume -Partition $newPartition[0])
-if ($formatted.Count -ne 1 -or $formatted[0].DriveLetter -ne $letter -or $formatted[0].FileSystem -ne 'NTFS') {
-    throw 'Windows 未返回可核对的格式化结果。请刷新磁盘布局。'
+try {
+    $newPartition = @(Get-Partition -DiskNumber $disk.Number | Where-Object Guid -eq $created[0].Guid)
+    if ($newPartition.Count -ne 1 -or $newPartition[0].DiskId -ne $devicePath -or $newPartition[0].Offset -ne $start -or
+        $newPartition[0].Size -ne $length -or $newPartition[0].GptType -ne $basicData -or $newPartition[0].DriveLetter -ne $letter) {
+        throw '新分区与预览不符，未格式化。请刷新磁盘布局核对。'
+    }
+    $newVolume = @(Get-Volume -Partition $newPartition[0])
+    if ($newVolume.Count -ne 1 -or $newVolume[0].DriveLetter -ne $letter -or
+        [string]$newVolume[0].FileSystem -notin @('', 'RAW', 'Unknown') -or
+        [string]$newVolume[0].FileSystemType -notin @('', 'RAW', 'Unknown')) {
+        throw '无法确认新建分区仍为空白，已停止格式化。'
+    }
+    Format-Volume -InputObject $newVolume[0] -FileSystem NTFS -NewFileSystemLabel $env:DISKDESK_VOLUME_LABEL -Confirm:$false | Out-Null
+    $formatted = @(Get-Volume -Partition $newPartition[0])
+    if ($formatted.Count -ne 1 -or $formatted[0].DriveLetter -ne $letter -or $formatted[0].FileSystem -ne 'NTFS') {
+        throw 'Windows 未返回可核对的格式化结果。请刷新磁盘布局。'
+    }
+} catch {
+    throw ('[DISKDESK_STAGE:CREATED_UNFORMATTED] ' + $_.Exception.Message)
 }
 ";
 

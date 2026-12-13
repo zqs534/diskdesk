@@ -189,8 +189,8 @@ namespace DiskDesk
             createPlan = null;
             await RunPartitionCheck("Windows 正在新建并格式化指定分区…", status => createStatus = status, async () =>
             {
-                await Task.Run(() => PartitionCommands.Create(plan));
-                return "Windows 已确认新建 " + plan.Letter + ": NTFS 数据分区。";
+                var result = await Task.Run(() => PartitionCommands.CreateWithResult(plan));
+                return result.Message;
             }, applying: true);
         }
 

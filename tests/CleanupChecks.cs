@@ -124,6 +124,7 @@ internal static class CleanupChecks
         DuplicateFinderChecks(root);
         BuildArtifactCleanerChecks(root);
         RepoSlimEnhancementChecks(root);
+        BuildArtifactV121Checks(root);
         Console.WriteLine("PASS: dry run keeps all files, ignores unapproved files, reports changed files, and leaves the plan usable.");
         Console.WriteLine("PASS: immutable selection, no preview writes, replacements, modified/locked files, exact deletion counts, free-space readings, cancellation, plan single use.");
     }
@@ -433,7 +434,7 @@ internal static class CleanupChecks
             File.WriteAllBytes(gradleJar, new byte[4096]);
             var gitDir = Directory.CreateDirectory(Path.Combine(gitGradleProj, ".git")).FullName;
             var gitIndex = Path.Combine(gitDir, "index");
-            File.WriteAllBytes(gitIndex, new byte[128]);
+            WriteGitIndexV2(gitIndex, "build.gradle.kts");
             File.SetLastWriteTimeUtc(gradleKts, oldUtc);
             File.SetLastWriteTimeUtc(gradleJar, oldUtc);
             Directory.SetLastWriteTimeUtc(gradleBuild, oldUtc);
@@ -1241,6 +1242,220 @@ internal static class CleanupChecks
             }
         }
         Console.WriteLine("PASS: keeper loss, mutation, replacement, late loss, writer exclusion, fallback and pinning.");
+    }
+
+    private static void BuildArtifactV121Checks(string root)
+    {
+        var sandbox = Directory.CreateDirectory(Path.Combine(root, "v121-artifact-checks")).FullName;
+        var env = new DuplicatePathEnvironment
+        {
+            WindowsDir = Path.Combine(sandbox, "Win"),
+            ProgramFiles = Path.Combine(sandbox, "PF"),
+            ProgramFilesX86 = Path.Combine(sandbox, "PF86"),
+            ProgramData = Path.Combine(sandbox, "PD"),
+            UserProfile = Path.Combine(sandbox, "User"),
+            LocalAppData = Path.Combine(sandbox, @"User\AppData\Local"),
+            RoamingAppData = Path.Combine(sandbox, @"User\AppData\Roaming"),
+            BlockGenericUsersAppData = false
+        };
+        var ws = Directory.CreateDirectory(Path.Combine(sandbox, "Work")).FullName;
+        var oldUtc = DateTime.UtcNow.AddDays(-60);
+
+        // 1a. Standard .git/index (v2) blocks artifact dirs containing tracked files while allowing untracked artifact dirs.
+        var gitRepo = Directory.CreateDirectory(Path.Combine(ws, "tracked-repo")).FullName;
+        var gitDotDir = Directory.CreateDirectory(Path.Combine(gitRepo, ".git")).FullName;
+        WriteGitIndexV2(Path.Combine(gitDotDir, "index"), "dist/app.js", "sub/bin/run.sh");
+        File.WriteAllText(Path.Combine(gitRepo, "package.json"), "{}");
+        var trackedDist = Directory.CreateDirectory(Path.Combine(gitRepo, "dist")).FullName;
+        var trackedAppJs = Path.Combine(trackedDist, "app.js");
+        File.WriteAllText(trackedAppJs, "console.log('hand-written');");
+        File.WriteAllBytes(Path.Combine(trackedDist, "bundle.js"), new byte[1024]);
+        var subDotNet = Directory.CreateDirectory(Path.Combine(gitRepo, "sub")).FullName;
+        File.WriteAllText(Path.Combine(subDotNet, "Tool.csproj"), "<Project/>");
+        var trackedBin = Directory.CreateDirectory(Path.Combine(subDotNet, "bin")).FullName;
+        File.WriteAllText(Path.Combine(trackedBin, "run.sh"), "#!/bin/sh\n");
+        var subFrontend = Directory.CreateDirectory(Path.Combine(gitRepo, "frontend")).FullName;
+        File.WriteAllText(Path.Combine(subFrontend, "package.json"), "{}");
+        var untrackedDist = Directory.CreateDirectory(Path.Combine(subFrontend, "dist")).FullName;
+        File.WriteAllBytes(Path.Combine(untrackedDist, "chunk.js"), new byte[512]);
+
+        // 1b. Git worktree .git text file (gitdir:) blocks tracked dist/.
+        var externalGitStore = Directory.CreateDirectory(Path.Combine(sandbox, "external-git-store", "wt1")).FullName;
+        WriteGitIndexV2(Path.Combine(externalGitStore, "index"), "dist/wt.js");
+        var wtRepo = Directory.CreateDirectory(Path.Combine(ws, "worktree-repo")).FullName;
+        File.WriteAllText(Path.Combine(wtRepo, ".git"), "gitdir: ..\\..\\external-git-store\\wt1\n");
+        File.WriteAllText(Path.Combine(wtRepo, "package.json"), "{}");
+        var wtDist = Directory.CreateDirectory(Path.Combine(wtRepo, "dist")).FullName;
+        File.WriteAllText(Path.Combine(wtDist, "wt.js"), "console.log('wt');");
+
+        // 1c. Unsupported .git/index v4 triggers Fail-Closed block.
+        var v4Repo = Directory.CreateDirectory(Path.Combine(ws, "v4-repo")).FullName;
+        var v4Git = Directory.CreateDirectory(Path.Combine(v4Repo, ".git")).FullName;
+        using (var ms = new MemoryStream())
+        using (var bw = new BinaryWriter(ms))
+        {
+            bw.Write(new byte[] { (byte)'D', (byte)'I', (byte)'R', (byte)'C' });
+            WriteUInt32BigEndian(bw, 4);
+            WriteUInt32BigEndian(bw, 0);
+            bw.Write(new byte[20]);
+            File.WriteAllBytes(Path.Combine(v4Git, "index"), ms.ToArray());
+        }
+        File.WriteAllText(Path.Combine(v4Repo, "package.json"), "{}");
+        var v4Dist = Directory.CreateDirectory(Path.Combine(v4Repo, "dist")).FullName;
+        File.WriteAllBytes(Path.Combine(v4Dist, "out.js"), new byte[256]);
+
+        var gitScan = BuildArtifactCleaner.Scan(ws, CancellationToken.None, null, env);
+        var eTrackedDist = gitScan.Items.Single(i => i.Path == trackedDist);
+        var eTrackedBin = gitScan.Items.Single(i => i.Path == trackedBin);
+        var eUntrackedDist = gitScan.Items.Single(i => i.Path == untrackedDist);
+        var eWtDist = gitScan.Items.Single(i => i.Path == wtDist);
+        var eV4Dist = gitScan.Items.Single(i => i.Path == v4Dist);
+
+        Require(!eTrackedDist.CanDelete && eTrackedDist.BlockReason.Contains("包含受版本控制文件") &&
+            !eTrackedBin.CanDelete && eTrackedBin.BlockReason.Contains("包含受版本控制文件") &&
+            eUntrackedDist.CanDelete && !eWtDist.CanDelete && eWtDist.BlockReason.Contains("包含受版本控制文件") &&
+            !eV4Dist.CanDelete && eV4Dist.BlockReason.Contains("不受支持"),
+            "BuildArtifactCleaner must block Git-tracked artifacts (dir & worktree) and fail-closed on unsupported .git/index v4 while allowing untracked sub-artifacts.");
+
+        foreach (var blocked in new[] { eTrackedDist, eTrackedBin, eWtDist, eV4Dist })
+        {
+            bool prepBlocked = false;
+            try { BuildArtifactCleaner.Prepare(gitScan, new[] { blocked }); }
+            catch (IOException) { prepBlocked = true; }
+            Require(prepBlocked, "Prepare must reject blocked Git artifact: " + blocked.Path);
+        }
+
+        // 2. Post-Prepare newly created files inside an approved artifact directory must NEVER be deleted by Execute.
+        var postWs = Directory.CreateDirectory(Path.Combine(sandbox, "PostPrepareWork")).FullName;
+        var postProj = Directory.CreateDirectory(Path.Combine(postWs, "snap-proj")).FullName;
+        File.WriteAllText(Path.Combine(postProj, "package.json"), "{}");
+        var postMods = Directory.CreateDirectory(Path.Combine(postProj, "node_modules")).FullName;
+        var postSub = Directory.CreateDirectory(Path.Combine(postMods, "sub")).FullName;
+        var lockedA = Path.Combine(postMods, "old-a.js");
+        var lockedB = Path.Combine(postSub, "old-b.js");
+        File.WriteAllBytes(lockedA, new byte[1024]);
+        File.WriteAllBytes(lockedB, new byte[512]);
+        File.SetLastWriteTimeUtc(lockedA, oldUtc);
+        File.SetLastWriteTimeUtc(lockedB, oldUtc);
+
+        var postScan = BuildArtifactCleaner.Scan(postWs, CancellationToken.None, null, env);
+        var postEntry = postScan.Items.Single(i => i.Path == postMods);
+        var postPlan = BuildArtifactCleaner.Prepare(postScan, new[] { postEntry });
+        var postDry = BuildArtifactCleaner.DryRun(postPlan, CancellationToken.None);
+        Require(postDry.Eligible == 1 && postDry.EligibleBytes == 1536, "DryRun must verify locked files at Prepare size.");
+
+        var newAfterPreviewSub = Path.Combine(postSub, "new-after-preview.txt");
+        var newAfterPreviewRoot = Path.Combine(postMods, "new-root.txt");
+        File.WriteAllText(newAfterPreviewSub, "written-after-preview");
+        File.WriteAllText(newAfterPreviewRoot, "written-root-after-preview");
+
+        var postOutcome = BuildArtifactCleaner.Execute(postPlan, CancellationToken.None);
+        BuildArtifactRemainingSnapshot postRem;
+        Require(!File.Exists(lockedA) && !File.Exists(lockedB) &&
+            File.Exists(newAfterPreviewSub) && File.Exists(newAfterPreviewRoot) &&
+            postOutcome.DeletedFiles == 2 && postOutcome.DeletedBytes == 1536 &&
+            postOutcome.SkippedItems == 1 &&
+            postOutcome.RemainingItems.TryGetValue(postMods, out postRem) && postRem.TotalFileCountRaw == 2,
+            "Execute must delete ONLY files locked during Prepare and never delete files written after preview.");
+
+        // 3. Rust cross-compilation target\<triple>\release + Cargo.toml/pom.xml coexistence + target\doc\release non-triple.
+        var rustWs = Directory.CreateDirectory(Path.Combine(sandbox, "RustCrossWork")).FullName;
+        var dualProj = Directory.CreateDirectory(Path.Combine(rustWs, "dual-rust-maven")).FullName;
+        File.WriteAllText(Path.Combine(dualProj, "Cargo.toml"), "[package]\nname=\"dual\"");
+        File.WriteAllText(Path.Combine(dualProj, "pom.xml"), "<project/>");
+        var dualTarget = Directory.CreateDirectory(Path.Combine(dualProj, "target")).FullName;
+        var hostRelease = Path.Combine(Directory.CreateDirectory(Path.Combine(dualTarget, "release")).FullName, "host.exe");
+        var wasmRelease = Path.Combine(Directory.CreateDirectory(Path.Combine(dualTarget, "wasm32-unknown-unknown", "release")).FullName, "app.wasm");
+        var hostDebug = Path.Combine(Directory.CreateDirectory(Path.Combine(dualTarget, "debug")).FullName, "host.obj");
+        var wasmDebug = Path.Combine(Directory.CreateDirectory(Path.Combine(dualTarget, "wasm32-unknown-unknown", "debug")).FullName, "app.obj");
+        var docRelease = Path.Combine(Directory.CreateDirectory(Path.Combine(dualTarget, "doc", "release")).FullName, "index.html");
+        File.WriteAllBytes(hostRelease, new byte[2048]);
+        File.WriteAllBytes(wasmRelease, new byte[4096]);
+        File.WriteAllBytes(hostDebug, new byte[1024]);
+        File.WriteAllBytes(wasmDebug, new byte[512]);
+        File.WriteAllBytes(docRelease, new byte[256]);
+        foreach (var f in new[] { hostRelease, wasmRelease, hostDebug, wasmDebug, docRelease })
+            File.SetLastWriteTimeUtc(f, oldUtc);
+
+        var rustScan = BuildArtifactCleaner.Scan(rustWs, CancellationToken.None, null, env, keepRustRelease: true);
+        var dualEntry = rustScan.Items.Single(i => i.Path == dualTarget);
+        Require(dualEntry.IsRustCargoTarget && dualEntry.MarkerFile == "Cargo.toml + pom.xml" &&
+            dualEntry.RustReleaseBytes == 6144 && dualEntry.Bytes == 1792,
+            "Cargo.toml + pom.xml coexistence must preserve Rust target protection and include cross-compile target\\<triple>\\release while excluding target\\doc\\release.");
+
+        var dualPlan = BuildArtifactCleaner.Prepare(rustScan, new[] { dualEntry }, keepRustRelease: true);
+        var dualDry = BuildArtifactCleaner.DryRun(dualPlan, CancellationToken.None);
+        Require(dualDry.Eligible == 1 && dualDry.EligibleBytes == 1792,
+            "DryRun with cross-compile release must estimate 1792 cleanable bytes.");
+
+        var dualOutcome = BuildArtifactCleaner.Execute(dualPlan, CancellationToken.None);
+        BuildArtifactRemainingSnapshot dualRem;
+        Require(dualOutcome.DeletedItems == 1 && dualOutcome.PreservedRustReleaseCount == 2 &&
+            dualOutcome.DeletedBytes == 1792 &&
+            File.Exists(hostRelease) && File.Exists(wasmRelease) &&
+            !File.Exists(hostDebug) && !File.Exists(wasmDebug) && !File.Exists(docRelease) &&
+            dualOutcome.RemainingItems.TryGetValue(dualTarget, out dualRem) &&
+            dualRem.TotalBytesRaw == 6144 && dualRem.RustReleaseBytes == 6144,
+            "Execute must preserve both target\\release and target\\wasm32-unknown-unknown\\release while removing debug and doc artifacts.");
+
+        // 4. CleanupEngine NTFS case-insensitive path matching (lowercase drive letter & mismatched folder case).
+        var caseParent = Directory.CreateDirectory(Path.Combine(sandbox, "CaseParent")).FullName;
+        var caseTarget = Directory.CreateDirectory(Path.Combine(caseParent, "MixedCaseCache")).FullName;
+        var staleCaseFile = OldFile(caseTarget, "old-case.tmp", 512);
+        var mismatchedCaseSource = Char.ToLowerInvariant(caseParent[0]) +
+            caseTarget.Substring(1).Replace("MixedCaseCache", "mixedcasecache");
+        var caseEngine = new CleanupEngine(new DiskScanner(), Path.GetPathRoot(root),
+            new[] { new CleanupSource("case", "CaseTmp", mismatchedCaseSource) }, false);
+        var casePreview = caseEngine.Preview(CancellationToken.None);
+        Require(casePreview.Items.Single().Count == 1, "CleanupEngine must inspect paths case-insensitively on NTFS.");
+        var casePlan = caseEngine.Prepare(new[] { "case" }, CancellationToken.None);
+        var caseDry = caseEngine.DryRun(casePlan, casePlan.Files, CancellationToken.None);
+        var caseOutcome = caseEngine.Execute(casePlan, CancellationToken.None, null, casePlan.Files);
+        Require(caseDry.Eligible == 1 && caseOutcome.Deleted == 1 && !File.Exists(staleCaseFile),
+            "CleanupEngine DryRun and Execute must succeed even when CleanupSource uses different drive/folder casing.");
+
+        Console.WriteLine("PASS: v1.2.1 Git index guard, post-prepare locked file protection, Rust cross-compile release preservation, and CleanupEngine case-insensitivity.");
+    }
+
+    private static void WriteGitIndexV2(string indexPath, params string[] trackedRelPaths)
+    {
+        using (var ms = new MemoryStream())
+        using (var bw = new BinaryWriter(ms))
+        {
+            bw.Write(new byte[] { (byte)'D', (byte)'I', (byte)'R', (byte)'C' });
+            WriteUInt32BigEndian(bw, 2);
+            WriteUInt32BigEndian(bw, (uint)(trackedRelPaths == null ? 0 : trackedRelPaths.Length));
+            if (trackedRelPaths != null)
+            {
+                foreach (var rel in trackedRelPaths)
+                {
+                    var nameBytes = System.Text.Encoding.UTF8.GetBytes(rel.Replace('\\', '/'));
+                    for (int z = 0; z < 60; z++) bw.Write((byte)0);
+                    ushort flags = (ushort)Math.Min(nameBytes.Length, 0x0FFF);
+                    WriteUInt16BigEndian(bw, flags);
+                    bw.Write(nameBytes);
+                    int lenNoNul = 62 + nameBytes.Length;
+                    int padded = (lenNoNul + 8) & ~7;
+                    for (int pad = lenNoNul; pad < padded; pad++) bw.Write((byte)0);
+                }
+            }
+            bw.Write(new byte[20]);
+            File.WriteAllBytes(indexPath, ms.ToArray());
+        }
+    }
+
+    private static void WriteUInt32BigEndian(BinaryWriter bw, uint value)
+    {
+        bw.Write((byte)((value >> 24) & 0xFF));
+        bw.Write((byte)((value >> 16) & 0xFF));
+        bw.Write((byte)((value >> 8) & 0xFF));
+        bw.Write((byte)(value & 0xFF));
+    }
+
+    private static void WriteUInt16BigEndian(BinaryWriter bw, ushort value)
+    {
+        bw.Write((byte)((value >> 8) & 0xFF));
+        bw.Write((byte)(value & 0xFF));
     }
 
     private static string WriteSimpleCacheEntry(string directory, string name)

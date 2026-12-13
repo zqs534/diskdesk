@@ -32,8 +32,11 @@ namespace DiskDesk
         public int DirectoryCount { get; set; }
         public DateTime ArtifactLastWriteUtc { get; set; }
         public DateTime ProjectLastActiveUtc { get; set; }
+        public string BlockReason { get; set; }
         public bool Selected { get; set; }
         internal string DirectoryKey { get; set; }
+
+        public bool CanDelete { get { return String.IsNullOrEmpty(BlockReason); } }
 
         public bool HasRustRelease
         {
@@ -139,20 +142,47 @@ namespace DiskDesk
         }
     }
 
+    internal sealed class LockedArtifactFile
+    {
+        public string Path;
+        public FileIdentity Identity;
+    }
+
+    internal sealed class LockedArtifactItem
+    {
+        public BuildArtifactEntry Entry;
+        public bool PreserveRustRelease;
+        public readonly List<LockedArtifactFile> Files = new List<LockedArtifactFile>();
+        public readonly List<string> DirectoriesBottomUp = new List<string>();
+        public readonly List<string> PreservedReleaseDirs = new List<string>();
+        public readonly HashSet<string> PreservedAncestors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public int SkippedAtPrepare;
+        public readonly List<string> PrepareNotes = new List<string>();
+    }
+
     internal sealed class BuildArtifactPlan
     {
         private int consumed;
         public readonly BuildArtifactScanResult Scan;
         public readonly IReadOnlyList<BuildArtifactEntry> Items;
+        internal readonly IReadOnlyList<LockedArtifactItem> LockedItems;
         public readonly bool KeepRustRelease;
         public readonly long Bytes;
 
-        internal BuildArtifactPlan(BuildArtifactScanResult scan, List<BuildArtifactEntry> items, bool keepRustRelease)
+        internal BuildArtifactPlan(BuildArtifactScanResult scan, List<LockedArtifactItem> lockedItems, bool keepRustRelease)
         {
             Scan = scan;
             KeepRustRelease = keepRustRelease;
-            Items = new List<BuildArtifactEntry>(items).AsReadOnly();
-            Bytes = Items.Sum(item => item.EffectiveBytes(keepRustRelease));
+            LockedItems = new List<LockedArtifactItem>(lockedItems).AsReadOnly();
+            Items = lockedItems.Select(x => x.Entry).ToList().AsReadOnly();
+            long total = 0;
+            for (int i = 0; i < lockedItems.Count; i++)
+            {
+                var files = lockedItems[i].Files;
+                for (int j = 0; j < files.Count; j++)
+                    total += files[j].Identity.Bytes;
+            }
+            Bytes = total;
         }
 
         public void Consume()
@@ -225,6 +255,7 @@ namespace DiskDesk
     {
         public const string AllCategories = "全部";
 
+        private const int MaxScannedFilesPerProject = 200000;
         private const int MaxSourceFilesPerProject = 50000;
         private const uint InvalidAttributes = 0xffffffff;
         private const uint DirectoryAttribute = 0x10;
@@ -253,20 +284,29 @@ namespace DiskDesk
             "build", ".gradle", ".venv", "venv", "__pycache__"
         };
 
+        private static readonly HashSet<string> ExcludedRustTargetLevel1 = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "debug", "release", "doc", "package", "tmp"
+        };
+
         private sealed class ParentMarkers
         {
             public string PackageJson;
-            public string RustOrMaven;
+            public string CargoToml;
+            public string PomXml;
             public string DotNetProject;
             public string GradleMarker;
             public string PythonEnvMarker;
             public string PythonSourceFile;
 
+            public bool HasCargoToml { get { return CargoToml != null; } }
+            public bool HasPomXml { get { return PomXml != null; } }
+
             public bool HasAnyProjectMarker
             {
                 get
                 {
-                    return PackageJson != null || RustOrMaven != null || DotNetProject != null ||
+                    return PackageJson != null || CargoToml != null || PomXml != null || DotNetProject != null ||
                         GradleMarker != null || PythonEnvMarker != null;
                 }
             }
@@ -276,8 +316,10 @@ namespace DiskDesk
                 if (String.IsNullOrEmpty(fileName)) return;
                 if (PackageJson == null && EqualsIgnoreCase(fileName, "package.json"))
                     PackageJson = fileName;
-                if (RustOrMaven == null && (EqualsIgnoreCase(fileName, "Cargo.toml") || EqualsIgnoreCase(fileName, "pom.xml")))
-                    RustOrMaven = fileName;
+                if (CargoToml == null && EqualsIgnoreCase(fileName, "Cargo.toml"))
+                    CargoToml = fileName;
+                if (PomXml == null && EqualsIgnoreCase(fileName, "pom.xml"))
+                    PomXml = fileName;
                 if (DotNetProject == null &&
                     (fileName.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) ||
                      fileName.EndsWith(".fsproj", StringComparison.OrdinalIgnoreCase) ||
@@ -308,19 +350,16 @@ namespace DiskDesk
             public DateTime WriteUtc;
         }
 
+        private sealed class SnapshotDirFrame
+        {
+            public string Path;
+            public bool Expanded;
+        }
+
         private sealed class FolderFrame
         {
             public string Path;
             public DateTime WriteUtc;
-        }
-
-        private sealed class DeleteDirFrame
-        {
-            public string Path;
-            public bool Expanded;
-            public bool HasSkippedChildren;
-            public bool HasIntentionalPreserve;
-            public readonly List<string> Files = new List<string>();
         }
 
         public static string ValidateScanRoot(string folderPath, DuplicatePathEnvironment env = null)
@@ -356,6 +395,7 @@ namespace DiskDesk
 
             var sourceActivityCache = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
             var markerPresenceCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            var gitIndexCache = new Dictionary<string, GitIndexSnapshot>(StringComparer.OrdinalIgnoreCase);
 
             var stack = new Stack<FolderFrame>();
             stack.Push(new FolderFrame { Path = root, WriteUtc = SafeDirectoryWriteUtc(root) });
@@ -378,7 +418,7 @@ namespace DiskDesk
                 var markers = new ParentMarkers();
                 var subdirs = new List<SubdirCandidate>();
                 var parentTopWriteUtc = DateTime.MinValue;
-                string gitPath = null;
+                bool hasGitEntryHere = false;
 
                 VisitDirectory(folder, result, token, (entry, entryPath) =>
                 {
@@ -388,13 +428,13 @@ namespace DiskDesk
                         return;
                     }
                     var writeUtc = FileTimeUtc(entry.WriteLow, entry.WriteHigh);
+                    if (EqualsIgnoreCase(entry.Name, ".git"))
+                    {
+                        hasGitEntryHere = true;
+                        return;
+                    }
                     if (entry.IsDirectory)
                     {
-                        if (EqualsIgnoreCase(entry.Name, ".git"))
-                        {
-                            gitPath = entryPath;
-                            return;
-                        }
                         if (guarded.Contains(entryPath) || DuplicateFinder.ProtectedReason(entryPath, activeEnv) != null)
                         {
                             result.SkippedProtected++;
@@ -411,9 +451,9 @@ namespace DiskDesk
 
                 markerPresenceCache[folder] = markers.HasAnyProjectMarker;
 
-                if (gitPath != null)
+                if (hasGitEntryHere)
                 {
-                    var gitActive = ReadGitActivityUtc(gitPath);
+                    var gitActive = ReadGitActivityUtc(folder);
                     if (gitActive > parentTopWriteUtc) parentTopWriteUtc = gitActive;
                 }
 
@@ -447,7 +487,7 @@ namespace DiskDesk
                         }
 
                         if (progress != null) progress("正在统计产物大小  " + sub.Path);
-                        bool isRustTarget = EqualsIgnoreCase(sub.Name, "target") && EqualsIgnoreCase(markerFile, "Cargo.toml");
+                        bool isRustTarget = EqualsIgnoreCase(sub.Name, "target") && markers.HasCargoToml;
                         long rawBytes;
                         int rawFiles;
                         int dirCount;
@@ -479,6 +519,8 @@ namespace DiskDesk
                             if (sub.WriteUtc > lastActive) lastActive = sub.WriteUtc;
                         }
 
+                        var gitBlock = CheckGitBlockForArtifact(folder, sub.Path, gitIndexCache);
+
                         var entry = new BuildArtifactEntry
                         {
                             Category = category,
@@ -499,6 +541,7 @@ namespace DiskDesk
                             DirectoryCount = dirCount,
                             ArtifactLastWriteUtc = maxArtifactWriteUtc > sub.WriteUtc ? maxArtifactWriteUtc : sub.WriteUtc,
                             ProjectLastActiveUtc = lastActive,
+                            BlockReason = gitBlock,
                             Selected = false,
                             DirectoryKey = dirKey
                         };
@@ -578,10 +621,12 @@ namespace DiskDesk
             return days > 0 ? days : 0;
         }
 
-        public static BuildArtifactPlan Prepare(BuildArtifactScanResult scan, IEnumerable<BuildArtifactEntry> selected, bool? keepRustRelease = null)
+        public static BuildArtifactPlan Prepare(BuildArtifactScanResult scan, IEnumerable<BuildArtifactEntry> selected,
+            bool? keepRustRelease = null, CancellationToken token = default(CancellationToken))
         {
             if (scan == null) throw new ArgumentNullException("scan");
             if (selected == null) throw new ArgumentNullException("selected");
+            token.ThrowIfCancellationRequested();
             var guarded = DuplicateFinder.ReadVerifiedProtection(scan.Protection);
             bool effectiveKeepRelease = keepRustRelease.HasValue ? keepRustRelease.Value : scan.KeepRustRelease;
 
@@ -591,19 +636,25 @@ namespace DiskDesk
 
             var known = new HashSet<BuildArtifactEntry>(scan.Items);
             var seen = new HashSet<BuildArtifactEntry>();
+            var gitCache = new Dictionary<string, GitIndexSnapshot>(StringComparer.OrdinalIgnoreCase);
+            var lockedItems = new List<LockedArtifactItem>(list.Count);
             foreach (var item in list)
             {
+                token.ThrowIfCancellationRequested();
                 if (!known.Contains(item))
                     throw new InvalidOperationException("所选构建产物不属于当前扫描结果，请重新扫描。");
                 if (!seen.Add(item))
                     throw new InvalidOperationException("存在重复选择的构建产物：" + item.Path);
 
-                var block = ValidateEntryStillSafe(item, guarded, scan.Env);
+                var block = ValidateEntryStillSafe(item, guarded, scan.Env, gitCache);
                 if (block != null)
                     throw new IOException(block + "：" + item.Path);
+
+                bool preserveRelease = effectiveKeepRelease && item.IsRustCargoTarget;
+                lockedItems.Add(SnapshotArtifactTree(item, preserveRelease, guarded, scan.Env, token));
             }
 
-            return new BuildArtifactPlan(scan, list, effectiveKeepRelease);
+            return new BuildArtifactPlan(scan, lockedItems, effectiveKeepRelease);
         }
 
         public static BuildArtifactDryRunResult DryRun(BuildArtifactPlan plan, CancellationToken token)
@@ -611,20 +662,41 @@ namespace DiskDesk
             if (plan == null) throw new ArgumentNullException("plan");
             token.ThrowIfCancellationRequested();
             var guarded = DuplicateFinder.ReadVerifiedProtection(plan.Scan.Protection);
+            var gitCache = new Dictionary<string, GitIndexSnapshot>(StringComparer.OrdinalIgnoreCase);
 
             int eligible = 0;
             long eligibleBytes = 0;
             var details = new List<string>();
-            foreach (var item in plan.Items)
+            foreach (var locked in plan.LockedItems)
             {
                 token.ThrowIfCancellationRequested();
-                var block = ValidateEntryStillSafe(item, guarded, plan.Scan.Env);
+                var item = locked.Entry;
+                var block = ValidateEntryStillSafe(item, guarded, plan.Scan.Env, gitCache);
                 if (block == null)
                 {
+                    long unchangedBytes = 0;
+                    int changedFiles = 0;
+                    for (int i = 0; i < locked.Files.Count; i++)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        var file = locked.Files[i];
+                        var reason = FileIdentity.VerifyArtifactUnchanged(file.Path, file.Identity);
+                        if (reason == null)
+                            unchangedBytes += file.Identity.Bytes;
+                        else
+                        {
+                            changedFiles++;
+                            if (details.Count < 100)
+                                details.Add(reason + " · " + file.Path);
+                        }
+                    }
+
                     eligible++;
-                    eligibleBytes += item.EffectiveBytes(plan.KeepRustRelease);
-                    if (plan.KeepRustRelease && item.HasRustRelease && details.Count < 100)
-                        details.Add("已设置保留 target\\release（约 " + item.RustReleaseSize + "） · " + item.Path);
+                    eligibleBytes += unchangedBytes;
+                    if (locked.PreserveRustRelease && locked.PreservedReleaseDirs.Count > 0 && details.Count < 100)
+                        details.Add("已设置保留 Rust release（" + locked.PreservedReleaseDirs.Count + " 处，约 " + item.RustReleaseSize + "） · " + item.Path);
+                    if (changedFiles > 0 && details.Count < 100)
+                        details.Add("预览后有 " + changedFiles + " 个已锁定文件发生变化，执行时将跳过 · " + item.Path);
                 }
                 else if (details.Count < 100)
                 {
@@ -643,14 +715,16 @@ namespace DiskDesk
 
             var outcome = new BuildArtifactDeleteOutcome { FreeBefore = ReadFreeSpace(plan.Scan.DriveRoot) };
 
-            for (int i = 0; i < plan.Items.Count; i++)
+            for (int i = 0; i < plan.LockedItems.Count; i++)
             {
                 try
                 {
                     token.ThrowIfCancellationRequested();
                     guarded = DuplicateFinder.ReadVerifiedProtection(plan.Scan.Protection);
-                    var item = plan.Items[i];
-                    var block = ValidateEntryStillSafe(item, guarded, plan.Scan.Env);
+                    var locked = plan.LockedItems[i];
+                    var item = locked.Entry;
+                    var gitCache = new Dictionary<string, GitIndexSnapshot>(StringComparer.OrdinalIgnoreCase);
+                    var block = ValidateEntryStillSafe(item, guarded, plan.Scan.Env, gitCache);
                     if (block != null)
                     {
                         outcome.SkippedItems++;
@@ -659,17 +733,18 @@ namespace DiskDesk
                     }
 
                     if (progress != null) progress("正在安全清理构建产物  " + item.Path);
-                    bool preserveRelease = plan.KeepRustRelease && item.IsRustCargoTarget;
-                    DeleteArtifactTree(item.Path, preserveRelease, item.IsRustCargoTarget, guarded, plan.Scan.Env, outcome, token);
+                    token.ThrowIfCancellationRequested();
+                    DeleteLockedArtifactItem(locked, guarded, plan.Scan.Env, outcome, token);
                 }
                 catch (OperationCanceledException)
                 {
                     outcome.Cancelled = true;
-                    outcome.NotProcessed = plan.Items.Count - i;
-                    if (i < plan.Items.Count)
+                    outcome.NotProcessed = plan.LockedItems.Count - i;
+                    if (i < plan.LockedItems.Count)
                     {
-                        var partial = TryMeasureRemainingSnapshot(plan.Items[i].Path, plan.Items[i].IsRustCargoTarget, guarded, plan.Scan.Env);
-                        if (partial != null) outcome.RemainingItems[plan.Items[i].Path] = partial;
+                        var cancelledItem = plan.LockedItems[i].Entry;
+                        var partial = TryMeasureRemainingSnapshot(cancelledItem.Path, cancelledItem.IsRustCargoTarget, guarded, plan.Scan.Env);
+                        if (partial != null) outcome.RemainingItems[cancelledItem.Path] = partial;
                     }
                     break;
                 }
@@ -711,7 +786,7 @@ namespace DiskDesk
 
             for (int i = 0; i < chain.Count; i++)
             {
-                if (PlainDirectoryExists(Path.Combine(chain[i], ".git")))
+                if (GitIndexReader.HasPlainGitEntry(chain[i]))
                     return chain[i];
             }
 
@@ -738,16 +813,17 @@ namespace DiskDesk
         private static DateTime ComputeProjectSourceActivityUtc(string projectRoot, DirectoryProtection guarded,
             DuplicatePathEnvironment env, CancellationToken token)
         {
-            var latest = ReadGitActivityUtc(Path.Combine(projectRoot, ".git"));
-            int visitedFiles = 0;
-            var stack = new Stack<string>();
-            stack.Push(projectRoot);
+            var latest = ReadGitActivityUtc(projectRoot);
+            int scannedFiles = 0;
+            int sourceFiles = 0;
+            var queue = new Queue<string>();
+            queue.Enqueue(projectRoot);
 
-            while (stack.Count != 0)
+            while (queue.Count != 0)
             {
                 token.ThrowIfCancellationRequested();
-                if (visitedFiles >= MaxSourceFilesPerProject) break;
-                var current = stack.Pop();
+                if (scannedFiles >= MaxScannedFilesPerProject || sourceFiles >= MaxSourceFilesPerProject) break;
+                var current = queue.Dequeue();
                 if (!PlainDirectoryExists(current)) continue;
                 if (guarded.Contains(current) || DuplicateFinder.ProtectedReason(current, env) != null) continue;
 
@@ -777,18 +853,19 @@ namespace DiskDesk
                             {
                                 continue;
                             }
-                            stack.Push(entryPath);
+                            queue.Enqueue(entryPath);
                             continue;
                         }
 
                         if (!IsSafeMarkerFile(entry.Attributes)) continue;
-                        visitedFiles++;
+                        scannedFiles++;
                         if (IsSourceFileExtension(entry.Name))
                         {
+                            sourceFiles++;
                             var writeUtc = FileTimeUtc(entry.WriteLow, entry.WriteHigh);
                             if (writeUtc > latest) latest = writeUtc;
                         }
-                        if (visitedFiles >= MaxSourceFilesPerProject) break;
+                        if (scannedFiles >= MaxScannedFilesPerProject || sourceFiles >= MaxSourceFilesPerProject) break;
                     } while (FindNextFile(handle, out entry));
                 }
                 finally { FindClose(handle); }
@@ -797,13 +874,28 @@ namespace DiskDesk
             return latest;
         }
 
+        private static string CheckGitBlockForArtifact(string projectDir, string artifactPath, Dictionary<string, GitIndexSnapshot> gitCache)
+        {
+            var repoRoot = GitIndexReader.FindEnclosingRepoRoot(projectDir);
+            if (String.IsNullOrEmpty(repoRoot)) return null;
+
+            GitIndexSnapshot snapshot;
+            if (gitCache == null || !gitCache.TryGetValue(repoRoot, out snapshot))
+            {
+                snapshot = GitIndexReader.ReadForRepo(repoRoot);
+                if (gitCache != null) gitCache[repoRoot] = snapshot;
+            }
+            return snapshot != null ? snapshot.CheckArtifactBlock(artifactPath) : null;
+        }
+
         private static bool IsSourceFileExtension(string fileName)
         {
             var ext = Path.GetExtension(fileName);
             return !String.IsNullOrEmpty(ext) && SourceExtensions.Contains(ext);
         }
 
-        private static string ValidateEntryStillSafe(BuildArtifactEntry item, DirectoryProtection guarded, DuplicatePathEnvironment env)
+        private static string ValidateEntryStillSafe(BuildArtifactEntry item, DirectoryProtection guarded,
+            DuplicatePathEnvironment env, Dictionary<string, GitIndexSnapshot> gitCache)
         {
             if (item == null || String.IsNullOrWhiteSpace(item.Path) || String.IsNullOrWhiteSpace(item.ProjectDir))
                 return "构建产物路径无效";
@@ -835,6 +927,9 @@ namespace DiskDesk
                 return "父目录不再存在对应的项目特征文件";
             if (IsVirtualEnvName(item.Name) && !HasPlainPyvenvCfg(item.Path))
                 return "虚拟环境目录缺少有效的 pyvenv.cfg 标识文件";
+            var gitBlock = CheckGitBlockForArtifact(item.ProjectDir, item.Path, gitCache);
+            if (gitBlock != null)
+                return gitBlock;
             return null;
         }
 
@@ -918,10 +1013,22 @@ namespace DiskDesk
             }
             if (EqualsIgnoreCase(artifactName, "target"))
             {
-                if (markers.RustOrMaven != null)
+                if (markers.HasCargoToml && markers.HasPomXml)
                 {
                     category = "Rust / Maven 构建";
-                    markerFile = markers.RustOrMaven;
+                    markerFile = "Cargo.toml + pom.xml";
+                    return true;
+                }
+                if (markers.HasCargoToml)
+                {
+                    category = "Rust / Maven 构建";
+                    markerFile = markers.CargoToml;
+                    return true;
+                }
+                if (markers.HasPomXml)
+                {
+                    category = "Rust / Maven 构建";
+                    markerFile = markers.PomXml;
                     return true;
                 }
                 return false;
@@ -970,6 +1077,45 @@ namespace DiskDesk
             return false;
         }
 
+        private static bool IsRustTripleDirName(string name)
+        {
+            return !String.IsNullOrWhiteSpace(name) &&
+                !name.StartsWith(".", StringComparison.Ordinal) &&
+                !ExcludedRustTargetLevel1.Contains(name);
+        }
+
+        internal static bool IsRustReleaseDirectory(string targetRoot, string dirPath)
+        {
+            if (String.IsNullOrWhiteSpace(targetRoot) || String.IsNullOrWhiteSpace(dirPath)) return false;
+            var root = targetRoot.TrimEnd('\\');
+            var dir = dirPath.TrimEnd('\\');
+            if (!dir.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase)) return false;
+            var rel = dir.Substring(root.Length + 1);
+            if (EqualsIgnoreCase(rel, "release")) return true;
+            int slash = rel.IndexOf('\\');
+            if (slash <= 0 || rel.IndexOf('\\', slash + 1) >= 0) return false;
+            var triple = rel.Substring(0, slash);
+            var leaf = rel.Substring(slash + 1);
+            return IsRustTripleDirName(triple) && EqualsIgnoreCase(leaf, "release");
+        }
+
+        internal static bool IsInsideRustRelease(string targetRoot, string path)
+        {
+            if (String.IsNullOrWhiteSpace(targetRoot) || String.IsNullOrWhiteSpace(path)) return false;
+            var root = targetRoot.TrimEnd('\\');
+            var p = path.TrimEnd('\\');
+            if (!p.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase)) return false;
+            var rel = p.Substring(root.Length + 1);
+            if (EqualsIgnoreCase(rel, "release") || rel.StartsWith("release\\", StringComparison.OrdinalIgnoreCase))
+                return true;
+            int slash = rel.IndexOf('\\');
+            if (slash <= 0) return false;
+            var triple = rel.Substring(0, slash);
+            if (!IsRustTripleDirName(triple)) return false;
+            var rest = rel.Substring(slash + 1);
+            return EqualsIgnoreCase(rest, "release") || rest.StartsWith("release\\", StringComparison.OrdinalIgnoreCase);
+        }
+
         private static void MeasureArtifact(string artifactPath, DateTime rootWriteUtc, bool isRustCargoTarget,
             DirectoryProtection guarded, DuplicatePathEnvironment env, BuildArtifactScanResult result, CancellationToken token,
             out long bytes, out int fileCount, out int dirCount, out bool rustReleaseExists,
@@ -983,7 +1129,6 @@ namespace DiskDesk
             int localReleaseFiles = 0;
             DateTime localMaxWriteUtc = rootWriteUtc;
 
-            var releaseRoot = isRustCargoTarget ? Path.Combine(artifactPath, "release") : null;
             var stack = new Stack<string>();
             stack.Push(artifactPath);
             while (stack.Count != 0)
@@ -1002,7 +1147,7 @@ namespace DiskDesk
                     localDirs++;
                 }
 
-                bool inRelease = releaseRoot != null && PortableCopy.Within(releaseRoot, current);
+                bool inRelease = isRustCargoTarget && IsInsideRustRelease(artifactPath, current);
                 if (inRelease) localReleaseExists = true;
 
                 VisitDirectory(current, result, token, (entry, entryPath) =>
@@ -1083,15 +1228,18 @@ namespace DiskDesk
             }
         }
 
-        private static void DeleteArtifactTree(string rootPath, bool preserveRustRelease, bool isRustCargoTarget, DirectoryProtection guarded,
-            DuplicatePathEnvironment env, BuildArtifactDeleteOutcome outcome, CancellationToken token)
+        private static LockedArtifactItem SnapshotArtifactTree(BuildArtifactEntry item, bool preserveRustRelease,
+            DirectoryProtection guarded, DuplicatePathEnvironment env, CancellationToken token)
         {
+            var locked = new LockedArtifactItem
+            {
+                Entry = item,
+                PreserveRustRelease = preserveRustRelease
+            };
             var activeEnv = env ?? DuplicatePathEnvironment.FromSystem();
-            var stack = new Stack<DeleteDirFrame>();
-            stack.Push(new DeleteDirFrame { Path = rootPath });
-            bool rootDeleted = false;
-            bool rootOnlyPreservedRelease = false;
-            bool rootHadPreservedRelease = false;
+            var rootPath = item.Path.TrimEnd('\\');
+            var stack = new Stack<SnapshotDirFrame>();
+            stack.Push(new SnapshotDirFrame { Path = rootPath });
 
             while (stack.Count != 0)
             {
@@ -1102,10 +1250,8 @@ namespace DiskDesk
                     frame.Expanded = true;
                     if (!PlainDirectoryExists(frame.Path))
                     {
-                        frame.HasSkippedChildren = true;
-                        outcome.SkippedFiles++;
-                        AddDetail(outcome.Details, "跳过重解析点或不可访问目录 · " + frame.Path);
-                        if (stack.Count > 1) MarkParentSkipped(stack, frame);
+                        locked.SkippedAtPrepare++;
+                        AddDetail(locked.PrepareNotes, "跳过重解析点或不可访问目录 · " + frame.Path);
                         stack.Pop();
                         continue;
                     }
@@ -1121,13 +1267,12 @@ namespace DiskDesk
                     }
                     if (handle == InvalidHandle)
                     {
-                        frame.HasSkippedChildren = true;
-                        outcome.SkippedFiles++;
-                        AddDetail(outcome.Details, "无法枚举目录（错误 " + last + "） · " + frame.Path);
+                        locked.SkippedAtPrepare++;
+                        AddDetail(locked.PrepareNotes, "无法枚举目录（错误 " + last + "） · " + frame.Path);
+                        stack.Pop();
                         continue;
                     }
 
-                    bool isRootFrame = EqualsIgnoreCase(frame.Path, rootPath);
                     var subdirs = new List<string>();
                     try
                     {
@@ -1139,9 +1284,8 @@ namespace DiskDesk
 
                             if (entry.IsUnsafeLinkOrCloud)
                             {
-                                frame.HasSkippedChildren = true;
-                                outcome.SkippedFiles++;
-                                AddDetail(outcome.Details, "安全跳过重解析点/云占位符 · " + entryPath);
+                                locked.SkippedAtPrepare++;
+                                AddDetail(locked.PrepareNotes, "安全跳过重解析点/云占位符 · " + entryPath);
                                 continue;
                             }
                             if (EqualsIgnoreCase(entry.Name, ".git") ||
@@ -1149,155 +1293,156 @@ namespace DiskDesk
                                 guarded.Contains(entryPath) ||
                                 DuplicateFinder.ProtectedReason(entryPath, activeEnv) != null)
                             {
-                                frame.HasSkippedChildren = true;
-                                outcome.SkippedFiles++;
-                                AddDetail(outcome.Details, "安全跳过受保护路径 · " + entryPath);
+                                locked.SkippedAtPrepare++;
+                                AddDetail(locked.PrepareNotes, "安全跳过受保护路径 · " + entryPath);
                                 continue;
                             }
-                            if (isRootFrame && preserveRustRelease && entry.IsDirectory && EqualsIgnoreCase(entry.Name, "release"))
+                            if (entry.IsDirectory)
                             {
-                                frame.HasIntentionalPreserve = true;
-                                rootHadPreservedRelease = true;
-                                outcome.PreservedRustReleaseCount++;
-                                AddDetail(outcome.Details, "已按设置保留 Rust 发布产物目录 · " + entryPath);
+                                if (preserveRustRelease && IsRustReleaseDirectory(rootPath, entryPath))
+                                {
+                                    locked.PreservedReleaseDirs.Add(entryPath);
+                                    AddPreservedAncestors(locked.PreservedAncestors, rootPath, frame.Path);
+                                    AddDetail(locked.PrepareNotes, "已锁定保留 Rust 发布产物目录 · " + entryPath);
+                                    continue;
+                                }
+                                subdirs.Add(entryPath);
                                 continue;
                             }
 
-                            if (entry.IsDirectory) subdirs.Add(entryPath);
-                            else frame.Files.Add(entryPath);
+                            if ((entry.Attributes & HiddenOrSystemFileSkip) != 0)
+                            {
+                                locked.SkippedAtPrepare++;
+                                continue;
+                            }
+
+                            FileIdentity identity;
+                            uint links;
+                            string fileReason;
+                            if (FileIdentity.TryReadArtifact(entryPath, out identity, out links, out fileReason))
+                            {
+                                locked.Files.Add(new LockedArtifactFile { Path = entryPath, Identity = identity });
+                            }
+                            else
+                            {
+                                locked.SkippedAtPrepare++;
+                                AddDetail(locked.PrepareNotes, (fileReason ?? "跳过文件") + " · " + entryPath);
+                            }
                         } while (FindNextFile(handle, out entry));
                         last = Marshal.GetLastWin32Error();
-                        if (last != 18) frame.HasSkippedChildren = true;
+                        if (last != 18)
+                        {
+                            locked.SkippedAtPrepare++;
+                            AddDetail(locked.PrepareNotes, "枚举目录未完整结束（错误 " + last + "） · " + frame.Path);
+                        }
                     }
                     finally { FindClose(handle); }
 
                     for (int i = 0; i < subdirs.Count; i++)
-                        stack.Push(new DeleteDirFrame { Path = subdirs[i] });
+                        stack.Push(new SnapshotDirFrame { Path = subdirs[i] });
                     continue;
                 }
 
-                for (int i = 0; i < frame.Files.Count; i++)
-                {
-                    token.ThrowIfCancellationRequested();
-                    long deletedBytes;
-                    string reason;
-                    if (DeletePlainFileByHandle(frame.Files[i], out deletedBytes, out reason))
-                    {
-                        outcome.DeletedFiles++;
-                        outcome.DeletedBytes += deletedBytes;
-                    }
-                    else
-                    {
-                        frame.HasSkippedChildren = true;
-                        outcome.SkippedFiles++;
-                        AddDetail(outcome.Details, (reason ?? "跳过文件") + " · " + frame.Files[i]);
-                    }
-                }
-
                 stack.Pop();
-                if (frame.HasSkippedChildren)
+                locked.DirectoriesBottomUp.Add(frame.Path);
+            }
+
+            return locked;
+        }
+
+        private static void AddPreservedAncestors(HashSet<string> set, string rootPath, string leafAncestor)
+        {
+            var normRoot = rootPath.TrimEnd('\\');
+            var cursor = String.IsNullOrEmpty(leafAncestor) ? normRoot : leafAncestor.TrimEnd('\\');
+            while (!String.IsNullOrEmpty(cursor))
+            {
+                set.Add(cursor);
+                if (EqualsIgnoreCase(cursor, normRoot)) break;
+                var parent = Path.GetDirectoryName(cursor);
+                if (String.IsNullOrEmpty(parent) || EqualsIgnoreCase(parent, cursor)) break;
+                cursor = parent.TrimEnd('\\');
+            }
+        }
+
+        private static void DeleteLockedArtifactItem(LockedArtifactItem locked, DirectoryProtection guarded,
+            DuplicatePathEnvironment env, BuildArtifactDeleteOutcome outcome, CancellationToken token)
+        {
+            var rootPath = locked.Entry.Path.TrimEnd('\\');
+            var activeEnv = env ?? DuplicatePathEnvironment.FromSystem();
+            bool hadSkipped = locked.SkippedAtPrepare > 0;
+            outcome.SkippedFiles += locked.SkippedAtPrepare;
+            for (int i = 0; i < locked.PrepareNotes.Count; i++)
+                AddDetail(outcome.Details, locked.PrepareNotes[i]);
+            outcome.PreservedRustReleaseCount += locked.PreservedReleaseDirs.Count;
+
+            for (int i = 0; i < locked.Files.Count; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                var lockedFile = locked.Files[i];
+                long deletedBytes;
+                string reason = FileIdentity.DeleteArtifactVerified(lockedFile.Path, lockedFile.Identity, out deletedBytes);
+                if (reason == null)
                 {
-                    if (stack.Count > 0) stack.Peek().HasSkippedChildren = true;
-                }
-                else if (frame.HasIntentionalPreserve)
-                {
-                    if (stack.Count > 0) stack.Peek().HasIntentionalPreserve = true;
-                    else rootOnlyPreservedRelease = true;
+                    outcome.DeletedFiles++;
+                    outcome.DeletedBytes += deletedBytes;
                 }
                 else
                 {
-                    token.ThrowIfCancellationRequested();
-                    string dirReason;
-                    if (DeleteEmptyPlainDirectoryByHandle(frame.Path, out dirReason))
-                    {
-                        if (stack.Count == 0) rootDeleted = true;
-                        else outcome.DeletedDirectories++;
-                    }
-                    else
-                    {
-                        if (stack.Count > 0) stack.Peek().HasSkippedChildren = true;
-                        AddDetail(outcome.Details, (dirReason ?? "保留目录") + " · " + frame.Path);
-                    }
+                    hadSkipped = true;
+                    outcome.SkippedFiles++;
+                    AddDetail(outcome.Details, reason + " · " + lockedFile.Path);
+                }
+            }
+
+            bool rootDeleted = false;
+            bool hadUnremovedNonRelease = false;
+            for (int i = 0; i < locked.DirectoriesBottomUp.Count; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                var dirPath = locked.DirectoriesBottomUp[i];
+                if (locked.PreservedAncestors.Contains(dirPath))
+                    continue;
+
+                string dirReason;
+                if (DeleteEmptyPlainDirectoryByHandle(dirPath, out dirReason))
+                {
+                    if (EqualsIgnoreCase(dirPath, rootPath)) rootDeleted = true;
+                    else outcome.DeletedDirectories++;
+                }
+                else
+                {
+                    hadUnremovedNonRelease = true;
+                    AddDetail(outcome.Details, (dirReason ?? "保留目录") + " · " + dirPath);
                 }
             }
 
             if (rootDeleted)
             {
                 outcome.DeletedItems++;
-                outcome.DeletedItemPaths.Add(rootPath);
-            }
-            else if (rootOnlyPreservedRelease)
-            {
-                outcome.DeletedItems++;
-                outcome.PreservedItemPaths.Add(rootPath);
-                var rem = TryMeasureRemainingSnapshot(rootPath, isRustCargoTarget, guarded, activeEnv);
-                if (rem != null) outcome.RemainingItems[rootPath] = rem;
-                AddDetail(outcome.Details, "已清理 Rust 调试产物并完整保留 target\\release · " + rootPath);
+                outcome.DeletedItemPaths.Add(locked.Entry.Path);
             }
             else
             {
-                outcome.SkippedItems++;
-                var rem = TryMeasureRemainingSnapshot(rootPath, isRustCargoTarget, guarded, activeEnv);
-                if (rem != null) outcome.RemainingItems[rootPath] = rem;
-                AddDetail(outcome.Details, rootHadPreservedRelease
-                    ? "部分文件或受保护项已安全跳过，已保留 target\\release 及未删目录 · " + rootPath
-                    : "部分文件或受保护项已安全跳过，目录已保留 · " + rootPath);
-            }
-        }
-
-        private static void MarkParentSkipped(Stack<DeleteDirFrame> stack, DeleteDirFrame top)
-        {
-            foreach (var item in stack)
-            {
-                if (!ReferenceEquals(item, top))
+                var rem = TryMeasureRemainingSnapshot(locked.Entry.Path, locked.Entry.IsRustCargoTarget, guarded, activeEnv);
+                bool hasCleanableRemaining = rem != null &&
+                    (locked.PreserveRustRelease
+                        ? rem.TotalFileCountRaw > rem.RustReleaseFileCount || rem.TotalBytesRaw > rem.RustReleaseBytes
+                        : rem.TotalFileCountRaw > 0 || rem.TotalBytesRaw > 0);
+                if (!hadSkipped && !hadUnremovedNonRelease && locked.PreservedReleaseDirs.Count > 0 && !hasCleanableRemaining)
                 {
-                    item.HasSkippedChildren = true;
-                    break;
+                    outcome.DeletedItems++;
+                    outcome.PreservedItemPaths.Add(locked.Entry.Path);
+                    if (rem != null) outcome.RemainingItems[locked.Entry.Path] = rem;
+                    AddDetail(outcome.Details, "已清理 Rust 调试产物并完整保留 release 产物 · " + locked.Entry.Path);
                 }
-            }
-        }
-
-        private static bool DeletePlainFileByHandle(string path, out long bytes, out string reason)
-        {
-            bytes = 0;
-            reason = null;
-            using (var handle = CreateFile(@"\\?\" + path, ReadAttributes | DeleteAccess, 0,
-                IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
-            {
-                if (handle.IsInvalid)
+                else
                 {
-                    reason = Reason(Marshal.GetLastWin32Error());
-                    return false;
+                    outcome.SkippedItems++;
+                    if (rem != null) outcome.RemainingItems[locked.Entry.Path] = rem;
+                    AddDetail(outcome.Details, locked.PreservedReleaseDirs.Count > 0
+                        ? "部分或预览后新增文件已安全跳过，已保留 release 及未删目录 · " + locked.Entry.Path
+                        : "部分或预览后新增文件已安全跳过，目录已保留 · " + locked.Entry.Path);
                 }
-                ByHandle data;
-                if (!GetFileInformationByHandle(handle, out data))
-                {
-                    reason = "无法核实文件属性";
-                    return false;
-                }
-                if ((data.Attributes & (DirectoryAttribute | LinkOrCloudAttributes | HiddenOrSystemFileSkip)) != 0)
-                {
-                    reason = "存在重解析点、云占位符或系统属性，已安全跳过";
-                    return false;
-                }
-                if (data.Links != 1)
-                {
-                    reason = "存在多处硬链接，安全保留";
-                    return false;
-                }
-                if (!MatchesExactFinalPath(handle, path))
-                {
-                    reason = "句柄最终路径与目标不一致，已跳过";
-                    return false;
-                }
-
-                bytes = ((long)data.SizeHigh << 32) | data.SizeLow;
-                if (!DeleteByHandleDisposition(handle, data.Attributes))
-                {
-                    reason = Reason(Marshal.GetLastWin32Error());
-                    return false;
-                }
-                return true;
             }
         }
 
@@ -1358,10 +1503,13 @@ namespace DiskDesk
                 name.ToString().Equals(@"\\?\" + path, StringComparison.OrdinalIgnoreCase);
         }
 
-        private static DateTime ReadGitActivityUtc(string gitDirPath)
+        private static DateTime ReadGitActivityUtc(string projectRoot)
         {
             DateTime latest = DateTime.MinValue;
-            if (!PlainDirectoryExists(gitDirPath)) return latest;
+            string gitDirPath;
+            string ignored;
+            if (!GitIndexReader.TryResolveGitDirectory(projectRoot, out gitDirPath, out ignored))
+                return latest;
             foreach (var name in new[] { "HEAD", "index" })
             {
                 var candidate = Path.Combine(gitDirPath, name);

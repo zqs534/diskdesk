@@ -100,6 +100,10 @@ namespace DiskDesk
                 var pattern = @"((?:[A-Za-z]:)?[\\/]Users[\\/])" + Regex.Escape(name) + @"(?=[\\/]|$|\s|""|'|\)|\]|\||,|;)";
                 result = Regex.Replace(result, pattern, "$1<USER>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
             }
+            var genericUsersWithChildPattern = @"([A-Za-z]:[\\/]Users[\\/])(?!(?:<USER>|Public|Default|Default User|All Users)[\\/])[^\\/\r\n""'<>|]+?(?=[\\/])";
+            result = Regex.Replace(result, genericUsersWithChildPattern, "$1<USER>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            var genericUsersLeafPattern = @"([A-Za-z]:[\\/]Users[\\/])(?!(?:<USER>|Public|Default|Default User|All Users)(?:[\\/]|$|\s|""|'|\)|\]|\||,|;))[^\\/\r\n""'<>|\s]+(?=[\\/]|$|\s|""|'|\)|\]|\||,|;)";
+            result = Regex.Replace(result, genericUsersLeafPattern, "$1<USER>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
             return result;
         }
 

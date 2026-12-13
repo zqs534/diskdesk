@@ -787,6 +787,10 @@ internal static class ReadOnlyChecks
             "Custom UserProfileOverride must remain compatible with standard Users folder paths.");
         Require(DiagnosticReportExporter.RedactText(@"D:\Profiles\ExampleUser2\Desktop", noticeOpts) == @"D:\Profiles\ExampleUser2\Desktop",
             "Custom UserProfileOverride must not partially redact longer folder names such as ExampleUser2.");
+        Require(DiagnosticReportExporter.RedactText(@"C:\Users\AnotherAccount\Desktop", noticeOpts) == @"C:\Users\<USER>\Desktop" &&
+            DiagnosticReportExporter.RedactText(@"D:\Users\Other User\Documents", noticeOpts) == @"D:\Users\<USER>\Documents" &&
+            DiagnosticReportExporter.RedactText(@"C:\Users\Public\Documents", noticeOpts) == @"C:\Users\Public\Documents",
+            "Generic X:\\Users\\<Account>\\ redaction must mask other local accounts while preserving Public and custom prefixes.");
 
         Console.WriteLine("PASS: read-only diagnostic report exporter produces Markdown/HTML, escapes HTML characters, and toggles username redaction.");
     }
@@ -1053,6 +1057,26 @@ internal static class ReadOnlyChecks
             "Degraded drive without SMART counters must evaluate as Unknown and never misreport Healthy.");
         Require(evaluated.Disks[5].Level == DiskHealthLevel.Unknown && evaluated.Disks[5].StatusLabel == "未知",
             "Empty counter object with all null metrics must evaluate as Unknown instead of Healthy.");
+
+        var tempOnlyNull = new DiskHealthInfo
+        {
+            DeviceId = "10", FriendlyName = "Temp Only NullHealth", BusType = "SATA", MediaType = "SSD",
+            TemperatureCelsius = 38, HasReliabilityCounter = true
+        };
+        DiskHealthMonitor.Evaluate(tempOnlyNull);
+        Require(tempOnlyNull.Level == DiskHealthLevel.Unknown &&
+            tempOnlyNull.DegradedReason.Contains("已读取温度（38°C），缺少其他健康信号，整体健康未知"),
+            "Disk with only temperature and missing PhysicalHealthStatus/PredictFailure must evaluate as Unknown.");
+
+        var tempOnlyUnknownStatus = new DiskHealthInfo
+        {
+            DeviceId = "11", FriendlyName = "Temp Only UnknownHealth", BusType = "USB", MediaType = "SSD",
+            PhysicalHealthStatus = 5, TemperatureCelsius = 40, HasReliabilityCounter = true
+        };
+        DiskHealthMonitor.Evaluate(tempOnlyUnknownStatus);
+        Require(tempOnlyUnknownStatus.Level == DiskHealthLevel.Unknown &&
+            tempOnlyUnknownStatus.DegradedReason.Contains("已读取温度（40°C），缺少其他健康信号，整体健康未知"),
+            "Disk with only temperature and Unknown PhysicalHealthStatus (5) must evaluate as Unknown.");
 
         var canceled = false;
         try { DiskHealthMonitor.Inspect(new CancellationToken(true), new FakeDiskHealthProvider(mockReport)); }

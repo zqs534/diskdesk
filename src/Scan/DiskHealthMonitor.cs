@@ -600,6 +600,19 @@ namespace DiskDesk
                 return;
             }
 
+            bool hasNonTempMetric = info.PowerOnHours.HasValue || info.WearPercent.HasValue ||
+                info.ReadErrorsTotal.HasValue || info.WriteErrorsTotal.HasValue || info.MediaErrors.HasValue;
+            bool hasOnlyTemperature = info.TemperatureCelsius.HasValue && !hasNonTempMetric;
+            bool hasPhysicalHealthOk = info.PhysicalHealthStatus.HasValue && info.PhysicalHealthStatus.Value == 0;
+            if (hasOnlyTemperature && !info.PredictFailure.HasValue && !hasPhysicalHealthOk)
+            {
+                info.Level = DiskHealthLevel.Unknown;
+                info.DegradedReason = "已读取温度（" + info.TemperatureCelsius.Value.ToString(CultureInfo.InvariantCulture) +
+                    "°C），缺少其他健康信号，整体健康未知。";
+                info.Advice = "仅获取到温度数据，缺少 SMART 预测状态、磨损度、通电时长及错误计数，无法确认磁盘底层物理健康，重要数据建议定期备份。";
+                return;
+            }
+
             bool hasValidCounter = info.HasReliabilityCounter && HasValidReliabilityMetric(info);
             if (!hasValidCounter && !info.PredictFailure.HasValue)
             {

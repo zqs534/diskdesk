@@ -256,8 +256,11 @@ namespace DiskDesk
         private async void RollbackWin32(Win32MigrationReceipt receipt)
         {
             if (!NativeIdle || receipt == null) return;
-            if (!ui.ConfirmCommand("确认 Win32 迁移回滚", "请先关闭软件。回滚会恢复原安装目录，目标目录和迁移后产生的数据会保留。",
-                "恢复路径\n" + receipt.Source + "\n\n回滚副本\n" + receipt.Backup + "\n\n保留的目标目录\n" + receipt.Destination,
+            if (!ui.ConfirmCommand("确认 Win32 迁移回滚",
+                "请先关闭软件。回滚会恢复原安装目录，但回滚不会合并迁移后在目标目录新增的配置数据；原目录与目标目录均已明确列出，目标目录会保留。",
+                "原安装路径（将恢复为独立实体目录）\n" + receipt.Source +
+                "\n\n回滚副本（将恢复回原路径）\n" + receipt.Backup +
+                "\n\n目标目录（继续保留；迁移后在此目录新增的配置/数据不会自动合并到原路径）\n" + receipt.Destination,
                 "恢复原目录")) return;
             win32Plan = null;
             win32CleanupPlan = null;

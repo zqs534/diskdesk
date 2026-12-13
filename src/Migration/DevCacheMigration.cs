@@ -409,6 +409,14 @@ namespace DiskDesk
                 DevCacheSpec matchedSpec;
                 if (receipt == null || !TryMatchWhitelistedSpec(receipt, file, out matchedSpec))
                     throw new IOException("开发缓存迁移记录未通过校验：" + Path.GetFileName(file));
+                var marker = RestoredMarkerPath(file);
+                if (File.Exists(marker))
+                {
+                    if ((File.GetAttributes(marker) & FileAttributes.ReparsePoint) != 0)
+                        throw new IOException("开发缓存回滚标记路径不安全：" + marker);
+                    continue;
+                }
+                if (receipt.Restored) continue;
                 list.Add(receipt);
             }
             return list;

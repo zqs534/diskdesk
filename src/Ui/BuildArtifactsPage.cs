@@ -102,7 +102,7 @@ namespace DiskDesk
 
             var keepReleaseBox = new CheckBox
             {
-                Content = "保留 Rust target/release 产物（仅清理 debug、incremental 等调试构建目录并按此扣减预估体积）",
+                Content = "保留 Rust target\\release 与交叉编译 release 产物（仅清理 debug、incremental 等调试构建目录并按此扣减预估体积）",
                 IsChecked = artifactKeepRustRelease,
                 IsEnabled = NativeIdle,
                 Margin = new Thickness(0, 10, 0, 0)
@@ -342,15 +342,16 @@ namespace DiskDesk
             var dryRunBtn = ui.Button("仅预演 (DryRun)", RunArtifactDryRun, available: false);
             var deleteBtn = ui.Button("确认删除所选产物", ExecuteArtifactCleanup, "DangerAction", available: false);
             var toolbar = ui.Actions();
-            toolbar.Children.Add(ui.Button("全选可见项 (" + visibleArtifacts.Count + ")", () =>
+            var visibleSelectableCount = visibleArtifacts.Count(x => x.CanDelete);
+            toolbar.Children.Add(ui.Button("全选可见项 (" + visibleSelectableCount + ")", () =>
             {
-                var visibleSet = new HashSet<BuildArtifactEntry>(visibleArtifacts);
+                var visibleSet = new HashSet<BuildArtifactEntry>(visibleArtifacts.Where(x => x.CanDelete));
                 foreach (var item in scan.Items)
                     item.Selected = visibleSet.Contains(item);
                 InvalidateArtifactPreview(preview);
                 artifactOutcome = null;
                 Render();
-            }, available: NativeIdle && visibleArtifacts.Count > 0));
+            }, available: NativeIdle && visibleSelectableCount > 0));
             toolbar.Children.Add(ui.Button("清空勾选", () =>
             {
                 foreach (var item in scan.Items)
@@ -430,15 +431,16 @@ namespace DiskDesk
             var header = new DockPanel();
             var right = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
             right.Children.Add(ui.Text(group.TotalSize + " · " + group.Artifacts.Count + " 项产物", 13, ui.BlueInk, true));
-            bool allPicked = group.Artifacts.All(a => a.Selected);
+            var deletableInGroup = group.Artifacts.Where(a => a.CanDelete).ToList();
+            bool allPicked = deletableInGroup.Count > 0 && deletableInGroup.All(a => a.Selected);
             var groupSelectBtn = ui.Button(allPicked ? "取消本项目" : "全选本项目", () =>
             {
                 bool targetState = !allPicked;
-                foreach (var a in group.Artifacts) a.Selected = targetState;
+                foreach (var a in deletableInGroup) a.Selected = targetState;
                 InvalidateArtifactPreview(preview);
                 artifactOutcome = null;
                 Render();
-            }, available: NativeIdle);
+            }, available: NativeIdle && deletableInGroup.Count > 0);
             groupSelectBtn.Padding = new Thickness(9, 3, 9, 3);
             groupSelectBtn.MinHeight = 26;
             groupSelectBtn.Margin = new Thickness(8, 0, 0, 0);
@@ -496,10 +498,11 @@ namespace DiskDesk
             row.Children.Add(right);
 
             var item = entry;
+            if (!item.CanDelete) item.Selected = false;
             var check = new CheckBox
             {
                 IsChecked = item.Selected,
-                IsEnabled = NativeIdle,
+                IsEnabled = NativeIdle && item.CanDelete,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 10, 0)
             };
@@ -527,6 +530,13 @@ namespace DiskDesk
             var title = ui.Text(titleText, 13, ui.Ink, true);
             title.VerticalAlignment = VerticalAlignment.Center;
             topLine.Children.Add(title);
+            if (!item.CanDelete)
+            {
+                var blockedPill = ui.Pill("受版本控制 · 不可删除", "BadgeDanger");
+                blockedPill.Margin = new Thickness(8, 0, 0, 0);
+                blockedPill.VerticalAlignment = VerticalAlignment.Center;
+                topLine.Children.Add(blockedPill);
+            }
             if (artifactKeepRustRelease && item.HasRustRelease)
             {
                 var relPill = ui.Pill("保留 release (" + item.RustReleaseSize + ")", "BadgeSuccess");
@@ -540,6 +550,8 @@ namespace DiskDesk
             ui.LabelIn(info, "特征：" + item.MarkerFile +
                 (insideProjectCard ? "" : "  ·  最近活跃：" + item.LastActiveText + "（约 " + staleDays + " 天前）"),
                 12, ui.Muted, new Thickness(0, 4, 0, 0));
+            if (!item.CanDelete)
+                ui.LabelIn(info, item.BlockReason, 12, ui.Brush("BadgeDangerText"), new Thickness(0, 2, 0, 0), true);
             ui.LabelIn(info, item.Path, 11, ui.Muted, new Thickness(0, 2, 0, 0));
             row.Children.Add(info);
 

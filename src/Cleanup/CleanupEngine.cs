@@ -19,6 +19,13 @@ namespace DiskDesk
                 | FileAttributes.System | FileAttributes.ReadOnly | FileAttributes.Device;
             return (attrs & (uint)excluded) == 0;
         }
+
+        public static bool ArtifactFile(uint attrs)
+        {
+            const uint excluded = (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Offline
+                | FileAttributes.System | FileAttributes.Device) | 0x40000U | 0x400000U;
+            return (attrs & excluded) == 0;
+        }
     }
 
     internal enum CleanupSourceKind
@@ -535,6 +542,8 @@ namespace DiskDesk
         private long creation;
         private ulong volume, id, highId;
 
+        private uint attributes;
+
         public string PhysicalKey
         {
             get { return volume.ToString("x") + ":" + highId.ToString("x") + ":" + id.ToString("x"); }
@@ -556,6 +565,70 @@ namespace DiskDesk
                 if (!InspectWithLinks(handle, path, false, out identity, out links) || !SingleStream(handle)) return false;
                 physicalKey = identity.PhysicalKey;
                 return true;
+            }
+        }
+
+        public static bool TryReadArtifact(string path, out FileIdentity identity, out uint links, out string reason)
+        {
+            identity = default(FileIdentity);
+            links = 0;
+            reason = null;
+            using (var handle = CreateFile(NativePath(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            {
+                if (handle.IsInvalid)
+                {
+                    reason = Reason(Marshal.GetLastWin32Error());
+                    return false;
+                }
+                if (!InspectWithLinks(handle, path, false, out identity, out links, true))
+                {
+                    reason = "存在重解析点、云占位符或路径异常，已安全跳过";
+                    return false;
+                }
+                if (links != 1)
+                {
+                    reason = "存在多处硬链接，安全保留";
+                    return false;
+                }
+                return true;
+            }
+        }
+
+        public static string VerifyArtifactUnchanged(string path, FileIdentity expected)
+        {
+            using (var handle = CreateFile(NativePath(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            {
+                if (handle.IsInvalid) return Reason(Marshal.GetLastWin32Error());
+                FileIdentity current;
+                uint links;
+                if (!InspectWithLinks(handle, path, true, out current, out links, true) || !current.Matches(expected))
+                    return "文件身份或内容在预览后已发生变化";
+                return null;
+            }
+        }
+
+        public static string DeleteArtifactVerified(string path, FileIdentity expected, out long deletedBytes)
+        {
+            deletedBytes = 0;
+            using (var handle = CreateFile(NativePath(path), ReadAttributes | DeleteAccess, 0, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            {
+                if (handle.IsInvalid) return Reason(Marshal.GetLastWin32Error());
+                FileIdentity current;
+                uint links;
+                if (!InspectWithLinks(handle, path, true, out current, out links, true) || !current.Matches(expected))
+                    return "文件自预览后已变化或存在多处硬链接，已安全跳过";
+                deletedBytes = current.Bytes;
+                if ((current.attributes & (uint)FileAttributes.ReadOnly) != 0)
+                {
+                    uint disposition = 0x11;
+                    if (!SetDispositionEx(handle, 21, ref disposition, 4))
+                        return Reason(Marshal.GetLastWin32Error());
+                    return null;
+                }
+                byte delete = 1;
+                if (!SetFileInformationByHandle(handle, 4, ref delete, 1))
+                    return Reason(Marshal.GetLastWin32Error());
+                return null;
             }
         }
 
@@ -711,14 +784,16 @@ namespace DiskDesk
             return InspectWithLinks(handle, path, true, out info, out links);
         }
 
-        private static bool InspectWithLinks(SafeFileHandle handle, string path, bool requireSingleLink, out FileIdentity info, out uint links)
+        private static bool InspectWithLinks(SafeFileHandle handle, string path, bool requireSingleLink, out FileIdentity info, out uint links, bool allowReadOnly = false)
         {
             info = default(FileIdentity);
             links = 0;
             if (handle.IsInvalid) return false;
             ByHandle data;
             BasicInfo basic;
-            if (!GetFileInformationByHandle(handle, out data) || !CleanupAttributes.Ordinary(data.Attributes)) return false;
+            if (!GetFileInformationByHandle(handle, out data)) return false;
+            if (!(allowReadOnly ? CleanupAttributes.ArtifactFile(data.Attributes) : CleanupAttributes.Ordinary(data.Attributes)))
+                return false;
             links = data.Links;
             if (requireSingleLink && data.Links != 1) return false;
             if (!GetFileInformationByHandleEx(handle, 0, out basic, Marshal.SizeOf(typeof(BasicInfo)))) return false;
@@ -729,7 +804,7 @@ namespace DiskDesk
                 name.EnsureCapacity((int)length + 1);
                 length = GetFinalPathNameByHandle(handle, name, name.Capacity, 0);
             }
-            if (length == 0 || length >= name.Capacity || !name.ToString().Equals(NativePath(path), StringComparison.Ordinal)) return false;
+            if (length == 0 || length >= name.Capacity || !name.ToString().Equals(NativePath(path), StringComparison.OrdinalIgnoreCase)) return false;
             NativeId identifier;
             if (!GetFileId(handle, 18, out identifier, Marshal.SizeOf(typeof(NativeId))))
                 identifier = new NativeId { Volume = data.Volume, Low = ((ulong)data.IndexHigh << 32) | data.IndexLow };
@@ -737,7 +812,8 @@ namespace DiskDesk
             {
                 Bytes = ((long)data.SizeHigh << 32) | data.SizeLow,
                 Write = basic.Write, creation = basic.Creation, change = basic.Change,
-                volume = identifier.Volume, id = identifier.Low, highId = identifier.High
+                volume = identifier.Volume, id = identifier.Low, highId = identifier.High,
+                attributes = data.Attributes
             };
             return (info.id | info.highId) != 0;
         }
@@ -784,5 +860,7 @@ namespace DiskDesk
         private static extern uint GetFinalPathNameByHandle(SafeFileHandle file, StringBuilder path, int capacity, uint flags);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetFileInformationByHandle(SafeFileHandle file, int infoClass, ref byte info, uint size);
+        [DllImport("kernel32.dll", EntryPoint = "SetFileInformationByHandle", SetLastError = true)]
+        private static extern bool SetDispositionEx(SafeFileHandle file, int infoClass, ref uint info, uint size);
     }
 }

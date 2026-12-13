@@ -50,7 +50,7 @@
   - 新迁移记录保存原目录的 SHA-256 内容指纹。回滚要求备份完整，永久清理还要求目标内容与迁移时一致。软件更新或生成新文件后可能无法自动清理。旧记录缺少指纹时保留历史和文件，需手动核对。
   - 切换期间取消操作时，程序核对原安装路径和副本，确认安全后将副本保留在目标父目录的 `.DiskDesk-<id>-pending` 中，允许重新预览并重试。
   - 仅允许具有明确安装路径的 `CurrentUser`（`HKCU`）且位于 `%LocalAppData%` 内的软件执行实际迁移（其余软件与手工填写路径仅限只读预览校验）；双端强制本机固定 NTFS 卷并校验目录访问控制列表与进程关闭。
-  - 复制并整树 SHA-256 校验后，在 `data\win32-migrations\<GUID>.json` 持久化回执，原目录重命名为 `.DiskDesk-<GUID>-backup` 回滚副本，并在原路径建立 NTFS 目录联接；支持一键回滚与两阶段副本清理（先确认可用并预览实际分配空间 `AllocationSize`，再二次确认将 `-backup` 重命名为 `-cleanup` 并逐项核对删除）。
+  - 复制并整树 SHA-256 校验后，在 `data\win32-migrations\<GUID>.json` 持久化回执，原目录重命名为 `.DiskDesk-<GUID>-backup` 回滚副本，并在原路径建立 NTFS 目录联接；支持一键回滚（确认弹窗清晰展示原路径与保留的目标目录，明确提示回滚不会合并目标侧新增配置数据）与两阶段副本清理（先确认可用并预览实际分配空间 `AllocationSize`，再二次确认将 `-backup` 重命名为 `-cleanup` 并逐项核对删除）。
 - **开发缓存「环境变量迁移」向导**：
   - 支持基于用户级环境变量（`EnvironmentVariableTarget.User`）重定向 5 类常见开发缓存（不硬建目录联接）：`pip`（`PIP_CACHE_DIR`）、`uv`（`UV_CACHE_DIR`）、`NuGet`（`NUGET_PACKAGES`）、`Cargo`（`CARGO_HOME`）、`Gradle`（`GRADLE_USER_HOME`）。
   - **迁移前后校验**。检查源目录、磁盘空间和路径重叠情况。复制前、发布副本前、写入回执和环境变量前都会核对当前配置。若写入失败且能确认副本归属、内容和原配置均未变化，程序会把副本保留在同级的 `.DiskDesk-<id>-pending` 目录，腾出原目标供重新预览和重试。无法确认时保留现场并提示核对。
@@ -59,16 +59,16 @@
 ### 6. 通用分区工具与按需 UAC 提权
 - **磁盘布局可视化与扩展诊断**：展示各物理磁盘（GPT / MBR）的分区边界与估算未分配间隙，判断系统盘是否满足右侧紧邻扩展条件。
 - **卷间容量划分预览（只读）**：选择同一物理盘上相邻的两个 NTFS 卷预览划出容量对前后布局及微软压缩上限、分页文件的影响。
-- **单分区压缩与扩展 / 新建 NTFS 分区 / 更改盘符**：基于原生 Storage PowerShell（`MSFT_Partition.Resize`、`New-Partition`、`Format-Volume`、`Set-Partition`）执行 GPT 基本数据 NTFS 分区操作，严格校验联机/非群集/非动态/无 BitLocker 加密/无启动或分页文件冲突，新建格式化前二次核对分区 GUID、偏移与空白卷状态。
+- **单分区压缩与扩展 / 新建 NTFS 分区 / 更改盘符**：基于原生 Storage PowerShell（`MSFT_Partition.Resize`、`New-Partition`、`Format-Volume`、`Set-Partition`）执行 GPT 基本数据 NTFS 分区操作，严格校验联机/非群集/非动态/无 BitLocker 加密/无启动或分页文件冲突，新建格式化前二次核对分区 GUID、偏移与空白卷状态；新建分区若在建区后验证或格式化阶段受阻，明确区分为「未创建」「已创建、未格式化」「已完成」三态提示，防止误导重复创建。
 
 ### 7. 一键导出脱敏只读诊断报告（Markdown / HTML）
 - 在「总览」与「磁盘分析」页提供 100% 本地只读导出入口（支持 `.md` 与零外链单文件 `.html`），汇总 8 大区块（生成时间与卷容量、磁盘分区布局、目录占用 Top 列表、大文件 Top 20 及分类分布摘要、空间大户与已知用户文件夹状态、清理预览/演练摘要、最近两次快照差异与 `DirectoryNotice` 范围提示、磁盘健康 SMART 检测结果），未采集区块如实标注“尚未……”降级提示。
-- **默认开启路径脱敏**：内置 HTML 字符防注入转义与用户名替换，默认将路径中的当前用户名片段（兼容 `C:\Users\<name>\` 及大小写变体）替换为 `<USER>`；面对自定义 `UserProfile`（如 `D:\Profiles\<name>\Desktop`）保留原盘符与父目录前缀，仅替换用户名段（输出 `D:\Profiles\<USER>\Desktop`）。
+- **默认开启路径脱敏**：内置 HTML 字符防注入转义与用户名替换，默认将路径中的当前用户名片段（兼容 `C:\Users\<name>\` 及大小写变体）及同机其他用户账号路径（`X:\Users\<Account>\`）替换为 `<USER>`；面对自定义 `UserProfile`（如 `D:\Profiles\<name>\Desktop`）保留原盘符与父目录前缀，仅替换用户名段（输出 `D:\Profiles\<USER>\Desktop`）。
 
 ### 8. 磁盘健康只读检测（SMART / WMI）
 - 通过 Windows WMI 获取磁盘型号、容量、接口、存储状态和设备支持的可靠性指标。单个设备无法提供关联数据时，仍展示已获取的基础信息。
 - 对能通过唯一标识、容量和总线类型匹配到设备号的 NVMe 磁盘，使用 Windows 存储属性查询只读获取 SMART 健康日志，补充温度、通电小时数、预计寿命已用比例及关键警告。无需安装额外驱动或修改系统权限。指标可用性取决于设备和驱动。
-- **受限环境优雅降级**：在 `asInvoker` 普通权限、USB 外置桥接芯片、RAID 或虚拟机环境中若无法获取有效可靠性指标（或控制器仅返回全 null 空计数器），状态明确归为「未知」并附带 `DegradedReason` 降级原因与备份建议，**绝不误报“健康”**。
+- **受限环境优雅降级**：在 `asInvoker` 普通权限、USB 外置桥接芯片、RAID 或虚拟机环境中若无法获取有效可靠性指标（或控制器仅返回全 null 空计数器、或仅读取到温度而缺少其余健康信号），状态明确归为「未知」并附带 `DegradedReason` 降级原因与备份建议，**绝不误报“健康”**。
 
 ### 9. 用户目录重复文件查找与安全去重
 - **敏感目录与环境密钥硬性拦截**：仅允许扫描普通个人数据目录（如下载、文档、照片、项目资料），在校验与遍历双端硬性拦截盘符根目录、重解析点/云占位符、`Windows`、`Program Files`、`Program Files (x86)`、`ProgramData`、`$Recycle.Bin`、`System Volume Information`、用户 `AppData` 目录，以及 `.env` / `.env.*` / `.ssh` 等敏感配置文件与目录。
@@ -86,7 +86,8 @@
   - **Python 环境与缓存**：`.venv`、`venv`（父目录须存在 `pyproject.toml`、`requirements.txt`、`setup.py` 或 `Pipfile`，且 `.venv` / `venv` 目录内须存在普通文件 `pyvenv.cfg` 锚点）、`__pycache__`（父目录须存在 `*.py` 或上述 Python 特征文件）。
 - **向上溯源项目聚合与双视图切换**：命中产物目录后在扫描根边界内按“最近 `.git` → 最外层项目特征目录 → 直接父目录”自动向上归集同一项目的多处产物，提供「项目聚合视图」与「按体积列表」双视图切换；所有分页、筛选与视图切换均即时清理隐藏勾选项并作废旧预演，严格坚持“所见即所删”。
 - **嵌套产物折叠与抗干扰源码活跃度**：命中某个产物目录（如 `project/node_modules`）即作为整体统计体积与文件数，不把其内部嵌套 `node_modules` 重复列为独立条目；活跃度计算仅统计项目内真实源码文件（`.cs`、`.ts`、`.rs`、`.py` 等白名单扩展名，跳过产物目录、隐藏目录与重解析点）及 `.git/HEAD`、`.git/index` 的最新修改时间，避免编辑配置或打包产物掩盖长期沉睡项目，支持按全部 / >7 天 / >30 天（默认）/ >90 天未活跃筛选。
-- **Rust `target\release` 细粒度保留开关**：扫描与清理 Rust `target` 时支持勾选保留 `target\release` 发布产物（DryRun 与可清理预估自动扣除 `release` 体积），仅清理 `debug`、`incremental` 等调试构建内容；若同时遇到部分被占用文件或嵌套联接被跳过，自动重测并刷新剩余可清理体积。
+- **Rust `target\release` 与交叉编译保留开关**：扫描与清理 Rust `target`（即使同时存在 `Cargo.toml` 与 `pom.xml`）时支持勾选保留 `target\release` 及第二层交叉编译目录 `target\<triple>\release`（排除 `debug`/`doc`/`package`/`tmp` 及 `.` 开头目录；DryRun 与可清理预估自动扣除 `release` 体积），仅清理调试构建内容；若同时遇到部分被占用文件或嵌套联接被跳过，自动重测并刷新剩余可清理体积。
+- **Git 跟踪文件防护与精准锁定清单**：通过纯 C# `.git/index`（v2/v3，兼容目录及 Worktree/Submodule 引用文件）解析 Git 跟踪列表，任何包含受版本控制文件的构建目录直接标记“不可删除”并全阶段阻断（遇到不受支持的 index 版本或读取异常时严格 Fail-Closed 禁删）；`Prepare` 阶段逐文件读取并锁定待删 `FileIdentity` 清单，DryRun 复核且 Execute 仅删除锁定清单内的文件，绝不误删预览后新建的文件。
 - **绝不穿透联接点与 `.git` / `.env` / `.ssh` 永久禁区**：禁止扫描盘符根目录、系统/AppData 敏感目录，以及硬编码永久禁区 `.git`、`.env`、`.env.*`、`.ssh` 目录与文件；扫描与清理均不穿透任何重解析点/目录联接（如 `pnpm` / `npm link` 产生的内部联接点）与云占位符；句柄级自底向上安全删除自动跳过多硬链接（`Links > 1`）与被占用文件，支持 DryRun 只读演练、执行期切页/关窗保护与中途取消。
 
 ### 11. 原子化本地清理审计日志
@@ -212,7 +213,7 @@ foreach ($mode in 'Win32PreviewFixture', 'Win32ExecutionFixture', 'Win32BackupCl
 ├── src/
 │   ├── Core/                    # 入口与平台基础（Program.cs、AssemblyInfo.cs、app.manifest、ExplorerLaunch.cs、WindowsPowerShell.cs）
 │   ├── Scan/                    # 只读扫描、诊断与健康（DiskScanner.cs、LargeFileClassifier.cs、DiskHealthMonitor.cs、NvmeHealth.cs、DiskLayout.cs、Snapshot.cs、SpaceDiagnostics.cs、DiagnosticReportExporter.cs）
-│   ├── Cleanup/                 # 句柄级安全清理、查重、构建产物清理与审计日志（CleanupEngine.cs、DuplicateFinder.cs、BuildArtifactCleaner.cs、CleanupAuditLog.cs、ChromiumCache.cs、GpuShaderCache.cs、RecycleItems.cs）
+│   ├── Cleanup/                 # 句柄级安全清理、查重、构建产物清理、Git 索引校验与审计日志（CleanupEngine.cs、DuplicateFinder.cs、BuildArtifactCleaner.cs、GitIndexReader.cs、CleanupAuditLog.cs、ChromiumCache.cs、GpuShaderCache.cs、RecycleItems.cs）
 │   ├── Migration/               # Store / Win32 / 绿色 / 开发缓存迁移与 Fail-Closed 保护（StoreMigration.cs、Win32*.cs、DevCacheMigration.cs、DirectoryProtection.cs、MigrationJunction.cs、PortableCopy.cs、CopyObject.cs）
 │   ├── Partition/               # 分区命令、白名单参数与预览规划（PartitionCommands.cs、PartitionInput.cs、PartitionResize.cs、TransferPlan.cs）
 │   └── Ui/                      # WPF 界面与页面拆分（Window.xaml、Workspace.cs、UiComponents.cs、ToolsPages.cs、DiskHealthPage.cs、DuplicateFinderPage.cs、BuildArtifactsPage.cs、CleanupAuditPage.cs 及各业务 *Page.cs）
