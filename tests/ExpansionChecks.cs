@@ -154,6 +154,14 @@ internal static class ExpansionChecks
         File.SetLastWriteTimeUtc(dup1, DateTime.UtcNow.AddDays(-3));
         File.SetLastWriteTimeUtc(dup2, DateTime.UtcNow.AddDays(-1));
 
+        var artifactWorkspace = Directory.CreateDirectory(Path.Combine(fixture, "ArtifactWorkspace")).FullName;
+        var artifactProj = Directory.CreateDirectory(Path.Combine(artifactWorkspace, "demo-web")).FullName;
+        File.WriteAllText(Path.Combine(artifactProj, "package.json"), "{}");
+        var artifactModules = Directory.CreateDirectory(Path.Combine(artifactProj, "node_modules")).FullName;
+        var artifactLib = Path.Combine(artifactModules, "index.js");
+        File.WriteAllBytes(artifactLib, new byte[512]);
+        File.SetLastWriteTimeUtc(artifactLib, DateTime.UtcNow.AddDays(-45));
+
         Func<DirectoryProtection> readProtection = () => DirectoryProtection.Read(win32, devCaches, snapshotDir);
         var cleanup = new CleanupEngine(new DiskScanner(), Path.GetPathRoot(fixture),
             new[]
@@ -184,6 +192,8 @@ internal static class ExpansionChecks
                 "CleanupEngine.Prepare must block when Win32 receipt is exclusively locked.");
             Expect<IOException>(() => DuplicateFinder.Scan(dupDir, 512, CancellationToken.None, null, dupEnv, readProtection),
                 "DuplicateFinder.Scan must block when Win32 receipt is exclusively locked.");
+            Expect<IOException>(() => BuildArtifactCleaner.Scan(artifactWorkspace, CancellationToken.None, null, dupEnv, readProtection),
+                "BuildArtifactCleaner.Scan must block when Win32 receipt is exclusively locked.");
         }
         Require(File.Exists(migratedAppFile) && File.Exists(backupAppFile) && File.Exists(staleFile),
             "Locked receipt checks must leave all files untouched.");
@@ -200,6 +210,8 @@ internal static class ExpansionChecks
                 "CleanupEngine.Prepare must block on corrupted Win32 receipt JSON.");
             Expect<IOException>(() => DuplicateFinder.Scan(dupDir, 512, CancellationToken.None, null, dupEnv, readProtection),
                 "DuplicateFinder.Scan must block on corrupted Win32 receipt JSON.");
+            Expect<IOException>(() => BuildArtifactCleaner.Scan(artifactWorkspace, CancellationToken.None, null, dupEnv, readProtection),
+                "BuildArtifactCleaner.Scan must block on corrupted Win32 receipt JSON.");
         }
         finally
         {
@@ -217,6 +229,8 @@ internal static class ExpansionChecks
                 "CleanupEngine.Preview must block on corrupted dev-cache receipt JSON.");
             Expect<IOException>(() => DuplicateFinder.Scan(dupDir, 512, CancellationToken.None, null, dupEnv, readProtection),
                 "DuplicateFinder.Scan must block on corrupted dev-cache receipt JSON.");
+            Expect<IOException>(() => BuildArtifactCleaner.Scan(artifactWorkspace, CancellationToken.None, null, dupEnv, readProtection),
+                "BuildArtifactCleaner.Scan must block on corrupted dev-cache receipt JSON.");
         }
         finally
         {
@@ -229,6 +243,8 @@ internal static class ExpansionChecks
         var dupCandidate = validDupScan.Groups.Single().Entries.Single(e => e.Path == dup2);
         var validDupPlanForLateLock = DuplicateFinder.Prepare(validDupScan, new[] { dupCandidate });
         var validDupPlanForLateCorrupt = DuplicateFinder.Prepare(validDupScan, new[] { dupCandidate });
+        var validArtifactScan = BuildArtifactCleaner.Scan(artifactWorkspace, CancellationToken.None, null, dupEnv, readProtection);
+        var validArtifactPlan = BuildArtifactCleaner.Prepare(validArtifactScan, validArtifactScan.Items);
 
         using (File.Open(receiptJson, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
         {
@@ -242,6 +258,12 @@ internal static class ExpansionChecks
                 "CleanupEngine.DryRun must fail-closed when receipt becomes locked after Prepare.");
             Expect<IOException>(() => cleanup.Execute(validCleanupPlan, CancellationToken.None, null, validCleanupPlan.Files),
                 "CleanupEngine.Execute must fail-closed without deleting any file when receipt becomes locked after Prepare.");
+            Expect<IOException>(() => BuildArtifactCleaner.Prepare(validArtifactScan, validArtifactScan.Items),
+                "BuildArtifactCleaner.Prepare must fail-closed when receipt becomes locked.");
+            Expect<IOException>(() => BuildArtifactCleaner.DryRun(validArtifactPlan, CancellationToken.None),
+                "BuildArtifactCleaner.DryRun must fail-closed when receipt becomes locked.");
+            Expect<IOException>(() => BuildArtifactCleaner.Execute(validArtifactPlan, CancellationToken.None),
+                "BuildArtifactCleaner.Execute must fail-closed without deleting any file when receipt becomes locked.");
         }
 
         File.WriteAllText(badCacheReceipt, "{late-corruption");
@@ -249,6 +271,8 @@ internal static class ExpansionChecks
         {
             Expect<IOException>(() => DuplicateFinder.Execute(validDupPlanForLateCorrupt, CancellationToken.None),
                 "DuplicateFinder.Execute must block when dev-cache receipt becomes corrupted after Prepare.");
+            Expect<IOException>(() => BuildArtifactCleaner.Execute(validArtifactPlan, CancellationToken.None),
+                "BuildArtifactCleaner.Execute must block when dev-cache receipt becomes corrupted after Prepare.");
         }
         finally
         {
@@ -256,8 +280,8 @@ internal static class ExpansionChecks
         }
 
         Require(File.Exists(dup1) && File.Exists(dup2) && File.Exists(staleFile) &&
-            File.Exists(migratedAppFile) && File.Exists(backupAppFile),
-            "All fail-closed blocks must preserve software files, cleanup files, and duplicate candidates.");
+            File.Exists(artifactLib) && File.Exists(migratedAppFile) && File.Exists(backupAppFile),
+            "All fail-closed blocks must preserve software files, cleanup files, build artifacts, and duplicate candidates.");
         Console.WriteLine("PASS: fail-closed migration protection blocks locked or corrupted records across scan, preview, dry-run, and execution.");
     }
 

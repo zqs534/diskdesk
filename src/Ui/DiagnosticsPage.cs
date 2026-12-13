@@ -246,7 +246,7 @@ namespace DiskDesk
 
         private async void StartDiagnostics()
         {
-            if (diagnosticsOperation != null || ScanVolume == null || cleaning || nativeApplying || win32Applying || devCacheApplying || duplicateDeleting) return;
+            if (diagnosticsOperation != null || ScanVolume == null || cleaning || nativeApplying || win32Applying || devCacheApplying || duplicateDeleting || artifactDeleting) return;
             var targetDrive = scanDrive;
             var operation = new CancellationTokenSource();
             diagnosticsOperation = operation;

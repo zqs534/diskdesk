@@ -122,6 +122,7 @@ internal static class CleanupChecks
         ElectronCacheChecks(root);
         GpuShaderCacheChecks(root);
         DuplicateFinderChecks(root);
+        BuildArtifactCleanerChecks(root);
         Console.WriteLine("PASS: dry run keeps all files, ignores unapproved files, reports changed files, and leaves the plan usable.");
         Console.WriteLine("PASS: immutable selection, no preview writes, replacements, modified/locked files, exact deletion counts, free-space readings, cancellation, plan single use.");
     }
@@ -331,6 +332,236 @@ internal static class CleanupChecks
         finally
         {
             if (Directory.Exists(nvGlJunction)) Directory.Delete(nvGlJunction);
+        }
+    }
+
+    private static void BuildArtifactCleanerChecks(string root)
+    {
+        var sandbox = Directory.CreateDirectory(Path.Combine(root, "artifact-sandbox")).FullName;
+        var env = new DuplicatePathEnvironment
+        {
+            WindowsDir = Path.Combine(sandbox, "Win"),
+            ProgramFiles = Path.Combine(sandbox, "PF"),
+            ProgramFilesX86 = Path.Combine(sandbox, "PF86"),
+            ProgramData = Path.Combine(sandbox, "PD"),
+            UserProfile = Path.Combine(sandbox, "User"),
+            LocalAppData = Path.Combine(sandbox, @"User\AppData\Local"),
+            RoamingAppData = Path.Combine(sandbox, @"User\AppData\Roaming"),
+            BlockGenericUsersAppData = false
+        };
+        var workspace = Directory.CreateDirectory(Path.Combine(sandbox, "Workspace")).FullName;
+        var outside = Directory.CreateDirectory(Path.Combine(sandbox, "Outside")).FullName;
+        var winDir = Directory.CreateDirectory(env.WindowsDir).FullName;
+        var appDataDir = Directory.CreateDirectory(env.LocalAppData).FullName;
+
+        // 1. Sensitive roots and Fail-Closed protection block all stages.
+        foreach (var blockedRoot in new[] { Path.GetPathRoot(root), winDir, appDataDir })
+        {
+            bool rejected = false;
+            try { BuildArtifactCleaner.Scan(blockedRoot, CancellationToken.None, null, env); }
+            catch (IOException) { rejected = true; }
+            Require(rejected, "BuildArtifactCleaner must reject protected root: " + blockedRoot);
+        }
+        bool sysAppDataRejected = false;
+        try { BuildArtifactCleaner.Scan(root, CancellationToken.None); }
+        catch (IOException) { sysAppDataRejected = true; }
+        Require(sysAppDataRejected, "Default environment must reject generic Users\\*\\AppData paths.");
+        bool failClosedScan = false;
+        try
+        {
+            BuildArtifactCleaner.Scan(workspace, CancellationToken.None, null, env,
+                () => DirectoryProtection.Unverifiable("模拟迁移记录锁定"));
+        }
+        catch (IOException) { failClosedScan = true; }
+        Require(failClosedScan, "Unverifiable protection must block BuildArtifactCleaner.Scan.");
+
+        // 2. Build fixture projects with markers, unmarked decoys, .git freshness, nested node_modules, junctions, and hardlinks.
+        var oldUtc = DateTime.UtcNow.AddDays(-60);
+        var freshUtc = DateTime.UtcNow.AddDays(-1);
+
+        // Stale Node project with nested node_modules + Junction to outside + hardlink to outside.
+        var staleNodeProj = Directory.CreateDirectory(Path.Combine(workspace, "stale-node")).FullName;
+        var pkgJson = Path.Combine(staleNodeProj, "package.json");
+        File.WriteAllText(pkgJson, "{\"name\":\"stale-node\"}");
+        var staleNodeModules = Directory.CreateDirectory(Path.Combine(staleNodeProj, "node_modules")).FullName;
+        var nodeMain = Path.Combine(staleNodeModules, "main.js");
+        File.WriteAllBytes(nodeMain, new byte[2048]);
+        var nestedModules = Directory.CreateDirectory(Path.Combine(staleNodeModules, @"pkg\node_modules")).FullName;
+        var nodeNested = Path.Combine(nestedModules, "deep.js");
+        File.WriteAllBytes(nodeNested, new byte[1024]);
+        var outsideKeep = Path.Combine(outside, "external-keep.txt");
+        File.WriteAllText(outsideKeep, "do-not-delete-via-junction");
+        var outsideLinkSeed = Path.Combine(outside, "hardlink-seed.bin");
+        File.WriteAllBytes(outsideLinkSeed, new byte[512]);
+        var hardLinkedInside = Path.Combine(staleNodeModules, "linked.bin");
+        Require(CreateHardLink(hardLinkedInside, outsideLinkSeed, IntPtr.Zero), "Fixture must create hardlink inside artifact.");
+        var innerJunction = Path.Combine(staleNodeModules, ".pnpm-link");
+        MigrationJunction.Create(innerJunction, outside);
+
+        try
+        {
+            var staleNodeDist = Directory.CreateDirectory(Path.Combine(staleNodeProj, "dist")).FullName;
+            var distBundle = Path.Combine(staleNodeDist, "bundle.js");
+            File.WriteAllBytes(distBundle, new byte[1536]);
+
+            // Set stale timestamps on stale-node after all plain files are created.
+            foreach (var f in new[] { pkgJson, nodeMain, nodeNested, distBundle, hardLinkedInside, outsideLinkSeed })
+                File.SetLastWriteTimeUtc(f, oldUtc);
+            Directory.SetLastWriteTimeUtc(nestedModules, oldUtc);
+            Directory.SetLastWriteTimeUtc(staleNodeModules, oldUtc);
+            Directory.SetLastWriteTimeUtc(staleNodeDist, oldUtc);
+            Directory.SetLastWriteTimeUtc(staleNodeProj, oldUtc);
+
+            // Active Node project: old node_modules, fresh package.json -> NOT stale for >30d.
+            var activeNodeProj = Directory.CreateDirectory(Path.Combine(workspace, "active-node")).FullName;
+            var activePkg = Path.Combine(activeNodeProj, "package.json");
+            File.WriteAllText(activePkg, "{\"name\":\"active-node\"}");
+            var activeModules = Directory.CreateDirectory(Path.Combine(activeNodeProj, "node_modules")).FullName;
+            var activeJs = Path.Combine(activeModules, "index.js");
+            File.WriteAllBytes(activeJs, new byte[1024]);
+            File.SetLastWriteTimeUtc(activeJs, oldUtc);
+            Directory.SetLastWriteTimeUtc(activeModules, oldUtc);
+            File.SetLastWriteTimeUtc(activePkg, freshUtc);
+
+            // Active Gradle project: old build, fresh .git/index -> NOT stale for >30d and .git is never listed.
+            var gitGradleProj = Directory.CreateDirectory(Path.Combine(workspace, "git-gradle")).FullName;
+            var gradleKts = Path.Combine(gitGradleProj, "build.gradle.kts");
+            File.WriteAllText(gradleKts, "plugins { java }");
+            var gradleBuild = Directory.CreateDirectory(Path.Combine(gitGradleProj, "build")).FullName;
+            var gradleJar = Path.Combine(gradleBuild, "app.jar");
+            File.WriteAllBytes(gradleJar, new byte[4096]);
+            var gitDir = Directory.CreateDirectory(Path.Combine(gitGradleProj, ".git")).FullName;
+            var gitIndex = Path.Combine(gitDir, "index");
+            File.WriteAllBytes(gitIndex, new byte[128]);
+            File.SetLastWriteTimeUtc(gradleKts, oldUtc);
+            File.SetLastWriteTimeUtc(gradleJar, oldUtc);
+            Directory.SetLastWriteTimeUtc(gradleBuild, oldUtc);
+            File.SetLastWriteTimeUtc(gitIndex, freshUtc);
+
+            // Stale Rust + .NET + Python projects.
+            var rustProj = Directory.CreateDirectory(Path.Combine(workspace, "stale-rust")).FullName;
+            var cargoToml = Path.Combine(rustProj, "Cargo.toml");
+            File.WriteAllText(cargoToml, "[package]\nname = \"demo\"");
+            var rustTarget = Directory.CreateDirectory(Path.Combine(rustProj, "target")).FullName;
+            var rustBin = Path.Combine(rustTarget, "demo.rlib");
+            File.WriteAllBytes(rustBin, new byte[2560]);
+            File.SetLastWriteTimeUtc(cargoToml, oldUtc);
+            File.SetLastWriteTimeUtc(rustBin, oldUtc);
+            Directory.SetLastWriteTimeUtc(rustTarget, oldUtc);
+
+            var dotnetProj = Directory.CreateDirectory(Path.Combine(workspace, "stale-dotnet")).FullName;
+            var csproj = Path.Combine(dotnetProj, "App.csproj");
+            File.WriteAllText(csproj, "<Project/>");
+            var objDir = Directory.CreateDirectory(Path.Combine(dotnetProj, "obj")).FullName;
+            var objFile = Path.Combine(objDir, "app.pdb");
+            File.WriteAllBytes(objFile, new byte[512]);
+            File.SetLastWriteTimeUtc(csproj, oldUtc);
+            File.SetLastWriteTimeUtc(objFile, oldUtc);
+            Directory.SetLastWriteTimeUtc(objDir, oldUtc);
+
+            var pyProj = Directory.CreateDirectory(Path.Combine(workspace, "stale-py")).FullName;
+            var pyproject = Path.Combine(pyProj, "pyproject.toml");
+            File.WriteAllText(pyproject, "[project]\nname=\"demo\"");
+            var venvDir = Directory.CreateDirectory(Path.Combine(pyProj, ".venv")).FullName;
+            var venvFile = Path.Combine(venvDir, "site.py");
+            File.WriteAllBytes(venvFile, new byte[256]);
+            File.SetLastWriteTimeUtc(pyproject, oldUtc);
+            File.SetLastWriteTimeUtc(venvFile, oldUtc);
+            Directory.SetLastWriteTimeUtc(venvDir, oldUtc);
+
+            // Unmarked plain directories with same names MUST NOT match.
+            var plainProj = Directory.CreateDirectory(Path.Combine(workspace, "plain-assets")).FullName;
+            foreach (var decoy in new[] { "build", "bin", "dist", "node_modules", "target" })
+            {
+                var d = Directory.CreateDirectory(Path.Combine(plainProj, decoy)).FullName;
+                var f = Path.Combine(d, "keep.txt");
+                File.WriteAllText(f, "user asset without marker");
+                File.SetLastWriteTimeUtc(f, oldUtc);
+                Directory.SetLastWriteTimeUtc(d, oldUtc);
+            }
+
+            // Scan workspace.
+            var policy = new DirectoryProtection();
+            var scan = BuildArtifactCleaner.Scan(workspace, CancellationToken.None, null, env, () => policy);
+            Require(scan.Items.Count == 7, "Expected 7 matched artifact entries across Node/Rust/.NET/Gradle/Python, got " + scan.Items.Count);
+            Require(!scan.Items.Any(i => i.ProjectDir == plainProj), "Unmarked directories must never be matched.");
+            Require(!scan.Items.Any(i => i.Path == nestedModules), "Nested node_modules must be folded into outer node_modules, not listed separately.");
+            Require(!scan.Items.Any(i => i.Path.IndexOf(".git", StringComparison.OrdinalIgnoreCase) >= 0), ".git must never appear.");
+            Require(!scan.Items.Any(i => i.Path.StartsWith(outside, StringComparison.OrdinalIgnoreCase)), "Must never traverse outside junction targets.");
+
+            var nodeEntry = scan.Items.Single(i => i.Path == staleNodeModules);
+            Require(nodeEntry.Category == "Node.js 依赖" && nodeEntry.MarkerFile == "package.json" &&
+                nodeEntry.Bytes == 2048 + 1024 + 512 && nodeEntry.FileCount == 3 && scan.SkippedLinksOrCloud >= 1,
+                "node_modules must aggregate plain + nested files while skipping junction outside file.");
+
+            // Check stale (>30d) filter respects active package.json & active .git/index.
+            var refUtc = scan.CompletedAtUtc;
+            var activeNodeEntry = scan.Items.Single(i => i.Path == activeModules);
+            var gitGradleEntry = scan.Items.Single(i => i.Path == gradleBuild);
+            var rustEntry = scan.Items.Single(i => i.Path == rustTarget);
+            Require(!BuildArtifactCleaner.MatchesStaleDays(activeNodeEntry, 30, refUtc) &&
+                !BuildArtifactCleaner.MatchesStaleDays(gitGradleEntry, 30, refUtc) &&
+                BuildArtifactCleaner.MatchesStaleDays(nodeEntry, 30, refUtc) &&
+                BuildArtifactCleaner.MatchesStaleDays(rustEntry, 30, refUtc),
+                "Active package.json or .git/index must keep projects out of >30d stale filter.");
+
+            // 3. DryRun keeps everything and leaves plan usable; Fail-Closed blocks Prepare/DryRun/Execute.
+            var distEntry = scan.Items.Single(i => i.Path == staleNodeDist);
+            var cleanPlan = BuildArtifactCleaner.Prepare(scan, new[] { distEntry, rustEntry, nodeEntry });
+            var dry = BuildArtifactCleaner.DryRun(cleanPlan, CancellationToken.None);
+            Require(dry.Eligible == 3 && dry.Skipped == 0 && File.Exists(distBundle) && File.Exists(rustBin),
+                "DryRun must verify all 3 eligible artifacts without deleting files.");
+
+            policy = DirectoryProtection.Unverifiable("模拟记录被占用");
+            bool prepFail = false, dryFail = false, execFail = false;
+            try { BuildArtifactCleaner.Prepare(scan, new[] { objDir == null ? null : scan.Items.Single(i => i.Path == objDir) }); }
+            catch (IOException) { prepFail = true; }
+            try { BuildArtifactCleaner.DryRun(cleanPlan, CancellationToken.None); }
+            catch (IOException) { dryFail = true; }
+            try { BuildArtifactCleaner.Execute(cleanPlan, CancellationToken.None); }
+            catch (IOException) { execFail = true; }
+            Require(prepFail && dryFail && execFail && File.Exists(distBundle) && File.Exists(rustBin),
+                "Unverifiable policy must block Prepare, DryRun, and Execute without consuming or deleting.");
+            policy = new DirectoryProtection();
+
+            // 4. Execute safe deletion: removes dist & target cleanly, deletes plain files inside node_modules while sparing junction & hardlink targets!
+            var outcome = BuildArtifactCleaner.Execute(cleanPlan, CancellationToken.None);
+            Require(outcome.DeletedItems == 2 && outcome.SkippedItems == 1 &&
+                outcome.DeletedFiles == 4 && outcome.SkippedFiles >= 2 &&
+                !Directory.Exists(staleNodeDist) && !Directory.Exists(rustTarget) &&
+                File.Exists(pkgJson) && File.Exists(cargoToml) && File.Exists(gitIndex) &&
+                File.Exists(outsideKeep) && File.Exists(outsideLinkSeed) && File.Exists(hardLinkedInside) &&
+                !File.Exists(nodeMain) && !File.Exists(nodeNested) &&
+                outcome.FreeBefore.HasValue && outcome.FreeAfter.HasValue,
+                "Execute must remove plain artifact trees, keep project markers & .git, and never cross nested junctions or delete hardlinks.");
+
+            bool secondUseBlocked = false;
+            try { BuildArtifactCleaner.Execute(cleanPlan, CancellationToken.None); }
+            catch (InvalidOperationException) { secondUseBlocked = true; }
+            Require(secondUseBlocked, "BuildArtifactPlan must be single-use.");
+
+            // 5. Mid-execution cancellation preserves partial stats and NotProcessed count.
+            var objEntry = scan.Items.Single(i => i.Path == objDir);
+            var venvEntry = scan.Items.Single(i => i.Path == venvDir);
+            var cancelPlan = BuildArtifactCleaner.Prepare(scan, new[] { objEntry, venvEntry });
+            using (var cts = new CancellationTokenSource())
+            {
+                int calls = 0;
+                var cancelOutcome = BuildArtifactCleaner.Execute(cancelPlan, cts.Token, msg =>
+                {
+                    calls++;
+                    if (calls == 2) cts.Cancel();
+                });
+                Require(cancelOutcome.Cancelled && cancelOutcome.DeletedItems == 1 && cancelOutcome.NotProcessed == 1 &&
+                    !Directory.Exists(objDir) && Directory.Exists(venvDir),
+                    "Mid-execution cancellation must report DeletedItems=1, Cancelled=true, NotProcessed=1.");
+            }
+
+            Console.WriteLine("PASS: build artifact cleaner enforces Fail-Closed guards, marker checks, freshness, junction/hardlink isolation, DryRun, cancellation, and safe deletion.");
+        }
+        finally
+        {
+            if (Directory.Exists(innerJunction)) Directory.Delete(innerJunction);
         }
     }
 

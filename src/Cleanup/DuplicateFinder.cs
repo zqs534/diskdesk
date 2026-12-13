@@ -199,7 +199,7 @@ namespace DiskDesk
             return normalized;
         }
 
-        private static DirectoryProtection ReadVerifiedProtection(Func<DirectoryProtection> protection)
+        internal static DirectoryProtection ReadVerifiedProtection(Func<DirectoryProtection> protection)
         {
             if (protection == null) return new DirectoryProtection();
             DirectoryProtection guarded;
@@ -591,7 +591,7 @@ namespace DiskDesk
             }
         }
 
-        private static string ProtectedReason(string normalizedPath, DuplicatePathEnvironment env)
+        internal static string ProtectedReason(string normalizedPath, DuplicatePathEnvironment env)
         {
             var drive = Path.GetPathRoot(normalizedPath);
             if (!String.IsNullOrEmpty(drive))
@@ -658,7 +658,7 @@ namespace DiskDesk
             catch (PathTooLongException) { return false; }
         }
 
-        private static bool ReachablePlainDirectory(string path)
+        internal static bool ReachablePlainDirectory(string path)
         {
             var full = Path.GetFullPath(path);
             var root = Path.GetPathRoot(full);

@@ -71,7 +71,7 @@ namespace DiskDesk
             breadcrumb = (TextBlock)window.FindName("Breadcrumb");
             window.Closing += CancelCopyBeforeClosing;
             window.Closing += CancelCleanupBeforeClosing;
-            window.Closing += (sender, args) => { if (nativeApplying || win32Applying || devCacheApplying || duplicateDeleting) args.Cancel = true; };
+            window.Closing += (sender, args) => { if (nativeApplying || win32Applying || devCacheApplying || duplicateDeleting || artifactDeleting) args.Cancel = true; };
             window.Closed += (sender, args) =>
             {
                 closed = true;
@@ -85,6 +85,7 @@ namespace DiskDesk
                 if (diagnosticsOperation != null) diagnosticsOperation.Cancel();
                 if (healthOperation != null) healthOperation.Cancel();
                 if (duplicateOperation != null) duplicateOperation.Cancel();
+                if (artifactOperation != null) artifactOperation.Cancel();
             };
             Render();
             window.Loaded += async (sender, args) =>
@@ -130,7 +131,7 @@ namespace DiskDesk
 
         private void Show(string target, string resultTab = null)
         {
-            if (cleaning || nativeApplying || win32Applying || devCacheApplying || duplicateDeleting) return;
+            if (cleaning || nativeApplying || win32Applying || devCacheApplying || duplicateDeleting || artifactDeleting) return;
             if (page == "清理预览" && target != page)
             {
                 if (cleanupOperation != null) cleanupOperation.Cancel();
@@ -162,6 +163,7 @@ namespace DiskDesk
             Nav("环境快照", "\uE9F5", () => Show("环境快照"), page == "环境快照");
             Nav("软件迁移", "\uE8AB", () => Show("软件迁移"), page == "软件迁移");
             Nav("重复文件", "\uE8C8", () => Show("重复文件"), page == "重复文件");
+            Nav("构建产物", "\uE74C", () => Show("构建产物"), page == "构建产物");
             Nav("磁盘健康", "\uE95E", () => Show("磁盘健康"), page == "磁盘健康");
             Nav("磁盘分区", "\uEDA2", () => Show("磁盘分区"), page == "磁盘分区");
 
@@ -172,13 +174,14 @@ namespace DiskDesk
             else if (page == "环境快照") Snapshots();
             else if (page == "软件迁移") Migration();
             else if (page == "重复文件") DuplicateFinderView();
+            else if (page == "构建产物") BuildArtifactsView();
             else if (page == "磁盘健康") DiskHealth();
             else Partitions();
         }
 
         private void Nav(string label, string glyph, Action action, bool active)
         {
-            var button = ui.Button(label, action, "Nav", available: !cleaning && !nativeApplying && !win32Applying && !devCacheApplying && !duplicateDeleting);
+            var button = ui.Button(label, action, "Nav", available: !cleaning && !nativeApplying && !win32Applying && !devCacheApplying && !duplicateDeleting && !artifactDeleting);
             AutomationProperties.SetName(button, label);
             if (active) AutomationProperties.SetItemStatus(button, "当前页面");
             var row = new DockPanel();
