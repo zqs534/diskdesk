@@ -65,6 +65,7 @@ internal static class ReadOnlyChecks
         DirectoryTreeChecks(Path.GetDirectoryName(root));
         SnapshotDirectoryDiffChecks(Path.GetDirectoryName(root));
         DiagnosticReportExporterChecks(Path.GetDirectoryName(root));
+        LargeFileClassifierChecks();
         Console.WriteLine("PASS: full and quick size totals, junction, stale file preview, cancellation, and snapshot round trip/diff.");
     }
 
@@ -787,6 +788,65 @@ internal static class ReadOnlyChecks
             "Custom UserProfileOverride must not partially redact longer folder names such as ExampleUser2.");
 
         Console.WriteLine("PASS: read-only diagnostic report exporter produces Markdown/HTML, escapes HTML characters, and toggles username redaction.");
+    }
+
+    private static void LargeFileClassifierChecks()
+    {
+        // 1. Extension classification (case-insensitive & fallback edge cases).
+        Require(LargeFileClassifier.Classify(@"C:\Users\Alice\Videos\CLIP.MP4") == LargeFileClassifier.VideoAndMedia, "Uppercase .MP4 must classify as video/media.");
+        Require(LargeFileClassifier.Classify(@"C:\Music\track.flac") == LargeFileClassifier.VideoAndMedia, ".flac must classify as video/media.");
+        Require(LargeFileClassifier.Classify(@"D:\ISOs\win11.ISO") == LargeFileClassifier.ArchivesAndImages, ".ISO must classify as archive/image.");
+        Require(LargeFileClassifier.Classify(@"D:\Backups\pkg.tgz") == LargeFileClassifier.ArchivesAndImages, ".tgz must classify as archive/image.");
+        Require(LargeFileClassifier.Classify(@"C:\VM\ubuntu.VHDX") == LargeFileClassifier.VirtualDisks, ".VHDX must classify as virtual disk.");
+        Require(LargeFileClassifier.Classify(@"D:\VM\disk.qcow2") == LargeFileClassifier.VirtualDisks, ".qcow2 must classify as virtual disk.");
+        Require(LargeFileClassifier.Classify(@"C:\Downloads\setup.MSI") == LargeFileClassifier.InstallersAndApps, ".MSI must classify as installer/app.");
+        Require(LargeFileClassifier.Classify(@"C:\Downloads\app.msix") == LargeFileClassifier.InstallersAndApps, ".msix must classify as installer/app.");
+        Require(LargeFileClassifier.Classify(@"C:\Logs\trace.ETL") == LargeFileClassifier.LogsAndTemp, ".ETL must classify as log/temp.");
+        Require(LargeFileClassifier.Classify(@"C:\Logs\crash.dmp") == LargeFileClassifier.LogsAndTemp, ".dmp must classify as log/temp.");
+        Require(LargeFileClassifier.Classify(@"D:\Models\qwen.GGUF") == LargeFileClassifier.DatabasesAndModels, ".GGUF must classify as database/model.");
+        Require(LargeFileClassifier.Classify(@"D:\Models\weights.SafeTensors") == LargeFileClassifier.DatabasesAndModels, ".SafeTensors must classify as database/model.");
+        Require(LargeFileClassifier.Classify(@"D:\Models\model.onnx") == LargeFileClassifier.DatabasesAndModels, ".onnx must classify as database/model.");
+        Require(LargeFileClassifier.Classify(@"C:\folder.mp4\README") == LargeFileClassifier.Other, "File without extension under dotted folder must fall back to Other.");
+        Require(LargeFileClassifier.Classify(@"C:\temp\trailingdot.") == LargeFileClassifier.Other, "Trailing dot filename must fall back to Other.");
+        Require(LargeFileClassifier.Classify(@"C:\temp\unknown.xyz") == LargeFileClassifier.Other, "Unknown extension must fall back to Other.");
+        Require(LargeFileClassifier.Classify("") == LargeFileClassifier.Other && LargeFileClassifier.Classify(null) == LargeFileClassifier.Other,
+            "Null or empty paths must fall back cleanly to Other.");
+
+        // 2. Summarize sorting, shares, and Filter accuracy.
+        var sampleFiles = new[]
+        {
+            new SizeRow { Name = "movie.mkv", Path = @"C:\Users\AliceDev\Videos\movie.mkv", Bytes = 500 },
+            new SizeRow { Name = "llm.gguf", Path = @"C:\Users\AliceDev\Models\llm.gguf", Bytes = 300 },
+            new SizeRow { Name = "weights.pt", Path = @"C:\Users\AliceDev\Models\weights.pt", Bytes = 100 },
+            new SizeRow { Name = "README", Path = @"C:\Users\AliceDev\README", Bytes = 100 }
+        };
+        Require(sampleFiles[0].Category == LargeFileClassifier.VideoAndMedia && sampleFiles[3].Category == LargeFileClassifier.Other,
+            "SizeRow.Category must expose classified category name.");
+
+        var summaries = LargeFileClassifier.Summarize(sampleFiles);
+        Require(summaries.Count == 3 &&
+            summaries[0].Category == LargeFileClassifier.VideoAndMedia && summaries[0].Count == 1 && summaries[0].Bytes == 500 && Math.Abs(summaries[0].SharePercent - 50.0) < 0.01 &&
+            summaries[1].Category == LargeFileClassifier.DatabasesAndModels && summaries[1].Count == 2 && summaries[1].Bytes == 400 && Math.Abs(summaries[1].SharePercent - 40.0) < 0.01 &&
+            summaries[2].Category == LargeFileClassifier.Other && summaries[2].Count == 1 && summaries[2].Bytes == 100 && Math.Abs(summaries[2].SharePercent - 10.0) < 0.01,
+            "Summarize must group by category, compute shares accurately, and sort descending by total bytes.");
+
+        Require(LargeFileClassifier.Filter(sampleFiles, LargeFileClassifier.All).Count == 4 &&
+            LargeFileClassifier.Filter(sampleFiles, LargeFileClassifier.DatabasesAndModels).Count == 2,
+            "Filter must support All and single-category filtering.");
+
+        // 3. Diagnostic report integration includes Large File category summary in Markdown & HTML.
+        var scan = new ScanResult { Root = @"C:\", Mode = "快速扫描", CompletedAt = new DateTime(2026, 12, 13, 16, 0, 0), FileCount = 4 };
+        scan.LargeFiles.AddRange(sampleFiles);
+        var reportData = new DiagnosticReportData { TargetDrive = @"C:\", Scan = scan };
+        var opts = new DiagnosticExportOptions { RedactUserPaths = true, UserNameOverride = "AliceDev" };
+        var md = DiagnosticReportExporter.ToMarkdown(reportData, opts);
+        var html = DiagnosticReportExporter.ToHtml(reportData, opts);
+        Require(md.Contains("大文件分类分布摘要") && md.Contains("视频与媒体") && md.Contains("数据库与模型") && md.Contains("50.0%") && md.Contains("40.0%"),
+            "Markdown report must include large-file classification distribution summary and file categories.");
+        Require(html.Contains("大文件分类分布摘要") && html.Contains("视频与媒体") && html.Contains("数据库与模型") && html.Contains("50.0%") && html.Contains("40.0%"),
+            "HTML report must include large-file classification distribution summary and file categories.");
+
+        Console.WriteLine("PASS: large file classifier categorizes extensions, summarizes shares descending, filters categories, and exports report summaries.");
     }
 
     private static Snapshot SnapshotWithPartition(long offset)

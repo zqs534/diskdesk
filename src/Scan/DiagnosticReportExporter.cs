@@ -258,13 +258,29 @@ namespace DiskDesk
             }
             else
             {
+                var summaries = LargeFileClassifier.Summarize(report.Scan.LargeFiles);
+                long largeTotal = summaries.Sum(s => s.Bytes);
+                if (summaries.Count > 0)
+                {
+                    sb.AppendLine("### 大文件分类分布摘要（已采集 " + report.Scan.LargeFiles.Count + " 个大文件，合计 " + Units.Size(largeTotal) + "）");
+                    sb.AppendLine();
+                    sb.AppendLine("| 类别 | 文件数 | 总大小 | 占比 |");
+                    sb.AppendLine("| :--- | ---: | ---: | ---: |");
+                    foreach (var s in summaries)
+                    {
+                        sb.AppendLine("| " + MdCell(s.Category, opts) + " | " + s.Count.ToString("N0") + " | " + MdCell(s.Size, opts) + " | " + MdCell(s.ShareText, opts) + " |");
+                    }
+                    sb.AppendLine();
+                }
+
                 var files = report.Scan.LargeFiles.Take(Math.Max(1, opts.MaxLargeFiles)).ToList();
-                sb.AppendLine("| # | 文件名 | 大小 | 路径 |");
-                sb.AppendLine("| ---: | :--- | ---: | :--- |");
+                sb.AppendLine("| # | 文件名 | 类别 | 大小 | 路径 |");
+                sb.AppendLine("| ---: | :--- | :--- | ---: | :--- |");
                 for (int i = 0; i < files.Count; i++)
                 {
                     var f = files[i];
-                    sb.AppendLine("| " + (i + 1) + " | " + MdCell(f.Name, opts) + " | " + MdCell(f.Size, opts) + " | " + MdCode(f.Path, opts) + " |");
+                    var cat = LargeFileClassifier.Classify(f.Path ?? f.Name);
+                    sb.AppendLine("| " + (i + 1) + " | " + MdCell(f.Name, opts) + " | " + MdCell(cat, opts) + " | " + MdCell(f.Size, opts) + " | " + MdCode(f.Path, opts) + " |");
                 }
             }
             sb.AppendLine();
@@ -568,13 +584,31 @@ namespace DiskDesk
             }
             else
             {
+                var summaries = LargeFileClassifier.Summarize(report.Scan.LargeFiles);
+                long largeTotal = summaries.Sum(s => s.Bytes);
+                if (summaries.Count > 0)
+                {
+                    sb.AppendLine("<h3>大文件分类分布摘要（已采集 " + report.Scan.LargeFiles.Count + " 个大文件，合计 " + Units.Size(largeTotal) + "）</h3>");
+                    sb.AppendLine("<table><thead><tr><th>类别</th><th class=\"num\">文件数</th><th class=\"num\">总大小</th><th class=\"num\">占比</th></tr></thead><tbody>");
+                    foreach (var s in summaries)
+                    {
+                        sb.AppendLine("<tr><td><span class=\"pill\">" + SafeHtml(s.Category, opts) + "</span></td><td class=\"num\">" +
+                            s.Count.ToString("N0") + "</td><td class=\"num\">" + SafeHtml(s.Size, opts) +
+                            "</td><td class=\"num\">" + SafeHtml(s.ShareText, opts) + "</td></tr>");
+                    }
+                    sb.AppendLine("</tbody></table>");
+                }
+
                 var files = report.Scan.LargeFiles.Take(Math.Max(1, opts.MaxLargeFiles)).ToList();
-                sb.AppendLine("<table><thead><tr><th class=\"num\">#</th><th>文件名</th><th class=\"num\">大小</th><th>路径</th></tr></thead><tbody>");
+                sb.AppendLine("<h3>大文件明细</h3>");
+                sb.AppendLine("<table><thead><tr><th class=\"num\">#</th><th>文件名</th><th>类别</th><th class=\"num\">大小</th><th>路径</th></tr></thead><tbody>");
                 for (int i = 0; i < files.Count; i++)
                 {
                     var f = files[i];
+                    var cat = LargeFileClassifier.Classify(f.Path ?? f.Name);
                     sb.AppendLine("<tr><td class=\"num\">" + (i + 1) + "</td><td>" + SafeHtml(f.Name, opts) +
-                        "</td><td class=\"num\">" + SafeHtml(f.Size, opts) + "</td><td><code>" + SafeHtml(f.Path, opts) + "</code></td></tr>");
+                        "</td><td><span class=\"pill\">" + SafeHtml(cat, opts) + "</span></td><td class=\"num\">" +
+                        SafeHtml(f.Size, opts) + "</td><td><code>" + SafeHtml(f.Path, opts) + "</code></td></tr>");
                 }
                 sb.AppendLine("</tbody></table>");
             }

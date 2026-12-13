@@ -16,6 +16,7 @@ namespace DiskDesk
         public bool Folder { get; set; }
         public string Size { get { return Units.Size(Bytes); } }
         public string ExactSize { get { return Bytes.ToString("N0") + " 字节"; } }
+        public string Category { get { return Folder ? "目录" : LargeFileClassifier.Classify(Path ?? Name); } }
     }
 
     internal sealed class DirectoryNode

@@ -39,6 +39,7 @@ namespace DiskDesk
         private CancellationTokenSource scanOperation;
         private string scanStatus = "";
         private TextBlock scanStatusLabel;
+        private string largeFileCategoryFilter = LargeFileClassifier.All;
         private bool closed;
 
         private readonly UiComponents ui;
@@ -113,6 +114,7 @@ namespace DiskDesk
             diagnosticsStatus = "";
             diagnosticsNotice = "";
             treeNode = null;
+            largeFileCategoryFilter = LargeFileClassifier.All;
             treeVisibleLimit = 100;
             scanStatus = "";
             Render();
@@ -337,20 +339,94 @@ namespace DiskDesk
         private void LargeTab(StackPanel panel)
         {
             if (current == null) { panel.Children.Add(ui.Text("请先扫描所选卷。", 14, ui.Muted)); return; }
-            ui.LabelIn(panel, "当前扫描范围内最大的 " + current.LargeFiles.Count + " 个文件，按逻辑大小排序。", 13, ui.Muted, new Thickness(0, 0, 0, 10));
-            var table = ui.Table(current.LargeFiles, "文件", "Name", "文件大小", "Size", "完整路径", "Path");
-            panel.Children.Add(table);
-            var open = ui.Button("在资源管理器中定位", () =>
+            if (current.LargeFiles.Count == 0)
             {
-                var row = table.SelectedItem as SizeRow;
-                if (row == null) return;
-                try { OpenExplorer(row.Path, true); }
-                catch (Exception ex) { MessageBox.Show(window, ex.Message, "无法打开文件位置"); }
-            }, available: false);
+                panel.Children.Add(ui.Text("当前扫描范围内未发现文件。", 14, ui.Muted));
+                return;
+            }
+
+            var summaries = LargeFileClassifier.Summarize(current.LargeFiles);
+            long totalBytes = summaries.Sum(s => s.Bytes);
+            if (!String.Equals(largeFileCategoryFilter, LargeFileClassifier.All, StringComparison.Ordinal) &&
+                !summaries.Any(s => String.Equals(s.Category, largeFileCategoryFilter, StringComparison.Ordinal)))
+            {
+                largeFileCategoryFilter = LargeFileClassifier.All;
+            }
+
+            ui.LabelIn(panel, "当前扫描范围内最大的 " + current.LargeFiles.Count + " 个文件（合计 " + Units.Size(totalBytes) + "），按扩展名只读分类并按逻辑大小排序。",
+                13, ui.Muted, new Thickness(0, 0, 0, 10));
+
+            var summaryBox = new Border
+            {
+                Background = ui.Brush("NavigationSurface"),
+                BorderBrush = ui.Line,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(12, 10, 12, 10),
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            var summaryStack = new StackPanel();
+            summaryStack.Children.Add(ui.Text("Top " + current.LargeFiles.Count + " 大文件分类分布", 13, ui.Ink, true));
+            foreach (var item in summaries)
+            {
+                ui.BarRow(summaryStack, item.Category + " · " + item.Count + " 个", item.Size + " · " + item.ShareText, item.SharePercent);
+            }
+            summaryBox.Child = summaryStack;
+            panel.Children.Add(summaryBox);
+
+            var filterBar = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
+            var allBtn = ui.Button("全部 (" + current.LargeFiles.Count + ")", () =>
+            {
+                if (largeFileCategoryFilter == LargeFileClassifier.All) return;
+                largeFileCategoryFilter = LargeFileClassifier.All;
+                Render();
+            }, primary: largeFileCategoryFilter == LargeFileClassifier.All);
+            allBtn.Padding = new Thickness(10, 5, 10, 5);
+            allBtn.MinHeight = 30;
+            allBtn.Margin = new Thickness(0, 0, 8, 6);
+            filterBar.Children.Add(allBtn);
+
+            foreach (var summary in summaries)
+            {
+                var targetCategory = summary.Category;
+                var pillBtn = ui.Button(summary.Category + " (" + summary.Count + " · " + summary.Size + ")", () =>
+                {
+                    if (largeFileCategoryFilter == targetCategory) return;
+                    largeFileCategoryFilter = targetCategory;
+                    Render();
+                }, primary: largeFileCategoryFilter == targetCategory);
+                pillBtn.Padding = new Thickness(10, 5, 10, 5);
+                pillBtn.MinHeight = 30;
+                pillBtn.Margin = new Thickness(0, 0, 8, 6);
+                filterBar.Children.Add(pillBtn);
+            }
+            panel.Children.Add(filterBar);
+
+            var filtered = LargeFileClassifier.Filter(current.LargeFiles, largeFileCategoryFilter);
+            var table = ui.Table(filtered, "文件", "Name", "类别", "Category", "文件大小", "Size", "完整路径", "Path");
+            var menu = new ContextMenu();
+            var locateItem = new MenuItem { Header = "在资源管理器中定位" };
+            locateItem.Click += (sender, args) => LocateLargeFile(table.SelectedItem as SizeRow);
+            menu.Items.Add(locateItem);
+            table.ContextMenu = menu;
+            table.MouseDoubleClick += (sender, args) =>
+            {
+                if (ItemsControl.ContainerFromElement(table, args.OriginalSource as DependencyObject) is DataGridRow)
+                    LocateLargeFile(table.SelectedItem as SizeRow);
+            };
+            panel.Children.Add(table);
+            var open = ui.Button("在资源管理器中定位", () => LocateLargeFile(table.SelectedItem as SizeRow), available: false);
             table.SelectionChanged += (sender, args) => open.IsEnabled = table.SelectedItem != null;
             var actions = ui.Actions();
             actions.Children.Add(open);
             panel.Children.Add(actions);
+        }
+
+        private void LocateLargeFile(SizeRow row)
+        {
+            if (row == null || String.IsNullOrWhiteSpace(row.Path)) return;
+            try { OpenExplorer(row.Path, true); }
+            catch (Exception ex) { MessageBox.Show(window, ex.Message, "无法打开文件位置"); }
         }
 
         private void SkippedTab(StackPanel panel)
@@ -453,6 +529,7 @@ namespace DiskDesk
                     cleanup = outcome.Item2;
                     treeNode = outcome.Item1.Tree;
                     treeVisibleLimit = 100;
+                    largeFileCategoryFilter = LargeFileClassifier.All;
                 }
                 current = outcome.Item1;
                 scanStatus = "扫描完成 · 跳过 " + current.ErrorCount + " 处无法读取的位置和 " + current.LinkCount + " 处链接或云占位。";
