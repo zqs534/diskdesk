@@ -11,6 +11,8 @@ namespace DiskDesk
         public int CopiedFiles { get; set; }
         public int SkippedConflicts { get; set; }
         public int SkippedUnsafe { get; set; }
+        public readonly List<string> ImportedItems = new List<string>();
+        public readonly List<string> FailedItems = new List<string>();
         public readonly List<string> Details = new List<string>();
     }
 
@@ -65,22 +67,37 @@ namespace DiskDesk
                 }
 
                 var dstSub = Path.Combine(normTarget, subName);
-                if (Directory.Exists(dstSub))
-                    EnsureSafeDirectory(dstSub, "目标子目录");
-                else
-                    Directory.CreateDirectory(dstSub);
+                string[] srcFiles;
+                try
+                {
+                    if (Directory.Exists(dstSub))
+                        EnsureSafeDirectory(dstSub, "目标子目录");
+                    else
+                        Directory.CreateDirectory(dstSub);
+                    srcFiles = Directory.GetFiles(srcSub);
+                }
+                catch (IOException ex)
+                {
+                    result.FailedItems.Add(subName + "：" + ex.Message);
+                    continue;
+                }
+                catch (UnauthorizedAccessException ex)
+                {
+                    result.FailedItems.Add(subName + "：" + ex.Message);
+                    continue;
+                }
 
-                foreach (var srcFile in Directory.GetFiles(srcSub))
+                foreach (var srcFile in srcFiles)
                 {
                     var name = Path.GetFileName(srcFile);
                     if (ShouldSkipTransientFile(name)) continue;
-                    CopyPlainFileIfAbsent(srcFile, Path.Combine(dstSub, name), result);
+                    CopyPlainFileIfAbsent(srcFile, Path.Combine(dstSub, name), subName + "\\" + name, result);
                 }
             }
 
             var srcAudit = Path.Combine(sourceDataDir, "cleanup-audit.json");
             if (File.Exists(srcAudit))
-                CopyPlainFileIfAbsent(srcAudit, Path.Combine(normTarget, "cleanup-audit.json"), result);
+                CopyPlainFileIfAbsent(srcAudit, Path.Combine(normTarget, "cleanup-audit.json"), "cleanup-audit.json", result);
 
             return result;
         }
@@ -110,7 +127,7 @@ namespace DiskDesk
             return File.Exists(Path.Combine(dataDir, "cleanup-audit.json"));
         }
 
-        private static void CopyPlainFileIfAbsent(string srcFile, string dstFile, PortableDataImportResult result)
+        private static void CopyPlainFileIfAbsent(string srcFile, string dstFile, string relativeLabel, PortableDataImportResult result)
         {
             if (!IsSafeRegularFile(srcFile))
             {
@@ -124,8 +141,20 @@ namespace DiskDesk
                 result.Details.Add("保留当前已有同名文件（未覆盖）：" + dstFile);
                 return;
             }
-            File.Copy(srcFile, dstFile, false);
-            result.CopiedFiles++;
+            try
+            {
+                File.Copy(srcFile, dstFile, false);
+                result.CopiedFiles++;
+                result.ImportedItems.Add(relativeLabel);
+            }
+            catch (IOException ex)
+            {
+                result.FailedItems.Add(relativeLabel + "：" + ex.Message);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                result.FailedItems.Add(relativeLabel + "：" + ex.Message);
+            }
         }
 
         private static bool ShouldSkipTransientFile(string fileName)

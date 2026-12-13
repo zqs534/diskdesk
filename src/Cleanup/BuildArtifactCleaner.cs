@@ -197,6 +197,39 @@ namespace DiskDesk
             if (Interlocked.Exchange(ref consumed, 1) != 0)
                 throw new InvalidOperationException("此构建产物清理计划仅限执行一次，请重新预览或扫描。");
         }
+
+        public IReadOnlyList<string> LockedFilePreviewLines(int maxItems, out int extraCount)
+        {
+            var all = new List<LockedArtifactFile>(LockedFileCount);
+            for (int i = 0; i < LockedItems.Count; i++)
+            {
+                var files = LockedItems[i].Files;
+                for (int j = 0; j < files.Count; j++)
+                    all.Add(files[j]);
+            }
+            all.Sort((a, b) =>
+            {
+                int byBytes = b.Identity.Bytes.CompareTo(a.Identity.Bytes);
+                if (byBytes != 0) return byBytes;
+                return String.Compare(a.Path, b.Path, StringComparison.OrdinalIgnoreCase);
+            });
+
+            int take = maxItems > 0 ? Math.Min(maxItems, all.Count) : 0;
+            var rootPrefix = (Scan != null && !String.IsNullOrEmpty(Scan.Root))
+                ? Scan.Root.TrimEnd('\\') + "\\"
+                : null;
+            var lines = new List<string>(take);
+            for (int i = 0; i < take; i++)
+            {
+                var f = all[i];
+                var display = (rootPrefix != null && f.Path.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                    ? f.Path.Substring(rootPrefix.Length)
+                    : f.Path;
+                lines.Add(Units.Size(f.Identity.Bytes) + "  ·  " + display);
+            }
+            extraCount = Math.Max(0, LockedFileCount - lines.Count);
+            return lines.AsReadOnly();
+        }
     }
 
     internal sealed class BuildArtifactDryRunResult
@@ -550,7 +583,10 @@ namespace DiskDesk
                         var repoRoot = GitIndexReader.FindEnclosingRepoRoot(folder);
                         bool hasGitRepo = !String.IsNullOrEmpty(repoRoot);
                         var gitBlock = CheckGitBlockForRepo(repoRoot, sub.Path, gitIndexCache);
-                        bool requiresManualReview = !hasGitRepo && GenericArtifactNames.Contains(sub.Name);
+                        bool requiresManualReview = GenericArtifactNames.Contains(sub.Name);
+                        string manualNotice = !requiresManualReview ? null : (hasGitRepo
+                            ? "通用构建目录，请预演核对文件清单确认不含未提交手写文件"
+                            : "非 Git 项目通用目录，请预演核对文件清单确认不含手写文件");
 
                         var entry = new BuildArtifactEntry
                         {
@@ -574,7 +610,7 @@ namespace DiskDesk
                             ProjectLastActiveUtc = lastActive,
                             HasGitRepo = hasGitRepo,
                             RequiresManualReview = requiresManualReview,
-                            ManualReviewNotice = requiresManualReview ? "非 Git 项目，请人工确认不含手写文件" : null,
+                            ManualReviewNotice = manualNotice,
                             BlockReason = gitBlock,
                             Selected = false,
                             DirectoryKey = dirKey

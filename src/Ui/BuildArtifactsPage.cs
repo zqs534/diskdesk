@@ -153,7 +153,7 @@ namespace DiskDesk
 
             content.Children.Add(results);
             if (artifactOutcome != null) results.Children.Add(BuildArtifactOutcomeCard(artifactOutcome));
-            var preview = artifactDryRun == null ? null : BuildArtifactDryRunCard(artifactDryRun);
+            var preview = artifactDryRun == null ? null : BuildArtifactDryRunCard(artifactDryRun, artifactPlan);
             if (preview != null) results.Children.Add(preview);
             if (artifactScan != null) results.Children.Add(BuildArtifactResultsCard(artifactScan, preview));
         }
@@ -557,7 +557,7 @@ namespace DiskDesk
             }
             else if (item.RequiresManualReview)
             {
-                var reviewPill = ui.Pill(item.ManualReviewNotice ?? "非 Git 项目，请人工确认不含手写文件", "BadgeWarning");
+                var reviewPill = ui.Pill(item.ManualReviewNotice ?? "通用构建目录，请预演核对文件清单确认不含手写文件", "BadgeWarning");
                 reviewPill.Margin = new Thickness(8, 0, 0, 0);
                 reviewPill.VerticalAlignment = VerticalAlignment.Center;
                 topLine.Children.Add(reviewPill);
@@ -584,7 +584,7 @@ namespace DiskDesk
             return box;
         }
 
-        private Border BuildArtifactDryRunCard(BuildArtifactDryRunResult dry)
+        private Border BuildArtifactDryRunCard(BuildArtifactDryRunResult dry, BuildArtifactPlan plan)
         {
             var body = new StackPanel();
             body.Children.Add(ui.Pill("只读演练结果", "BadgeInfo"));
@@ -594,7 +594,20 @@ namespace DiskDesk
             if (dry.Details.Count > 0)
             {
                 ui.LabelIn(body, "说明或跳过明细：", 12, ui.Muted, new Thickness(0, 6, 0, 4));
-                body.Children.Add(ui.List(dry.Details, 140));
+                body.Children.Add(ui.List(dry.Details, 120));
+            }
+            if (plan != null && plan.LockedFileCount > 0)
+            {
+                int extraCount;
+                var previewLines = plan.LockedFilePreviewLines(50, out extraCount);
+                ui.LabelIn(body, "待删锁定文件清单预览（按体积降序，共锁定 " + plan.LockedFileCount.ToString("N0") + " 个文件）：",
+                    12, ui.Ink, new Thickness(0, 8, 0, 4), true);
+                body.Children.Add(ui.List(previewLines, 180));
+                if (extraCount > 0)
+                {
+                    ui.LabelIn(body, "另有 " + extraCount.ToString("N0") + " 个已锁定文件（执行时均按句柄身份复核后删除）。",
+                        12, ui.Muted, new Thickness(0, 4, 0, 0));
+                }
             }
             return ui.Card(body);
         }

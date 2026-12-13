@@ -1341,7 +1341,11 @@ internal static class CleanupChecks
         var postScan = BuildArtifactCleaner.Scan(postWs, CancellationToken.None, null, env);
         var postEntry = postScan.Items.Single(i => i.Path == postMods);
         var postPlan = BuildArtifactCleaner.Prepare(postScan, new[] { postEntry });
-        Require(postPlan.LockedFileCount == 2, "BuildArtifactPlan must record exact LockedFileCount.");
+        int extraPreviewCount;
+        var limitedPreview = postPlan.LockedFilePreviewLines(1, out extraPreviewCount);
+        Require(postPlan.LockedFileCount == 2 && limitedPreview.Count == 1 &&
+            limitedPreview[0].Contains("old-a.js") && extraPreviewCount == 1,
+            "BuildArtifactPlan must record exact LockedFileCount and sort LockedFilePreviewLines descending by size.");
         var postDry = BuildArtifactCleaner.DryRun(postPlan, CancellationToken.None);
         Require(postDry.Eligible == 1 && postDry.EligibleBytes == 1536, "DryRun must verify locked files at Prepare size.");
 
@@ -1451,8 +1455,9 @@ internal static class CleanupChecks
         var splitEntry = splitAndTreeScan.Items.Single(i => i.Path == splitDist);
         var treeEntry = splitAndTreeScan.Items.Single(i => i.Path == treeDist);
         Require(!splitEntry.CanDelete && splitEntry.BlockReason.Contains("split-index") &&
-            treeEntry.CanDelete && treeEntry.HasGitRepo && !treeEntry.RequiresManualReview,
-            "BuildArtifactCleaner must block split-index repos while allowing verified TREE-extension repos.");
+            treeEntry.CanDelete && treeEntry.HasGitRepo && treeEntry.RequiresManualReview &&
+            treeEntry.ManualReviewNotice.Contains("通用构建目录"),
+            "BuildArtifactCleaner must block split-index repos while flagging untracked generic dist even inside verified Git repos.");
         bool splitPrepBlocked = false;
         try { BuildArtifactCleaner.Prepare(splitAndTreeScan, new[] { splitEntry }); }
         catch (IOException) { splitPrepBlocked = true; }
@@ -1464,17 +1469,30 @@ internal static class CleanupChecks
         var eNgBin = ngScan.Items.Single(i => i.Path == ngBin);
         var eNgObj = ngScan.Items.Single(i => i.Path == ngObj);
         Require(!eNgMod.RequiresManualReview && eNgMod.CanDelete &&
-            eNgDist.RequiresManualReview && eNgDist.CanDelete && eNgDist.ManualReviewNotice.Contains("非 Git 项目") &&
+            eNgDist.RequiresManualReview && eNgDist.CanDelete && eNgDist.ManualReviewNotice.Contains("非 Git 项目通用目录") &&
             eNgBin.RequiresManualReview && eNgObj.RequiresManualReview,
             "Non-Git generic dirs (dist/bin/obj) must require manual review while node_modules remains auto-selectable.");
         BuildArtifactCleaner.ApplyDefaultSelection(ngScan.Items, ngScan.Items);
         Require(eNgMod.Selected && !eNgDist.Selected && !eNgBin.Selected && !eNgObj.Selected,
             "ApplyDefaultSelection must select node_modules and leave non-Git dist/bin/obj unchecked.");
         BuildArtifactCleaner.ApplyDefaultSelection(splitAndTreeScan.Items, new[] { treeEntry });
-        Require(treeEntry.Selected, "Untracked dist inside verified Git repo must remain auto-selectable.");
+        Require(!treeEntry.Selected,
+            "Untracked generic dist inside a Git repo must NOT be auto-selected by ApplyDefaultSelection.");
+
+        // Manually checking the generic Git dist allows Prepare + DryRun (with exact file preview) + Execute.
+        treeEntry.Selected = true;
+        var treePlan = BuildArtifactCleaner.Prepare(splitAndTreeScan, new[] { treeEntry });
+        int treeExtra;
+        var treePreview = treePlan.LockedFilePreviewLines(50, out treeExtra);
+        Require(treePlan.LockedFileCount == 1 && treeExtra == 0 && treePreview.Count == 1 && treePreview[0].Contains("out.js"),
+            "LockedFilePreviewLines must expose concrete file paths for manual review.");
+        var treeDry = BuildArtifactCleaner.DryRun(treePlan, CancellationToken.None);
+        var treeOutcome = BuildArtifactCleaner.Execute(treePlan, CancellationToken.None);
+        Require(treeDry.Eligible == 1 && treeOutcome.DeletedItems == 1 && !Directory.Exists(treeDist),
+            "Manually selected generic dist inside verified Git repo must preview and delete cleanly.");
 
         Console.WriteLine("PASS: v1.2.1 Git index guard, post-prepare locked file protection, Rust cross-compile release preservation, and CleanupEngine case-insensitivity.");
-        Console.WriteLine("PASS: v1.3.1 Git split-index Fail-Closed guard, non-Git manual review selection guard, and locked DryRun plan accounting.");
+        Console.WriteLine("PASS: v1.3.2 generic-dir manual review, DryRun locked file preview, and Git split-index Fail-Closed guard.");
     }
 
     private static void WriteGitIndexV2(string indexPath, params string[] trackedRelPaths)

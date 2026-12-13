@@ -1196,6 +1196,7 @@ internal static class ReadOnlyChecks
 
         var imported = PortableDataImporter.Import(oldPortable, installedData);
         Require(imported.CopiedFiles == 6 && imported.SkippedConflicts == 1 && imported.SkippedUnsafe == 0 &&
+            imported.ImportedItems.Count == 6 && imported.FailedItems.Count == 0 &&
             File.ReadAllText(conflictPath) == "existing-keep" &&
             File.ReadAllText(Path.Combine(dstSnap, "s2.json")) == "old-s2" &&
             File.Exists(Path.Combine(installedData, "win32-migrations", "r1.json.cleaned")) &&
@@ -1225,6 +1226,27 @@ internal static class ReadOnlyChecks
         catch (IOException) { selfBlocked = true; }
         Require(selfBlocked, "PortableDataImporter must reject importing from the same/overlapping data directory.");
 
-        Console.WriteLine("PASS: safe portable data importer preserves conflicts, skips transient/unsafe items, and blocks reparse/self sources.");
+        // Partial-failure transparency: one locked file must be reported in FailedItems while remaining files still import.
+        var partialSrcRoot = Directory.CreateDirectory(Path.Combine(sandbox, "PartialPortable")).FullName;
+        var partialSrcData = Directory.CreateDirectory(Path.Combine(partialSrcRoot, "data")).FullName;
+        var partialSrcSnap = Directory.CreateDirectory(Path.Combine(partialSrcData, "snapshots")).FullName;
+        var okSnap = Path.Combine(partialSrcSnap, "ok.json");
+        var lockedSnap = Path.Combine(partialSrcSnap, "locked.json");
+        File.WriteAllText(okSnap, "ok-content");
+        File.WriteAllText(lockedSnap, "locked-content");
+        var partialDst = Directory.CreateDirectory(Path.Combine(sandbox, "PartialInstalled")).FullName;
+        PortableDataImportResult partialResult;
+        using (var exclusiveLock = new FileStream(lockedSnap, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            partialResult = PortableDataImporter.Import(partialSrcRoot, partialDst);
+        }
+        Require(partialResult.CopiedFiles == 1 &&
+            partialResult.ImportedItems.Count == 1 && partialResult.ImportedItems[0] == @"snapshots\ok.json" &&
+            partialResult.FailedItems.Count == 1 && partialResult.FailedItems[0].Contains("locked.json") &&
+            File.ReadAllText(Path.Combine(partialDst, "snapshots", "ok.json")) == "ok-content" &&
+            !File.Exists(Path.Combine(partialDst, "snapshots", "locked.json")),
+            "PortableDataImporter must surface locked files in FailedItems while completing all readable items.");
+
+        Console.WriteLine("PASS: safe portable data importer preserves conflicts, reports partial failures, skips unsafe items, and blocks reparse/self sources.");
     }
 }

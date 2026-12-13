@@ -54,6 +54,7 @@ namespace DiskDesk
         private bool portableImporting;
         private string portableImportStatus = "";
         private bool portableImportDanger;
+        private IReadOnlyList<string> portableImportFailures;
 
         public Workspace(Window window, string snapshots, DiskScanner scanner, Func<string, CleanupEngine> cleanupForDrive = null,
             Func<CancellationToken, IReadOnlyList<InstalledApp>> readWin32Apps = null, Win32Migration win32Migration = null,
@@ -314,6 +315,11 @@ namespace DiskDesk
                 12, ui.Muted, new Thickness(0, 3, 0, 0));
             if (!String.IsNullOrEmpty(portableImportStatus))
                 ui.LabelIn(panel, portableImportStatus, 13, portableImportDanger ? ui.Brush("Danger") : ui.BlueInk, new Thickness(0, 8, 0, 0), true);
+            if (portableImportFailures != null && portableImportFailures.Count > 0)
+            {
+                ui.LabelIn(panel, "导入失败明细：", 12, ui.Muted, new Thickness(0, 6, 0, 4));
+                panel.Children.Add(ui.List(portableImportFailures, 120));
+            }
             return ui.Card(panel);
         }
 
@@ -335,6 +341,7 @@ namespace DiskDesk
 
             portableImporting = true;
             portableImportDanger = false;
+            portableImportFailures = null;
             portableImportStatus = "正在安全检查并导入便携版数据目录…";
             Render();
             try
@@ -345,12 +352,24 @@ namespace DiskDesk
                 auditEntries = null;
                 win32Receipts = null;
                 devCacheReceipts = null;
-                portableImportDanger = false;
-                portableImportStatus = "便携版数据导入完成（原目录已保留）：新增导入 " + result.CopiedFiles +
-                    " 个文件，跳过同名冲突 " + result.SkippedConflicts + " 个，跳过不安全项 " + result.SkippedUnsafe + " 个。";
+                if (result.FailedItems.Count > 0)
+                {
+                    portableImportDanger = true;
+                    portableImportFailures = result.FailedItems.AsReadOnly();
+                    portableImportStatus = "导入部分完成（原目录已保留）：已成功导入 " + result.CopiedFiles +
+                        " 项，跳过冲突 " + result.SkippedConflicts + " 项，失败 " + result.FailedItems.Count + " 项，请核对迁移历史。";
+                }
+                else
+                {
+                    portableImportDanger = false;
+                    portableImportFailures = null;
+                    portableImportStatus = "便携版数据导入完成（原目录已保留）：新增导入 " + result.CopiedFiles +
+                        " 项，跳过同名冲突 " + result.SkippedConflicts + " 项，跳过不安全项 " + result.SkippedUnsafe + " 项。";
+                }
             }
             catch (Exception error)
             {
+                portableImportFailures = null;
                 portableImportDanger = true;
                 portableImportStatus = "导入便携版数据失败：" + error.Message;
             }
