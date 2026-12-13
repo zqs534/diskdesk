@@ -1,5 +1,11 @@
 ﻿#ifndef AppVersion
-  #define AppVersion "1.3.0"
+  #define AppVersion "1.3.1"
+#endif
+#define DashPos Pos("-", AppVersion)
+#if DashPos > 0
+  #define AppNumericVersion Copy(AppVersion, 1, DashPos - 1)
+#else
+  #define AppNumericVersion AppVersion
 #endif
 #ifndef SourceExe
   #define SourceExe "..\便携版\磁盘管家.exe"
@@ -16,7 +22,7 @@ AppId={{B7D2A1F4-6C8E-4A92-9E15-3F8C4D2B7A10}
 AppName=磁盘管家 (DiskDesk)
 AppVerName=磁盘管家 {#AppVersion}
 AppVersion={#AppVersion}
-VersionInfoVersion={#AppVersion}.0
+VersionInfoVersion={#AppNumericVersion}.0
 AppPublisher=zqs534
 AppPublisherURL=https://github.com/zqs534/diskdesk
 AppSupportURL=https://github.com/zqs534/diskdesk/issues

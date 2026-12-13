@@ -1168,5 +1168,63 @@ internal static class ReadOnlyChecks
             "Sibling directory prefix must stay in portable mode.");
 
         Console.WriteLine("PASS: dual-mode data directory resolves portable vs installed (marker, Program Files, LocalAppData\\Programs) accurately.");
+        PortableDataImporterChecks(testRoot);
+    }
+
+    private static void PortableDataImporterChecks(string testRoot)
+    {
+        var sandbox = Directory.CreateDirectory(Path.Combine(testRoot, "portable-import-checks")).FullName;
+        var oldPortable = Directory.CreateDirectory(Path.Combine(sandbox, "OldPortable")).FullName;
+        var oldData = Directory.CreateDirectory(Path.Combine(oldPortable, "data")).FullName;
+        var oldSnap = Directory.CreateDirectory(Path.Combine(oldData, "snapshots")).FullName;
+        var oldWin32 = Directory.CreateDirectory(Path.Combine(oldData, "win32-migrations")).FullName;
+        var oldDev = Directory.CreateDirectory(Path.Combine(oldData, "dev-cache-migrations")).FullName;
+
+        File.WriteAllText(Path.Combine(oldSnap, "s1.json"), "old-s1");
+        File.WriteAllText(Path.Combine(oldSnap, "s2.json"), "old-s2");
+        File.WriteAllText(Path.Combine(oldWin32, "r1.json"), "{\"Id\":\"r1\"}");
+        File.WriteAllText(Path.Combine(oldWin32, "r1.json.cleaned"), "cleaned");
+        File.WriteAllText(Path.Combine(oldWin32, "r1.json.lock"), "transient");
+        File.WriteAllText(Path.Combine(oldDev, "d1.json"), "{\"Id\":\"d1\"}");
+        File.WriteAllText(Path.Combine(oldDev, "d1.json.restored"), "restored");
+        File.WriteAllText(Path.Combine(oldData, "cleanup-audit.json"), "{\"SchemaVersion\":1}");
+
+        var installedData = Directory.CreateDirectory(Path.Combine(sandbox, "InstalledData")).FullName;
+        var dstSnap = Directory.CreateDirectory(Path.Combine(installedData, "snapshots")).FullName;
+        var conflictPath = Path.Combine(dstSnap, "s1.json");
+        File.WriteAllText(conflictPath, "existing-keep");
+
+        var imported = PortableDataImporter.Import(oldPortable, installedData);
+        Require(imported.CopiedFiles == 6 && imported.SkippedConflicts == 1 && imported.SkippedUnsafe == 0 &&
+            File.ReadAllText(conflictPath) == "existing-keep" &&
+            File.ReadAllText(Path.Combine(dstSnap, "s2.json")) == "old-s2" &&
+            File.Exists(Path.Combine(installedData, "win32-migrations", "r1.json.cleaned")) &&
+            !File.Exists(Path.Combine(installedData, "win32-migrations", "r1.json.lock")) &&
+            File.Exists(Path.Combine(installedData, "dev-cache-migrations", "d1.json.restored")) &&
+            File.Exists(Path.Combine(installedData, "cleanup-audit.json")) &&
+            File.Exists(Path.Combine(oldSnap, "s2.json")),
+            "PortableDataImporter must copy non-conflicting records/markers, skip transient locks, preserve existing target conflicts, and leave source intact.");
+
+        var outside = Directory.CreateDirectory(Path.Combine(sandbox, "OutsideTarget")).FullName;
+        var linkSrc = Path.Combine(sandbox, "LinkedOldData");
+        MigrationJunction.Create(linkSrc, oldData);
+        try
+        {
+            bool linkBlocked = false;
+            try { PortableDataImporter.Import(linkSrc, installedData); }
+            catch (IOException) { linkBlocked = true; }
+            Require(linkBlocked, "PortableDataImporter must reject reparse-point source folders.");
+        }
+        finally
+        {
+            if (Directory.Exists(linkSrc)) Directory.Delete(linkSrc);
+        }
+
+        bool selfBlocked = false;
+        try { PortableDataImporter.Import(installedData, installedData); }
+        catch (IOException) { selfBlocked = true; }
+        Require(selfBlocked, "PortableDataImporter must reject importing from the same/overlapping data directory.");
+
+        Console.WriteLine("PASS: safe portable data importer preserves conflicts, skips transient/unsafe items, and blocks reparse/self sources.");
     }
 }

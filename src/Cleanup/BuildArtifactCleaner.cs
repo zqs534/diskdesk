@@ -32,6 +32,9 @@ namespace DiskDesk
         public int DirectoryCount { get; set; }
         public DateTime ArtifactLastWriteUtc { get; set; }
         public DateTime ProjectLastActiveUtc { get; set; }
+        public bool HasGitRepo { get; set; }
+        public bool RequiresManualReview { get; set; }
+        public string ManualReviewNotice { get; set; }
         public string BlockReason { get; set; }
         public bool Selected { get; set; }
         internal string DirectoryKey { get; set; }
@@ -167,6 +170,7 @@ namespace DiskDesk
         public readonly IReadOnlyList<BuildArtifactEntry> Items;
         internal readonly IReadOnlyList<LockedArtifactItem> LockedItems;
         public readonly bool KeepRustRelease;
+        public readonly int LockedFileCount;
         public readonly long Bytes;
 
         internal BuildArtifactPlan(BuildArtifactScanResult scan, List<LockedArtifactItem> lockedItems, bool keepRustRelease)
@@ -176,12 +180,15 @@ namespace DiskDesk
             LockedItems = new List<LockedArtifactItem>(lockedItems).AsReadOnly();
             Items = lockedItems.Select(x => x.Entry).ToList().AsReadOnly();
             long total = 0;
+            int fileCount = 0;
             for (int i = 0; i < lockedItems.Count; i++)
             {
                 var files = lockedItems[i].Files;
+                fileCount += files.Count;
                 for (int j = 0; j < files.Count; j++)
                     total += files[j].Identity.Bytes;
             }
+            LockedFileCount = fileCount;
             Bytes = total;
         }
 
@@ -288,6 +295,27 @@ namespace DiskDesk
         {
             "debug", "release", "doc", "package", "tmp"
         };
+
+        private static readonly HashSet<string> GenericArtifactNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "dist", "build", "bin", "obj"
+        };
+
+        public static bool IsAutoSelectable(BuildArtifactEntry entry)
+        {
+            return entry != null && entry.CanDelete && !entry.RequiresManualReview;
+        }
+
+        public static void ApplyDefaultSelection(IEnumerable<BuildArtifactEntry> allItems, IEnumerable<BuildArtifactEntry> visibleItems)
+        {
+            if (allItems == null) return;
+            var visibleSet = new HashSet<BuildArtifactEntry>(
+                (visibleItems ?? new BuildArtifactEntry[0]).Where(IsAutoSelectable));
+            foreach (var item in allItems)
+            {
+                if (item != null) item.Selected = visibleSet.Contains(item);
+            }
+        }
 
         private sealed class ParentMarkers
         {
@@ -519,7 +547,10 @@ namespace DiskDesk
                             if (sub.WriteUtc > lastActive) lastActive = sub.WriteUtc;
                         }
 
-                        var gitBlock = CheckGitBlockForArtifact(folder, sub.Path, gitIndexCache);
+                        var repoRoot = GitIndexReader.FindEnclosingRepoRoot(folder);
+                        bool hasGitRepo = !String.IsNullOrEmpty(repoRoot);
+                        var gitBlock = CheckGitBlockForRepo(repoRoot, sub.Path, gitIndexCache);
+                        bool requiresManualReview = !hasGitRepo && GenericArtifactNames.Contains(sub.Name);
 
                         var entry = new BuildArtifactEntry
                         {
@@ -541,6 +572,9 @@ namespace DiskDesk
                             DirectoryCount = dirCount,
                             ArtifactLastWriteUtc = maxArtifactWriteUtc > sub.WriteUtc ? maxArtifactWriteUtc : sub.WriteUtc,
                             ProjectLastActiveUtc = lastActive,
+                            HasGitRepo = hasGitRepo,
+                            RequiresManualReview = requiresManualReview,
+                            ManualReviewNotice = requiresManualReview ? "非 Git 项目，请人工确认不含手写文件" : null,
                             BlockReason = gitBlock,
                             Selected = false,
                             DirectoryKey = dirKey
@@ -877,6 +911,11 @@ namespace DiskDesk
         private static string CheckGitBlockForArtifact(string projectDir, string artifactPath, Dictionary<string, GitIndexSnapshot> gitCache)
         {
             var repoRoot = GitIndexReader.FindEnclosingRepoRoot(projectDir);
+            return CheckGitBlockForRepo(repoRoot, artifactPath, gitCache);
+        }
+
+        private static string CheckGitBlockForRepo(string repoRoot, string artifactPath, Dictionary<string, GitIndexSnapshot> gitCache)
+        {
             if (String.IsNullOrEmpty(repoRoot)) return null;
 
             GitIndexSnapshot snapshot;

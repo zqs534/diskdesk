@@ -373,6 +373,25 @@ namespace DiskDesk
                 offset = entryStart + paddedLen;
             }
 
+            while (offset < entriesEnd)
+            {
+                if (offset + 8 > entriesEnd)
+                    return GitIndexSnapshot.Unverifiable(normalizedRepo, ".git/index 扩展区头部不完整，已禁止删除");
+
+                byte b0 = data[offset];
+                byte b1 = data[offset + 1];
+                byte b2 = data[offset + 2];
+                byte b3 = data[offset + 3];
+                if (b0 == 0x6C && b1 == 0x69 && b2 == 0x6E && b3 == 0x6B)
+                    return GitIndexSnapshot.Unverifiable(normalizedRepo, "检测到 Git split-index，无法完整核实受版本控制文件，已禁止删除");
+
+                uint extSize = ReadUInt32BigEndian(data, offset + 4);
+                long nextOffset = (long)offset + 8L + extSize;
+                if (nextOffset > entriesEnd)
+                    return GitIndexSnapshot.Unverifiable(normalizedRepo, ".git/index 扩展区长度越界或已损坏，已禁止删除");
+                offset = (int)nextOffset;
+            }
+
             return GitIndexSnapshot.Verified(normalizedRepo, gitDir, trackedFiles, trackedDirs);
         }
 

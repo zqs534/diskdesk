@@ -12,8 +12,10 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using Forms = System.Windows.Forms;
 
 namespace DiskDesk
 {
@@ -49,6 +51,9 @@ namespace DiskDesk
         private readonly string dataDirectory;
         private readonly bool installedMode;
         private readonly string runtimeModeLabel;
+        private bool portableImporting;
+        private string portableImportStatus = "";
+        private bool portableImportDanger;
 
         public Workspace(Window window, string snapshots, DiskScanner scanner, Func<string, CleanupEngine> cleanupForDrive = null,
             Func<CancellationToken, IReadOnlyList<InstalledApp>> readWin32Apps = null, Win32Migration win32Migration = null,
@@ -280,10 +285,17 @@ namespace DiskDesk
             var panel = new StackPanel();
             var header = new DockPanel();
             bool hasDataDir = !String.IsNullOrEmpty(dataDirectory) && Directory.Exists(dataDirectory);
-            var openBtn = ui.Button("打开数据目录", () => OpenFolderPath(dataDirectory), available: hasDataDir);
-            openBtn.VerticalAlignment = VerticalAlignment.Center;
-            DockPanel.SetDock(openBtn, Dock.Right);
-            header.Children.Add(openBtn);
+            var actions = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+            if (installedMode)
+            {
+                var importBtn = ui.Button(portableImporting ? "正在导入…" : "导入便携版数据", ImportPortableData,
+                    available: NativeIdle && !portableImporting);
+                importBtn.Margin = new Thickness(0, 0, 8, 0);
+                actions.Children.Add(importBtn);
+            }
+            actions.Children.Add(ui.Button("打开数据目录", () => OpenFolderPath(dataDirectory), available: hasDataDir));
+            DockPanel.SetDock(actions, Dock.Right);
+            header.Children.Add(actions);
 
             var titleRow = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
             var modePill = ui.Pill(runtimeModeLabel, installedMode ? "BadgeSuccess" : "BadgeInfo");
@@ -297,10 +309,56 @@ namespace DiskDesk
                 (hasDataDir ? "" : "（首次保存快照、迁移或清理时自动创建）"),
                 13, ui.Muted, new Thickness(0, 6, 0, 0));
             ui.LabelIn(panel, installedMode
-                ? "检测到安装标记或受保护系统程序目录，快照、Win32/开发缓存迁移回执及清理审计日志保存在当前用户的 AppData\\Local\\DiskDesk\\data 目录中。"
+                ? "检测到安装标记或受保护系统程序目录，数据保存在当前用户的 AppData\\Local\\DiskDesk\\data 目录中。若此前曾使用绿色便携版执行过软件或缓存迁移，建议点击右侧「导入便携版数据」恢复回滚历史与目录保护。"
                 : "当前为免安装便携运行，快照、Win32/开发缓存迁移回执及清理审计日志全部保存在程序同级 data 目录中。",
                 12, ui.Muted, new Thickness(0, 3, 0, 0));
+            if (!String.IsNullOrEmpty(portableImportStatus))
+                ui.LabelIn(panel, portableImportStatus, 13, portableImportDanger ? ui.Brush("Danger") : ui.BlueInk, new Thickness(0, 8, 0, 0), true);
             return ui.Card(panel);
+        }
+
+        private async void ImportPortableData()
+        {
+            if (!NativeIdle || portableImporting) return;
+            string selected = null;
+            using (var picker = new Forms.FolderBrowserDialog
+            {
+                Description = "请选择原绿色便携版根目录或旧 data 文件夹（仅安全复制且不覆盖当前已有文件）",
+                ShowNewFolderButton = false
+            })
+            {
+                var handle = new WindowInteropHelper(window).Handle;
+                if (picker.ShowDialog(new NativeOwner(handle)) != Forms.DialogResult.OK) return;
+                selected = picker.SelectedPath;
+            }
+            if (String.IsNullOrWhiteSpace(selected)) return;
+
+            portableImporting = true;
+            portableImportDanger = false;
+            portableImportStatus = "正在安全检查并导入便携版数据目录…";
+            Render();
+            try
+            {
+                var result = await Task.Run(() => PortableDataImporter.Import(selected, dataDirectory));
+                activeSnapshot = null;
+                comparisonDiff = null;
+                auditEntries = null;
+                win32Receipts = null;
+                devCacheReceipts = null;
+                portableImportDanger = false;
+                portableImportStatus = "便携版数据导入完成（原目录已保留）：新增导入 " + result.CopiedFiles +
+                    " 个文件，跳过同名冲突 " + result.SkippedConflicts + " 个，跳过不安全项 " + result.SkippedUnsafe + " 个。";
+            }
+            catch (Exception error)
+            {
+                portableImportDanger = true;
+                portableImportStatus = "导入便携版数据失败：" + error.Message;
+            }
+            finally
+            {
+                portableImporting = false;
+                if (!closed && page == "总览") Render();
+            }
         }
 
         private void Analysis()

@@ -17,9 +17,11 @@ namespace DiskDesk
         private bool artifactGroupView = true;
         private bool artifactKeepRustRelease = true;
         private BuildArtifactScanResult artifactScan;
+        private BuildArtifactPlan artifactPlan;
         private BuildArtifactDryRunResult artifactDryRun;
         private BuildArtifactDeleteOutcome artifactOutcome;
         private CancellationTokenSource artifactOperation;
+        private bool artifactDryRunning;
         private bool artifactDeleting;
         private int artifactVisibleCount = 50;
         private string artifactStatus = "";
@@ -62,8 +64,9 @@ namespace DiskDesk
             var results = new StackPanel();
             Action invalidateScan = () =>
             {
-                if (artifactScan == null && artifactDryRun == null && artifactOutcome == null) return;
+                if (artifactScan == null && artifactPlan == null && artifactDryRun == null && artifactOutcome == null) return;
                 artifactScan = null;
+                artifactPlan = null;
                 artifactDryRun = null;
                 artifactOutcome = null;
                 artifactVisibleCount = 50;
@@ -93,6 +96,7 @@ namespace DiskDesk
                 artifactVisibleCount = 50;
                 artifactCategoryFilter = BuildArtifactCleaner.AllCategories;
                 ClearHiddenArtifactSelections();
+                artifactPlan = null;
                 artifactDryRun = null;
                 Render();
             };
@@ -126,7 +130,7 @@ namespace DiskDesk
             if (artifactOperation != null)
             {
                 var activeOp = artifactOperation;
-                quickRow.Children.Add(ui.Button(artifactDeleting ? "请求停止清理" : "取消扫描", () =>
+                quickRow.Children.Add(ui.Button(artifactDeleting ? "请求停止清理" : (artifactDryRunning ? "取消预演" : "取消扫描"), () =>
                 {
                     if (artifactOperation != activeOp) return;
                     try { activeOp.Cancel(); }
@@ -163,11 +167,12 @@ namespace DiskDesk
                 artifactScan.ApplyKeepRustRelease(nextValue);
                 ClearHiddenArtifactSelections();
             }
-            if (artifactDryRun != null)
+            if (artifactPlan != null || artifactDryRun != null)
             {
+                artifactPlan = null;
                 artifactDryRun = null;
                 artifactStatusDanger = false;
-                artifactStatus = "Rust release 保留设置已更改，请重新预演以核对预计释放空间。";
+                artifactStatus = "Rust release 保留设置已更改，请重新预演以核对预计释放空间并锁定文件清单。";
             }
             Render();
         }
@@ -219,11 +224,12 @@ namespace DiskDesk
 
         private void InvalidateArtifactPreview(Border preview)
         {
-            if (artifactDryRun == null) return;
+            if (artifactPlan == null && artifactDryRun == null) return;
+            artifactPlan = null;
             artifactDryRun = null;
             if (preview != null) preview.Visibility = Visibility.Collapsed;
             artifactStatusDanger = false;
-            artifactStatus = "勾选已更改，请重新预演以核对当前选择的构建产物。";
+            artifactStatus = "勾选已更改，请重新预演以核对并锁定当前选择的文件清单。";
             artifactProgressView.Foreground = ui.BlueInk;
             artifactProgressView.Text = artifactStatus;
             artifactProgressView.Visibility = Visibility.Visible;
@@ -265,6 +271,7 @@ namespace DiskDesk
                 artifactGroupView = true;
                 artifactVisibleCount = 50;
                 ClearHiddenArtifactSelections();
+                artifactPlan = null;
                 artifactDryRun = null;
                 Render();
             }, primary: artifactGroupView, available: NativeIdle);
@@ -277,6 +284,7 @@ namespace DiskDesk
                 artifactGroupView = false;
                 artifactVisibleCount = 50;
                 ClearHiddenArtifactSelections();
+                artifactPlan = null;
                 artifactDryRun = null;
                 Render();
             }, primary: !artifactGroupView, available: NativeIdle);
@@ -295,6 +303,7 @@ namespace DiskDesk
                 artifactCategoryFilter = BuildArtifactCleaner.AllCategories;
                 artifactVisibleCount = 50;
                 ClearHiddenArtifactSelections();
+                artifactPlan = null;
                 artifactDryRun = null;
                 Render();
             }, primary: allSelected, available: NativeIdle);
@@ -317,6 +326,7 @@ namespace DiskDesk
                     artifactCategoryFilter = catName;
                     artifactVisibleCount = 50;
                     ClearHiddenArtifactSelections();
+                    artifactPlan = null;
                     artifactDryRun = null;
                     Render();
                 }, primary: active, available: NativeIdle);
@@ -342,12 +352,10 @@ namespace DiskDesk
             var dryRunBtn = ui.Button("仅预演 (DryRun)", RunArtifactDryRun, available: false);
             var deleteBtn = ui.Button("确认删除所选产物", ExecuteArtifactCleanup, "DangerAction", available: false);
             var toolbar = ui.Actions();
-            var visibleSelectableCount = visibleArtifacts.Count(x => x.CanDelete);
+            var visibleSelectableCount = visibleArtifacts.Count(BuildArtifactCleaner.IsAutoSelectable);
             toolbar.Children.Add(ui.Button("全选可见项 (" + visibleSelectableCount + ")", () =>
             {
-                var visibleSet = new HashSet<BuildArtifactEntry>(visibleArtifacts.Where(x => x.CanDelete));
-                foreach (var item in scan.Items)
-                    item.Selected = visibleSet.Contains(item);
+                BuildArtifactCleaner.ApplyDefaultSelection(scan.Items, visibleArtifacts);
                 InvalidateArtifactPreview(preview);
                 artifactOutcome = null;
                 Render();
@@ -365,17 +373,19 @@ namespace DiskDesk
 
             Action refreshSummary = () =>
             {
-                if (artifactDryRun != null && !artifactDryRun.MatchesSelection(scan))
+                bool hasValidPlan = artifactPlan != null && artifactDryRun != null &&
+                    artifactDryRun.MatchesSelection(scan) && artifactPlan.KeepRustRelease == artifactKeepRustRelease;
+                if (!hasValidPlan && (artifactPlan != null || artifactDryRun != null))
                     InvalidateArtifactPreview(preview);
                 var selectedItems = scan.Items.Where(item => item.Selected).ToList();
                 long selectedBytes = selectedItems.Sum(item => item.EffectiveBytes(artifactKeepRustRelease));
                 selectedSummary.Text = (artifactGroupView
                     ? "项目视图命中 " + filteredGroups.Count + " 个项目（已展示前 " + shownCount + " 个项目 / " + visibleArtifacts.Count + " 项产物）"
                     : "列表视图命中 " + filteredFlat.Count + " 项（已展示前 " + shownCount + " 项）") +
-                    " · 已勾选 " + selectedItems.Count + " 项 · 预计释放 " + Units.Size(selectedBytes);
-                bool ready = NativeIdle && selectedItems.Count > 0;
-                dryRunBtn.IsEnabled = ready;
-                deleteBtn.IsEnabled = ready;
+                    " · 已勾选 " + selectedItems.Count + " 项 · 预计释放 " + Units.Size(selectedBytes) +
+                    (selectedItems.Count > 0 && !hasValidPlan ? " · 请先点击「仅预演」锁定文件清单" : "");
+                dryRunBtn.IsEnabled = NativeIdle && selectedItems.Count > 0;
+                deleteBtn.IsEnabled = NativeIdle && hasValidPlan;
             };
 
             var refUtc = scan.CompletedAtUtc == default(DateTime) ? DateTime.UtcNow : scan.CompletedAtUtc;
@@ -431,16 +441,24 @@ namespace DiskDesk
             var header = new DockPanel();
             var right = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
             right.Children.Add(ui.Text(group.TotalSize + " · " + group.Artifacts.Count + " 项产物", 13, ui.BlueInk, true));
-            var deletableInGroup = group.Artifacts.Where(a => a.CanDelete).ToList();
-            bool allPicked = deletableInGroup.Count > 0 && deletableInGroup.All(a => a.Selected);
-            var groupSelectBtn = ui.Button(allPicked ? "取消本项目" : "全选本项目", () =>
+            var autoSelectableInGroup = group.Artifacts.Where(BuildArtifactCleaner.IsAutoSelectable).ToList();
+            bool anyPicked = group.Artifacts.Any(a => a.Selected);
+            bool allAutoPicked = autoSelectableInGroup.Count > 0 && autoSelectableInGroup.All(a => a.Selected);
+            bool unselectMode = allAutoPicked || (autoSelectableInGroup.Count == 0 && anyPicked);
+            var groupSelectBtn = ui.Button(unselectMode ? "取消本项目" : "全选本项目", () =>
             {
-                bool targetState = !allPicked;
-                foreach (var a in deletableInGroup) a.Selected = targetState;
+                if (unselectMode)
+                {
+                    foreach (var a in group.Artifacts) a.Selected = false;
+                }
+                else
+                {
+                    foreach (var a in autoSelectableInGroup) a.Selected = true;
+                }
                 InvalidateArtifactPreview(preview);
                 artifactOutcome = null;
                 Render();
-            }, available: NativeIdle && deletableInGroup.Count > 0);
+            }, available: NativeIdle && (unselectMode || autoSelectableInGroup.Count > 0));
             groupSelectBtn.Padding = new Thickness(9, 3, 9, 3);
             groupSelectBtn.MinHeight = 26;
             groupSelectBtn.Margin = new Thickness(8, 0, 0, 0);
@@ -537,6 +555,13 @@ namespace DiskDesk
                 blockedPill.VerticalAlignment = VerticalAlignment.Center;
                 topLine.Children.Add(blockedPill);
             }
+            else if (item.RequiresManualReview)
+            {
+                var reviewPill = ui.Pill(item.ManualReviewNotice ?? "非 Git 项目，请人工确认不含手写文件", "BadgeWarning");
+                reviewPill.Margin = new Thickness(8, 0, 0, 0);
+                reviewPill.VerticalAlignment = VerticalAlignment.Center;
+                topLine.Children.Add(reviewPill);
+            }
             if (artifactKeepRustRelease && item.HasRustRelease)
             {
                 var relPill = ui.Pill("保留 release (" + item.RustReleaseSize + ")", "BadgeSuccess");
@@ -610,6 +635,7 @@ namespace DiskDesk
             var operation = new CancellationTokenSource();
             artifactOperation = operation;
             artifactScan = null;
+            artifactPlan = null;
             artifactDryRun = null;
             artifactOutcome = null;
             artifactVisibleCount = 50;
@@ -672,38 +698,48 @@ namespace DiskDesk
         {
             if (!NativeIdle || artifactScan == null) return;
             ClearHiddenArtifactSelections();
-            BuildArtifactPlan plan;
-            try
-            {
-                var selected = artifactScan.Items.Where(item => item.Selected).ToList();
-                plan = BuildArtifactCleaner.Prepare(artifactScan, selected, artifactKeepRustRelease);
-            }
-            catch (Exception error)
+            var scanSnapshot = artifactScan;
+            bool keepRelease = artifactKeepRustRelease;
+            var selected = scanSnapshot.Items.Where(item => item.Selected).ToList();
+            if (selected.Count == 0)
             {
                 artifactStatusDanger = true;
-                artifactStatus = "无法生成只读演练计划：" + error.Message;
+                artifactStatus = "请至少勾选 1 个需要预演的构建产物目录。";
                 Render();
                 return;
             }
 
             var operation = new CancellationTokenSource();
             artifactOperation = operation;
+            artifactDryRunning = true;
+            artifactPlan = null;
             artifactDryRun = null;
             artifactStatusDanger = false;
-            artifactStatus = "正在只读复核迁移保护、项目特征与目录身份…";
+            artifactStatus = "正在后台锁定待删文件清单并只读复核迁移保护、Git 索引与目录身份…";
             Render();
             try
             {
-                var result = await Task.Run(() => BuildArtifactCleaner.DryRun(plan, operation.Token), operation.Token);
+                BuildArtifactPlan preparedPlan = null;
+                BuildArtifactDryRunResult result = null;
+                await Task.Run(() =>
+                {
+                    preparedPlan = BuildArtifactCleaner.Prepare(scanSnapshot, selected, keepRelease, operation.Token);
+                    result = BuildArtifactCleaner.DryRun(preparedPlan, operation.Token);
+                }, operation.Token);
+                operation.Token.ThrowIfCancellationRequested();
                 if (artifactOperation != operation) return;
+                artifactPlan = preparedPlan;
                 artifactDryRun = result;
                 artifactStatusDanger = false;
-                artifactStatus = "只读演练完成（未删除任何文件）：通过 " + result.Eligible + " 项，跳过 " + result.Skipped + " 项。";
+                artifactStatus = "只读演练完成（未删除任何文件）：已锁定 " + preparedPlan.LockedFileCount.ToString("N0") +
+                    " 个文件（预计释放 " + Units.Size(result.EligibleBytes) + "），通过 " + result.Eligible + " 项，跳过 " + result.Skipped + " 项。";
             }
             catch (OperationCanceledException)
             {
                 if (artifactOperation == operation)
                 {
+                    artifactPlan = null;
+                    artifactDryRun = null;
                     artifactStatusDanger = false;
                     artifactStatus = "只读演练已取消。";
                 }
@@ -712,12 +748,15 @@ namespace DiskDesk
             {
                 if (artifactOperation == operation)
                 {
+                    artifactPlan = null;
+                    artifactDryRun = null;
                     artifactStatusDanger = true;
                     artifactStatus = "只读演练失败：" + error.Message;
                 }
             }
             finally
             {
+                artifactDryRunning = false;
                 if (artifactOperation == operation) artifactOperation = null;
                 operation.Dispose();
                 if (!closed && page == "构建产物") Render();
@@ -728,32 +767,32 @@ namespace DiskDesk
         {
             if (!NativeIdle || artifactScan == null) return;
             ClearHiddenArtifactSelections();
-            BuildArtifactPlan plan;
-            try
+            var plan = artifactPlan;
+            bool planValid = plan != null && artifactDryRun != null &&
+                artifactDryRun.MatchesSelection(artifactScan) && plan.KeepRustRelease == artifactKeepRustRelease;
+            if (!planValid)
             {
-                var selected = artifactScan.Items.Where(item => item.Selected).ToList();
-                plan = BuildArtifactCleaner.Prepare(artifactScan, selected, artifactKeepRustRelease);
-            }
-            catch (Exception error)
-            {
+                artifactPlan = null;
+                artifactDryRun = null;
                 artifactStatusDanger = true;
-                artifactStatus = "构建产物清理前置拦截：" + error.Message;
+                artifactStatus = "请先点击「仅预演」锁定当前文件清单后再执行删除。";
                 Render();
                 return;
             }
 
             var summary = "工作区目录：" + artifactScan.Root +
                 "\n即将清理：" + plan.Items.Count + " 项开发构建/依赖产物" +
-                "\n预计释放：" + Units.Size(plan.Bytes) +
-                (plan.KeepRustRelease ? "\nRust 保护：已开启保留 target\\release 发布产物" : "") +
-                "\n\n安全约束：项目源码、.git、.env 与 .ssh 目录及文件不会被触碰；内部重解析点/联接点（如 npm/pnpm link）与多硬链接文件将自动跳过；每清理一项前都会再次核对迁移保护记录。";
-            if (!ui.ConfirmCommand("确认删除所选构建产物", "将永久移除所选产物目录（不经过回收站），后续可通过包管理器或重新编译恢复。", summary, "确认安全删除"))
+                "\n已锁定文件：" + plan.LockedFileCount.ToString("N0") + " 个文件（总体积 " + Units.Size(plan.Bytes) + "）" +
+                (plan.KeepRustRelease ? "\nRust 保护：已开启保留 target\\release 与交叉编译 release 产物" : "") +
+                "\n\n安全约束：本次将严格仅删除已预演锁定的 " + plan.LockedFileCount.ToString("N0") + " 个文件，绝不删除预演后新建的文件；项目源码、.git、.env 与 .ssh 目录及文件、内部重解析点/联接点（如 npm/pnpm link）与多硬链接文件均会自动跳过。";
+            if (!ui.ConfirmCommand("确认删除所选构建产物", "将永久移除预演已锁定的构建产物文件（不经过回收站），后续可通过包管理器或重新编译恢复。", summary, "确认安全删除"))
                 return;
 
+            artifactPlan = null;
+            artifactDryRun = null;
             var operation = new CancellationTokenSource();
             artifactOperation = operation;
             artifactDeleting = true;
-            artifactDryRun = null;
             artifactOutcome = null;
             artifactStatusDanger = false;
             artifactStatus = "正在执行无穿透句柄级构建产物清理…";

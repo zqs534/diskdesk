@@ -1341,6 +1341,7 @@ internal static class CleanupChecks
         var postScan = BuildArtifactCleaner.Scan(postWs, CancellationToken.None, null, env);
         var postEntry = postScan.Items.Single(i => i.Path == postMods);
         var postPlan = BuildArtifactCleaner.Prepare(postScan, new[] { postEntry });
+        Require(postPlan.LockedFileCount == 2, "BuildArtifactPlan must record exact LockedFileCount.");
         var postDry = BuildArtifactCleaner.DryRun(postPlan, CancellationToken.None);
         Require(postDry.Eligible == 1 && postDry.EligibleBytes == 1536, "DryRun must verify locked files at Prepare size.");
 
@@ -1414,10 +1415,74 @@ internal static class CleanupChecks
         Require(caseDry.Eligible == 1 && caseOutcome.Deleted == 1 && !File.Exists(staleCaseFile),
             "CleanupEngine DryRun and Execute must succeed even when CleanupSource uses different drive/folder casing.");
 
+        // 5. Git split-index ("link" extension) triggers Fail-Closed Unverifiable while standard "TREE" extension passes.
+        var splitRepo = Directory.CreateDirectory(Path.Combine(ws, "split-index-repo")).FullName;
+        var splitGit = Directory.CreateDirectory(Path.Combine(splitRepo, ".git")).FullName;
+        WriteGitIndexV2WithExtension(Path.Combine(splitGit, "index"), new[] { "src/keep.ts" }, "link", new byte[8]);
+        File.WriteAllText(Path.Combine(splitRepo, "package.json"), "{}");
+        var splitDist = Directory.CreateDirectory(Path.Combine(splitRepo, "dist")).FullName;
+        File.WriteAllBytes(Path.Combine(splitDist, "bundle.js"), new byte[256]);
+        var splitSnapshot = GitIndexReader.ReadForRepo(splitRepo);
+        Require(splitSnapshot.IsUnverifiable && splitSnapshot.UnverifiableReason.Contains("split-index"),
+            "GitIndexReader must mark split-index ('link' extension) as Unverifiable.");
+
+        var treeRepo = Directory.CreateDirectory(Path.Combine(ws, "tree-ext-repo")).FullName;
+        var treeGit = Directory.CreateDirectory(Path.Combine(treeRepo, ".git")).FullName;
+        WriteGitIndexV2WithExtension(Path.Combine(treeGit, "index"), new[] { "src/keep.ts" }, "TREE", new byte[6]);
+        File.WriteAllText(Path.Combine(treeRepo, "package.json"), "{}");
+        var treeDist = Directory.CreateDirectory(Path.Combine(treeRepo, "dist")).FullName;
+        File.WriteAllBytes(Path.Combine(treeDist, "out.js"), new byte[256]);
+
+        // 6. Non-Git generic directories (dist, build, bin, obj) require manual review and are skipped by default auto-selection.
+        var nonGitRoot = Directory.CreateDirectory(Path.Combine(sandbox, "NonGitWorkspace")).FullName;
+        var nonGitProj = Directory.CreateDirectory(Path.Combine(nonGitRoot, "plain-app")).FullName;
+        File.WriteAllText(Path.Combine(nonGitProj, "package.json"), "{}");
+        File.WriteAllText(Path.Combine(nonGitProj, "App.csproj"), "<Project/>");
+        var ngModules = Directory.CreateDirectory(Path.Combine(nonGitProj, "node_modules")).FullName;
+        var ngDist = Directory.CreateDirectory(Path.Combine(nonGitProj, "dist")).FullName;
+        var ngBin = Directory.CreateDirectory(Path.Combine(nonGitProj, "bin")).FullName;
+        var ngObj = Directory.CreateDirectory(Path.Combine(nonGitProj, "obj")).FullName;
+        File.WriteAllBytes(Path.Combine(ngModules, "mod.js"), new byte[512]);
+        File.WriteAllBytes(Path.Combine(ngDist, "app.js"), new byte[512]);
+        File.WriteAllBytes(Path.Combine(ngBin, "app.dll"), new byte[512]);
+        File.WriteAllBytes(Path.Combine(ngObj, "app.pdb"), new byte[512]);
+
+        var splitAndTreeScan = BuildArtifactCleaner.Scan(ws, CancellationToken.None, null, env);
+        var splitEntry = splitAndTreeScan.Items.Single(i => i.Path == splitDist);
+        var treeEntry = splitAndTreeScan.Items.Single(i => i.Path == treeDist);
+        Require(!splitEntry.CanDelete && splitEntry.BlockReason.Contains("split-index") &&
+            treeEntry.CanDelete && treeEntry.HasGitRepo && !treeEntry.RequiresManualReview,
+            "BuildArtifactCleaner must block split-index repos while allowing verified TREE-extension repos.");
+        bool splitPrepBlocked = false;
+        try { BuildArtifactCleaner.Prepare(splitAndTreeScan, new[] { splitEntry }); }
+        catch (IOException) { splitPrepBlocked = true; }
+        Require(splitPrepBlocked, "Prepare must block split-index artifact.");
+
+        var ngScan = BuildArtifactCleaner.Scan(nonGitRoot, CancellationToken.None, null, env);
+        var eNgMod = ngScan.Items.Single(i => i.Path == ngModules);
+        var eNgDist = ngScan.Items.Single(i => i.Path == ngDist);
+        var eNgBin = ngScan.Items.Single(i => i.Path == ngBin);
+        var eNgObj = ngScan.Items.Single(i => i.Path == ngObj);
+        Require(!eNgMod.RequiresManualReview && eNgMod.CanDelete &&
+            eNgDist.RequiresManualReview && eNgDist.CanDelete && eNgDist.ManualReviewNotice.Contains("非 Git 项目") &&
+            eNgBin.RequiresManualReview && eNgObj.RequiresManualReview,
+            "Non-Git generic dirs (dist/bin/obj) must require manual review while node_modules remains auto-selectable.");
+        BuildArtifactCleaner.ApplyDefaultSelection(ngScan.Items, ngScan.Items);
+        Require(eNgMod.Selected && !eNgDist.Selected && !eNgBin.Selected && !eNgObj.Selected,
+            "ApplyDefaultSelection must select node_modules and leave non-Git dist/bin/obj unchecked.");
+        BuildArtifactCleaner.ApplyDefaultSelection(splitAndTreeScan.Items, new[] { treeEntry });
+        Require(treeEntry.Selected, "Untracked dist inside verified Git repo must remain auto-selectable.");
+
         Console.WriteLine("PASS: v1.2.1 Git index guard, post-prepare locked file protection, Rust cross-compile release preservation, and CleanupEngine case-insensitivity.");
+        Console.WriteLine("PASS: v1.3.1 Git split-index Fail-Closed guard, non-Git manual review selection guard, and locked DryRun plan accounting.");
     }
 
     private static void WriteGitIndexV2(string indexPath, params string[] trackedRelPaths)
+    {
+        WriteGitIndexV2WithExtension(indexPath, trackedRelPaths, null, null);
+    }
+
+    private static void WriteGitIndexV2WithExtension(string indexPath, string[] trackedRelPaths, string extSignature, byte[] extPayload)
     {
         using (var ms = new MemoryStream())
         using (var bw = new BinaryWriter(ms))
@@ -1438,6 +1503,14 @@ internal static class CleanupChecks
                     int padded = (lenNoNul + 8) & ~7;
                     for (int pad = lenNoNul; pad < padded; pad++) bw.Write((byte)0);
                 }
+            }
+            if (!String.IsNullOrEmpty(extSignature))
+            {
+                var sig = System.Text.Encoding.ASCII.GetBytes(extSignature);
+                var payload = extPayload ?? new byte[0];
+                bw.Write(sig, 0, 4);
+                WriteUInt32BigEndian(bw, (uint)payload.Length);
+                if (payload.Length > 0) bw.Write(payload);
             }
             bw.Write(new byte[20]);
             File.WriteAllBytes(indexPath, ms.ToArray());

@@ -689,9 +689,13 @@ function Set-Partition {
         CheckPartitionScript(fakeStorage, "occupied", PartitionCommands.CreationScript, creating, "blocked:");
         var notCreated = PartitionCommands.InterpretCreateFailure('G', "所选区域已不满足新建分区条件。");
         var createdUnformatted = PartitionCommands.InterpretCreateFailure('G', "[DISKDESK_STAGE:CREATED_UNFORMATTED] 无法确认新建分区仍为空白，已停止格式化。");
+        var unconfirmed = PartitionCommands.InterpretCreateFailure('G', "[DISKDESK_STAGE:UNCONFIRMED] Windows 未返回可核对的格式化结果。");
         Require(notCreated.Stage == PartitionCreateStage.NotCreated && notCreated.StageLabel == "未创建" &&
-            createdUnformatted.Stage == PartitionCreateStage.CreatedUnformatted && createdUnformatted.StageLabel == "已创建、未格式化",
-            "Partition creation failures must clearly distinguish NotCreated from CreatedUnformatted.");
+            createdUnformatted.Stage == PartitionCreateStage.CreatedUnformatted && createdUnformatted.StageLabel == "已创建、未格式化" &&
+            unconfirmed.Stage == PartitionCreateStage.Unconfirmed && unconfirmed.StageLabel == "结果未确认" &&
+            unconfirmed.Message.Contains("切勿直接重复创建") &&
+            PartitionCommands.CreationScript.Contains("[DISKDESK_STAGE:UNCONFIRMED]"),
+            "Partition creation failures must clearly distinguish NotCreated, CreatedUnformatted, and Unconfirmed.");
         CheckPartitionScript(fakeStorage, "normal", PartitionCommands.LetterScript, changing, "ok:change");
         CheckPartitionScript(fakeStorage, "paging", PartitionCommands.LetterScript, changing, "blocked:");
         CheckPartitionScript(fakeStorage, "encrypted", PartitionCommands.LetterScript, changing, "blocked:");

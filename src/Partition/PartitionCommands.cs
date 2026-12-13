@@ -144,6 +144,7 @@ namespace DiskDesk
     {
         NotCreated,
         CreatedUnformatted,
+        Unconfirmed,
         Completed
     }
 
@@ -176,6 +177,7 @@ namespace DiskDesk
         }
 
         private const string CreatedUnformattedMarker = "[DISKDESK_STAGE:CREATED_UNFORMATTED]";
+        private const string UnconfirmedMarker = "[DISKDESK_STAGE:UNCONFIRMED]";
 
         public static void Create(NewDataPartitionPlan plan)
         {
@@ -208,6 +210,18 @@ namespace DiskDesk
         internal static PartitionCreateResult InterpretCreateFailure(char letter, string errorMessage)
         {
             var raw = errorMessage ?? "";
+            int unconfirmedIdx = raw.IndexOf(UnconfirmedMarker, StringComparison.Ordinal);
+            if (unconfirmedIdx >= 0)
+            {
+                var detail = raw.Substring(unconfirmedIdx + UnconfirmedMarker.Length).Trim();
+                return new PartitionCreateResult
+                {
+                    Stage = PartitionCreateStage.Unconfirmed,
+                    StageLabel = "结果未确认",
+                    Message = "状态：结果未确认 — 操作可能已部分生效但结果未确认，请先刷新磁盘布局核对，切勿直接重复创建" +
+                        (detail.Length > 0 ? "（" + detail + "）" : "") + "。"
+                };
+            }
             int idx = raw.IndexOf(CreatedUnformattedMarker, StringComparison.Ordinal);
             if (idx >= 0)
             {
@@ -331,7 +345,7 @@ if ($prior.Count -ne $disk.NumberOfPartitions -or $disk.LargestFreeExtent -lt $l
 }
 $created = @(New-Partition -InputObject $disk -Offset $start -Alignment 1MB -Size $length -GptType $basicData -DriveLetter $letter)
 if ($created.Count -ne 1 -or -not $created[0].Guid -or @($prior.Guid) -contains $created[0].Guid) {
-    throw '无法核对 Windows 新建的分区。请刷新磁盘布局核对。'
+    throw '[DISKDESK_STAGE:UNCONFIRMED] 无法核对 Windows 新建的分区。请刷新磁盘布局核对。'
 }
 try {
     $newPartition = @(Get-Partition -DiskNumber $disk.Number | Where-Object Guid -eq $created[0].Guid)
@@ -348,10 +362,12 @@ try {
     Format-Volume -InputObject $newVolume[0] -FileSystem NTFS -NewFileSystemLabel $env:DISKDESK_VOLUME_LABEL -Confirm:$false | Out-Null
     $formatted = @(Get-Volume -Partition $newPartition[0])
     if ($formatted.Count -ne 1 -or $formatted[0].DriveLetter -ne $letter -or $formatted[0].FileSystem -ne 'NTFS') {
-        throw 'Windows 未返回可核对的格式化结果。请刷新磁盘布局。'
+        throw '[DISKDESK_STAGE:UNCONFIRMED] Windows 未返回可核对的格式化结果。请刷新磁盘布局。'
     }
 } catch {
-    throw ('[DISKDESK_STAGE:CREATED_UNFORMATTED] ' + $_.Exception.Message)
+    $msg = $_.Exception.Message
+    if ($msg.IndexOf('[DISKDESK_STAGE:', [StringComparison]::Ordinal) -ge 0) { throw $msg }
+    throw ('[DISKDESK_STAGE:CREATED_UNFORMATTED] ' + $msg)
 }
 ";
 

@@ -17,6 +17,8 @@ GitHub Releases 每次发版同步提供两种发行形态（附带统一 `SHA25
 | **绿色便携版** | `DiskDesk-vX.Y.Z.exe` | **开箱即用、免安装**；可放 U 盘或任意自建文件夹，随取随走，不写注册表 | 可执行文件同级 `data\` |
 | **Windows 安装版** | `DiskDesk-vX.Y.Z-Setup.exe` | 基于 Inno Setup，支持“仅当前用户安装（无需管理员，写入 `%LocalAppData%\Programs\DiskDesk`）”或“为所有用户安装（写入 `Program Files\DiskDesk`）”；自动创建开始菜单项与可选桌面快捷方式，支持在 Windows“设置 → 应用”标准卸载 | `%LocalAppData%\DiskDesk\data\` |
 
+> **下载与安全提示**：目前安装包未购买商业代码签名证书，Windows SmartScreen 首次运行若弹出蓝屏拦截提醒，请先核对官方发布的 `SHA256SUMS.txt` 校验值一致后，点击「**更多信息 → 仍要运行**」；曾使用过绿色便携版的安装版用户可在「总览」页点击「**导入便携版数据**」，安全恢复旧迁移回执与审计记录（不覆盖当前已有文件）。
+
 > **卸载安全设计**：Windows 安装版卸载时仅清理安装目录与快捷方式，**刻意保留** `%LocalAppData%\DiskDesk\data\`，防止误删 Win32/开发缓存迁移回执、环境快照与清理审计日志；若已全部回滚且确认不再需要，可按卸载结束弹窗提示手动删除。
 
 ## 核心功能
@@ -70,7 +72,7 @@ GitHub Releases 每次发版同步提供两种发行形态（附带统一 `SHA25
 ### 6. 通用分区工具与按需 UAC 提权
 - **磁盘布局可视化与扩展诊断**：展示各物理磁盘（GPT / MBR）的分区边界与估算未分配间隙，判断系统盘是否满足右侧紧邻扩展条件。
 - **卷间容量划分预览（只读）**：选择同一物理盘上相邻的两个 NTFS 卷预览划出容量对前后布局及微软压缩上限、分页文件的影响。
-- **单分区压缩与扩展 / 新建 NTFS 分区 / 更改盘符**：基于原生 Storage PowerShell（`MSFT_Partition.Resize`、`New-Partition`、`Format-Volume`、`Set-Partition`）执行 GPT 基本数据 NTFS 分区操作，严格校验联机/非群集/非动态/无 BitLocker 加密/无启动或分页文件冲突，新建格式化前二次核对分区 GUID、偏移与空白卷状态；新建分区若在建区后验证或格式化阶段受阻，明确区分为「未创建」「已创建、未格式化」「已完成」三态提示，防止误导重复创建。
+- **单分区压缩与扩展 / 新建 NTFS 分区 / 更改盘符**：基于原生 Storage PowerShell（`MSFT_Partition.Resize`、`New-Partition`、`Format-Volume`、`Set-Partition`）执行 GPT 基本数据 NTFS 分区操作，严格校验联机/非群集/非动态/无 BitLocker 加密/无启动或分页文件冲突，新建格式化前二次核对分区 GUID、偏移与空白卷状态；新建分区执行结果清晰区分为「未创建」「已创建、未格式化」「结果未确认」「已完成」四态提示，防止建区或复核异常时误导重复创建。
 
 ### 7. 一键导出脱敏只读诊断报告（Markdown / HTML）
 - 在「总览」与「磁盘分析」页提供 100% 本地只读导出入口（支持 `.md` 与零外链单文件 `.html`），汇总 8 大区块（生成时间与卷容量、磁盘分区布局、目录占用 Top 列表、大文件 Top 20 及分类分布摘要、空间大户与已知用户文件夹状态、清理预览/演练摘要、最近两次快照差异与 `DirectoryNotice` 范围提示、磁盘健康 SMART 检测结果），未采集区块如实标注“尚未……”降级提示。
@@ -98,7 +100,7 @@ GitHub Releases 每次发版同步提供两种发行形态（附带统一 `SHA25
 - **向上溯源项目聚合与双视图切换**：命中产物目录后在扫描根边界内按“最近 `.git` → 最外层项目特征目录 → 直接父目录”自动向上归集同一项目的多处产物，提供「项目聚合视图」与「按体积列表」双视图切换；所有分页、筛选与视图切换均即时清理隐藏勾选项并作废旧预演，严格坚持“所见即所删”。
 - **嵌套产物折叠与抗干扰源码活跃度**：命中某个产物目录（如 `project/node_modules`）即作为整体统计体积与文件数，不把其内部嵌套 `node_modules` 重复列为独立条目；活跃度计算仅统计项目内真实源码文件（`.cs`、`.ts`、`.rs`、`.py` 等白名单扩展名，跳过产物目录、隐藏目录与重解析点）及 `.git/HEAD`、`.git/index` 的最新修改时间，避免编辑配置或打包产物掩盖长期沉睡项目，支持按全部 / >7 天 / >30 天（默认）/ >90 天未活跃筛选。
 - **Rust `target\release` 与交叉编译保留开关**：扫描与清理 Rust `target`（即使同时存在 `Cargo.toml` 与 `pom.xml`）时支持勾选保留 `target\release` 及第二层交叉编译目录 `target\<triple>\release`（排除 `debug`/`doc`/`package`/`tmp` 及 `.` 开头目录；DryRun 与可清理预估自动扣除 `release` 体积），仅清理调试构建内容；若同时遇到部分被占用文件或嵌套联接被跳过，自动重测并刷新剩余可清理体积。
-- **Git 跟踪文件防护与精准锁定清单**：通过纯 C# `.git/index`（v2/v3，兼容目录及 Worktree/Submodule 引用文件）解析 Git 跟踪列表，任何包含受版本控制文件的构建目录直接标记“不可删除”并全阶段阻断（遇到不受支持的 index 版本或读取异常时严格 Fail-Closed 禁删）；`Prepare` 阶段逐文件读取并锁定待删 `FileIdentity` 清单，DryRun 复核且 Execute 仅删除锁定清单内的文件，绝不误删预览后新建的文件。
+- **Git 跟踪文件防护与强制复用预演锁定清单**：通过纯 C# `.git/index`（v2/v3，兼容目录及 Worktree/Submodule 引用文件）解析 Git 跟踪列表，任何包含受版本控制文件的构建目录直接标记“不可删除”并全阶段阻断；若检测到 split-index（`link` 扩展）或不支持的 index 版本/读取异常，严格按 Fail-Closed 禁止删除；对于非 Git 项目下的通用目录（`dist`、`build`、`bin`、`obj`）显示黄色人工确认提示并在「全选可见项 / 全选本项目」中默认跳过。`Prepare` 阶段移至后台可取消执行并锁定待删 `FileIdentity` 清单，执行删除时必须直接复用最近一次匹配的「仅预演」锁定清单，绝不重扫删除预览后新建的文件。
 - **绝不穿透联接点与 `.git` / `.env` / `.ssh` 永久禁区**：禁止扫描盘符根目录、系统/AppData 敏感目录，以及硬编码永久禁区 `.git`、`.env`、`.env.*`、`.ssh` 目录与文件；扫描与清理均不穿透任何重解析点/目录联接（如 `pnpm` / `npm link` 产生的内部联接点）与云占位符；句柄级自底向上安全删除自动跳过多硬链接（`Links > 1`）与被占用文件，支持 DryRun 只读演练、执行期切页/关窗保护与中途取消。
 
 ### 11. 原子化本地清理审计日志
@@ -223,7 +225,7 @@ foreach ($mode in 'Win32PreviewFixture', 'Win32ExecutionFixture', 'Win32BackupCl
 ├── installer/                   # Windows 可选安装版脚本（DiskDesk.iss、installed.marker）
 ├── DiskDesk.csproj              # 轻量 IDE 项目文件（仅用于代码补全与跳转，不用于发布构建）
 ├── src/
-│   ├── Core/                    # 入口与平台基础（Program.cs、AppDataPaths.cs、AssemblyInfo.cs、app.manifest、ExplorerLaunch.cs、WindowsPowerShell.cs）
+│   ├── Core/                    # 入口与平台基础（Program.cs、AppDataPaths.cs、PortableDataImporter.cs、AssemblyInfo.cs、app.manifest、ExplorerLaunch.cs、WindowsPowerShell.cs）
 │   ├── Scan/                    # 只读扫描、诊断与健康（DiskScanner.cs、LargeFileClassifier.cs、DiskHealthMonitor.cs、NvmeHealth.cs、DiskLayout.cs、Snapshot.cs、SpaceDiagnostics.cs、DiagnosticReportExporter.cs）
 │   ├── Cleanup/                 # 句柄级安全清理、查重、构建产物清理、Git 索引校验与审计日志（CleanupEngine.cs、DuplicateFinder.cs、BuildArtifactCleaner.cs、GitIndexReader.cs、CleanupAuditLog.cs、ChromiumCache.cs、GpuShaderCache.cs、RecycleItems.cs）
 │   ├── Migration/               # Store / Win32 / 绿色 / 开发缓存迁移与 Fail-Closed 保护（StoreMigration.cs、Win32*.cs、DevCacheMigration.cs、DirectoryProtection.cs、MigrationJunction.cs、PortableCopy.cs、CopyObject.cs）
