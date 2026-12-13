@@ -13,6 +13,7 @@ namespace DiskDesk
         public string TargetDrive { get; set; }
         public IReadOnlyList<VolumeInfo> Volumes { get; set; }
         public LayoutView Layout { get; set; }
+        public DiskHealthReport DiskHealth { get; set; }
         public ScanResult Scan { get; set; }
         public SpaceDiagnosticsReport SpaceDiagnostics { get; set; }
         public CleanupPreview CleanupPreview { get; set; }
@@ -274,6 +275,8 @@ namespace DiskDesk
                 }
 
                 var files = report.Scan.LargeFiles.Take(Math.Max(1, opts.MaxLargeFiles)).ToList();
+                sb.AppendLine("### 大文件明细");
+                sb.AppendLine();
                 sb.AppendLine("| # | 文件名 | 类别 | 大小 | 路径 |");
                 sb.AppendLine("| ---: | :--- | :--- | ---: | :--- |");
                 for (int i = 0; i < files.Count; i++)
@@ -437,6 +440,45 @@ namespace DiskDesk
                     AppendMarkdownDeltaGroup(sb, "移出前 200 目录（已删除或低于门槛）", diff.ExitedLargeDirectories, opts);
                 }
             }
+            sb.AppendLine();
+
+            // 8. Disk Health (SMART)
+            sb.AppendLine("## 8. 磁盘健康（SMART）");
+            sb.AppendLine();
+            if (report.DiskHealth == null)
+            {
+                sb.AppendLine("尚未执行磁盘健康（SMART）只读检测（可在「磁盘健康」页检测后导出）。");
+            }
+            else
+            {
+                sb.AppendLine("- 检测时间：" + report.DiskHealth.CheckedAt.ToString("yyyy-MM-dd HH:mm:ss") +
+                    " · 物理磁盘数：" + report.DiskHealth.Disks.Count);
+                if (!String.IsNullOrWhiteSpace(report.DiskHealth.Notice))
+                    sb.AppendLine("- 提示：" + MdCell(report.DiskHealth.Notice, opts));
+                sb.AppendLine();
+                if (report.DiskHealth.Disks.Count == 0)
+                {
+                    sb.AppendLine("未读取到物理磁盘健康记录。");
+                }
+                else
+                {
+                    sb.AppendLine("| 磁盘 | 接口 / 介质 | 容量 | 状态 | 温度 | 通电时长 | 磨损度 | 读写错误 | 说明与建议 |");
+                    sb.AppendLine("| :--- | :--- | ---: | :--- | ---: | ---: | ---: | :--- | :--- |");
+                    foreach (var d in report.DiskHealth.Disks)
+                    {
+                        var diskName = (String.IsNullOrWhiteSpace(d.DeviceId) ? "" : "磁盘 " + d.DeviceId + " · ") + d.FriendlyName;
+                        var busMedia = d.BusType + " / " + d.MediaType;
+                        var noteParts = new List<string>();
+                        if (d.RiskReasons.Count > 0) noteParts.Add(String.Join("；", d.RiskReasons.ToArray()));
+                        if (!String.IsNullOrEmpty(d.DegradedReason)) noteParts.Add(d.DegradedReason);
+                        if (!String.IsNullOrEmpty(d.Advice)) noteParts.Add(d.Advice);
+                        sb.AppendLine("| " + MdCell(diskName, opts) + " | " + MdCell(busMedia, opts) + " | " + MdCell(d.Size, opts) +
+                            " | " + MdCell(d.StatusLabel, opts) + " | " + MdCell(d.TemperatureDisplay, opts) + " | " +
+                            MdCell(d.PowerOnDisplay, opts) + " | " + MdCell(d.WearDisplay, opts) + " | " +
+                            MdCell(d.ErrorsDisplay, opts) + " | " + MdCell(String.Join(" · ", noteParts.ToArray()), opts) + " |");
+                    }
+                }
+            }
 
             return sb.ToString();
         }
@@ -466,6 +508,8 @@ namespace DiskDesk
             sb.AppendLine(".pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;background:#e0f2fe;color:#0369a1;font-weight:600;}");
             sb.AppendLine(".pill-warn{background:#fef3c7;color:#92400e;}");
             sb.AppendLine(".pill-ok{background:#dcfce7;color:#166534;}");
+            sb.AppendLine(".pill-danger{background:#fee2e2;color:#991b1b;}");
+            sb.AppendLine(".pill-neutral{background:#e2e8f0;color:#334155;}");
             sb.AppendLine("table{width:100%;border-collapse:collapse;margin-top:8px;font-size:13px;}");
             sb.AppendLine("th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #e2e8f0;vertical-align:top;word-break:break-all;}");
             sb.AppendLine("th{background:#f8fafc;color:#475569;font-weight:600;}");
@@ -751,6 +795,48 @@ namespace DiskDesk
                     AppendHtmlDeltaGroup(sb, "新进入前 200 目录（原体积未收录/低于门槛）", diff.AddedLargeDirectories, opts);
                     AppendHtmlDeltaGroup(sb, "明显缩减目录", diff.ShrunkDirectories, opts);
                     AppendHtmlDeltaGroup(sb, "移出前 200 目录（已删除或低于门槛）", diff.ExitedLargeDirectories, opts);
+                }
+            }
+            sb.AppendLine("</div>");
+
+            // 8. Disk Health (SMART)
+            sb.AppendLine("<div class=\"card\"><h2>8. 磁盘健康（SMART）</h2>");
+            if (report.DiskHealth == null)
+            {
+                sb.AppendLine("<p class=\"muted\">尚未执行磁盘健康（SMART）只读检测（可在「磁盘健康」页检测后导出）。</p>");
+            }
+            else
+            {
+                sb.AppendLine("<p class=\"muted\">检测时间：" + SafeHtml(report.DiskHealth.CheckedAt.ToString("yyyy-MM-dd HH:mm:ss"), opts) +
+                    " · 物理磁盘数：" + report.DiskHealth.Disks.Count + "</p>");
+                if (!String.IsNullOrWhiteSpace(report.DiskHealth.Notice))
+                    sb.AppendLine("<p class=\"muted\">提示：" + SafeHtml(report.DiskHealth.Notice, opts) + "</p>");
+                if (report.DiskHealth.Disks.Count == 0)
+                {
+                    sb.AppendLine("<p class=\"muted\">未读取到物理磁盘健康记录。</p>");
+                }
+                else
+                {
+                    sb.AppendLine("<table><thead><tr><th>磁盘</th><th>接口 / 介质</th><th class=\"num\">容量</th><th>状态</th><th class=\"num\">温度</th><th class=\"num\">通电时长</th><th class=\"num\">磨损度</th><th>读写错误</th><th>说明与建议</th></tr></thead><tbody>");
+                    foreach (var d in report.DiskHealth.Disks)
+                    {
+                        var diskName = (String.IsNullOrWhiteSpace(d.DeviceId) ? "" : "磁盘 " + d.DeviceId + " · ") + d.FriendlyName;
+                        var busMedia = d.BusType + " / " + d.MediaType;
+                        string pillClass = d.Level == DiskHealthLevel.Healthy ? "pill pill-ok"
+                            : d.Level == DiskHealthLevel.Warning ? "pill pill-warn"
+                            : d.Level == DiskHealthLevel.Critical ? "pill pill-danger" : "pill pill-neutral";
+                        var noteParts = new List<string>();
+                        if (d.RiskReasons.Count > 0) noteParts.Add(String.Join("；", d.RiskReasons.ToArray()));
+                        if (!String.IsNullOrEmpty(d.DegradedReason)) noteParts.Add(d.DegradedReason);
+                        if (!String.IsNullOrEmpty(d.Advice)) noteParts.Add(d.Advice);
+                        sb.AppendLine("<tr><td>" + SafeHtml(diskName, opts) + "</td><td>" + SafeHtml(busMedia, opts) +
+                            "</td><td class=\"num\">" + SafeHtml(d.Size, opts) + "</td><td><span class=\"" + pillClass + "\">" +
+                            SafeHtml(d.StatusLabel, opts) + "</span></td><td class=\"num\">" + SafeHtml(d.TemperatureDisplay, opts) +
+                            "</td><td class=\"num\">" + SafeHtml(d.PowerOnDisplay, opts) + "</td><td class=\"num\">" +
+                            SafeHtml(d.WearDisplay, opts) + "</td><td>" + SafeHtml(d.ErrorsDisplay, opts) + "</td><td>" +
+                            SafeHtml(String.Join(" · ", noteParts.ToArray()), opts) + "</td></tr>");
+                    }
+                    sb.AppendLine("</tbody></table>");
                 }
             }
             sb.AppendLine("</div>");

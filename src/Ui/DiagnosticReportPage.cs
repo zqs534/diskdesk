@@ -90,6 +90,7 @@ namespace DiskDesk
                 TargetDrive = scanDrive,
                 Volumes = volumes,
                 Layout = layout,
+                DiskHealth = healthReport,
                 Scan = lastDriveScan,
                 SpaceDiagnostics = diagnosticsReport,
                 CleanupPreview = cleanup,

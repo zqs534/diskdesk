@@ -47,7 +47,7 @@ namespace DiskDesk
         public Workspace(Window window, string snapshots, DiskScanner scanner, Func<string, CleanupEngine> cleanupForDrive = null,
             Func<CancellationToken, IReadOnlyList<InstalledApp>> readWin32Apps = null, Win32Migration win32Migration = null,
             Func<string, CancellationToken, Action<string>, SpaceDiagnosticsReport> inspectSpace = null,
-            DevCacheMigration devCacheMigration = null)
+            DevCacheMigration devCacheMigration = null, IDiskHealthProvider diskHealthProvider = null)
         {
             this.window = window;
             ui = new UiComponents(window);
@@ -60,6 +60,7 @@ namespace DiskDesk
             var snapshotDir = System.IO.Path.GetDirectoryName(snapshots);
             this.win32Migration = win32Migration ?? new Win32Migration(System.IO.Path.Combine(snapshotDir, "win32-migrations"), localApps);
             this.devCacheMigration = devCacheMigration ?? new DevCacheMigration(System.IO.Path.Combine(snapshotDir, "dev-cache-migrations"));
+            this.diskHealthProvider = diskHealthProvider ?? new WmiDiskHealthProvider();
             store = new SnapshotStore(snapshots);
             content = (StackPanel)window.FindName("Content");
             navigation = (StackPanel)window.FindName("Navigation");
@@ -79,6 +80,7 @@ namespace DiskDesk
                 if (win32Operation != null) win32Operation.Cancel();
                 if (devCacheOperation != null) devCacheOperation.Cancel();
                 if (diagnosticsOperation != null) diagnosticsOperation.Cancel();
+                if (healthOperation != null) healthOperation.Cancel();
             };
             Render();
             window.Loaded += async (sender, args) =>
@@ -139,6 +141,7 @@ namespace DiskDesk
             Render();
             StartDiagnosticsIfNeeded();
             if (target == "磁盘分区" && layout == null && layoutOperation == null) LoadLayout();
+            if (target == "磁盘健康" && healthReport == null && healthOperation == null) LoadDiskHealth();
         }
 
         private void Render()
@@ -153,6 +156,7 @@ namespace DiskDesk
             ui.LabelIn(navigation, "更多工具", 11, ui.Muted, new Thickness(12, 23, 0, 6));
             Nav("环境快照", "\uE9F5", () => Show("环境快照"), page == "环境快照");
             Nav("软件迁移", "\uE8AB", () => Show("软件迁移"), page == "软件迁移");
+            Nav("磁盘健康", "\uE95E", () => Show("磁盘健康"), page == "磁盘健康");
             Nav("磁盘分区", "\uEDA2", () => Show("磁盘分区"), page == "磁盘分区");
 
             if (page == "总览") Overview();
@@ -161,6 +165,7 @@ namespace DiskDesk
             else if (page == "清理结果") CleanupResult();
             else if (page == "环境快照") Snapshots();
             else if (page == "软件迁移") Migration();
+            else if (page == "磁盘健康") DiskHealth();
             else Partitions();
         }
 
@@ -317,7 +322,7 @@ namespace DiskDesk
             var measured = current.Rows.Sum(row => row.Bytes);
             ui.LabelIn(panel, "统计 " + Units.Size(measured) + "（" + measured.ToString("N0") + " 字节） · 按文件逻辑大小排序。硬链接可能重复，压缩、磁盘元数据和未读目录会造成与卷已用空间的差异。", 12, ui.Muted, new Thickness(0, 3, 0, 12));
             if (parents.Count != 0)
-                panel.Children.Add(ui.Button("返回上一级", () => { current = parents.Pop(); Render(); }, available: scanOperation == null));
+                panel.Children.Add(ui.Button("返回上一级", () => { current = parents.Pop(); largeFileCategoryFilter = LargeFileClassifier.All; Render(); }, available: scanOperation == null));
             var table = ui.Table(current.Rows, "项目", "Name", "文件大小", "Size", "文件数", "Count", "完整路径", "Path");
             panel.Children.Add(table);
             var open = ui.Button("展开所选目录", () => OpenFolder(table.SelectedItem as SizeRow), available: false);
@@ -529,9 +534,9 @@ namespace DiskDesk
                     cleanup = outcome.Item2;
                     treeNode = outcome.Item1.Tree;
                     treeVisibleLimit = 100;
-                    largeFileCategoryFilter = LargeFileClassifier.All;
                 }
                 current = outcome.Item1;
+                largeFileCategoryFilter = LargeFileClassifier.All;
                 scanStatus = "扫描完成 · 跳过 " + current.ErrorCount + " 处无法读取的位置和 " + current.LinkCount + " 处链接或云占位。";
             }
             catch (OperationCanceledException) { scanStatus = "扫描已取消。"; }

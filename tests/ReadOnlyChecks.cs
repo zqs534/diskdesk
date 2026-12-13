@@ -66,6 +66,7 @@ internal static class ReadOnlyChecks
         SnapshotDirectoryDiffChecks(Path.GetDirectoryName(root));
         DiagnosticReportExporterChecks(Path.GetDirectoryName(root));
         LargeFileClassifierChecks();
+        DiskHealthMonitorChecks();
         Console.WriteLine("PASS: full and quick size totals, junction, stale file preview, cancellation, and snapshot round trip/diff.");
     }
 
@@ -841,12 +842,107 @@ internal static class ReadOnlyChecks
         var opts = new DiagnosticExportOptions { RedactUserPaths = true, UserNameOverride = "AliceDev" };
         var md = DiagnosticReportExporter.ToMarkdown(reportData, opts);
         var html = DiagnosticReportExporter.ToHtml(reportData, opts);
-        Require(md.Contains("大文件分类分布摘要") && md.Contains("视频与媒体") && md.Contains("数据库与模型") && md.Contains("50.0%") && md.Contains("40.0%"),
-            "Markdown report must include large-file classification distribution summary and file categories.");
+        Require(md.Contains("### 大文件明细") && md.Contains("大文件分类分布摘要") && md.Contains("视频与媒体") && md.Contains("数据库与模型") && md.Contains("50.0%") && md.Contains("40.0%"),
+            "Markdown report must include large-file heading, classification distribution summary and file categories.");
         Require(html.Contains("大文件分类分布摘要") && html.Contains("视频与媒体") && html.Contains("数据库与模型") && html.Contains("50.0%") && html.Contains("40.0%"),
             "HTML report must include large-file classification distribution summary and file categories.");
 
         Console.WriteLine("PASS: large file classifier categorizes extensions, summarizes shares descending, filters categories, and exports report summaries.");
+    }
+
+    private sealed class FakeDiskHealthProvider : IDiskHealthProvider
+    {
+        private readonly DiskHealthReport report;
+        public FakeDiskHealthProvider(DiskHealthReport report) { this.report = report; }
+        public DiskHealthReport Read(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            return report;
+        }
+    }
+
+    private static void DiskHealthMonitorChecks()
+    {
+        var mockReport = new DiskHealthReport
+        {
+            CheckedAt = new DateTime(2026, 12, 13, 16, 15, 0),
+            Notice = "测试提示：<script>&\"safe\""
+        };
+        mockReport.Disks.Add(new DiskHealthInfo
+        {
+            DeviceId = "0", FriendlyName = "Samsung SSD 980", BusType = "NVMe", MediaType = "SSD",
+            SizeBytes = 1000L << 30, PhysicalHealthStatus = 0, PredictFailure = false,
+            TemperatureCelsius = 38, PowerOnHours = 1200, WearPercent = 8,
+            ReadErrorsTotal = 0, WriteErrorsTotal = 0, HasReliabilityCounter = true
+        });
+        mockReport.Disks.Add(new DiskHealthInfo
+        {
+            DeviceId = "1", FriendlyName = "Hot Worn SSD", BusType = "NVMe", MediaType = "SSD",
+            SizeBytes = 500L << 30, PhysicalHealthStatus = 0,
+            TemperatureCelsius = 68, PowerOnHours = 8000, WearPercent = 92,
+            ReadErrorsTotal = 0, WriteErrorsTotal = 0, HasReliabilityCounter = true
+        });
+        mockReport.Disks.Add(new DiskHealthInfo
+        {
+            DeviceId = "2", FriendlyName = "ReadError HDD", BusType = "SATA", MediaType = "HDD",
+            SizeBytes = 2000L << 30, PhysicalHealthStatus = 0,
+            TemperatureCelsius = 41, ReadErrorsTotal = 3, WriteErrorsTotal = 0, HasReliabilityCounter = true
+        });
+        mockReport.Disks.Add(new DiskHealthInfo
+        {
+            DeviceId = "3", FriendlyName = "Failing <Disk> & Test", BusType = "SATA", MediaType = "HDD",
+            SizeBytes = 1000L << 30, PhysicalHealthStatus = 0, PredictFailure = true,
+            TemperatureCelsius = 44, HasReliabilityCounter = true
+        });
+        mockReport.Disks.Add(new DiskHealthInfo
+        {
+            DeviceId = "4", FriendlyName = "USB Enclosure Drive", BusType = "USB", MediaType = "未知",
+            SizeBytes = 512L << 30, PhysicalHealthStatus = 0, HasReliabilityCounter = false,
+            DegradedReason = "权限不足或 USB 外置盒不支持 SMART 计数器"
+        });
+
+        var evaluated = DiskHealthMonitor.Inspect(CancellationToken.None, new FakeDiskHealthProvider(mockReport));
+        Require(evaluated.Disks[0].Level == DiskHealthLevel.Healthy && evaluated.Disks[0].StatusLabel == "健康" &&
+            evaluated.Disks[0].TemperatureDisplay == "38 °C" && evaluated.Disks[0].WearDisplay == "8%",
+            "Healthy NVMe SSD with normal telemetry must evaluate as Healthy.");
+        Require(evaluated.Disks[1].Level == DiskHealthLevel.Warning && evaluated.Disks[1].StatusLabel == "警告" &&
+            evaluated.Disks[1].RiskReasons.Any(r => r.Contains("68 °C")) &&
+            evaluated.Disks[1].RiskReasons.Any(r => r.Contains("92%")),
+            "High temperature (>= 65C) and high wear (>= 90%) must evaluate as Warning with explicit reasons.");
+        Require(evaluated.Disks[2].Level == DiskHealthLevel.Warning &&
+            evaluated.Disks[2].RiskReasons.Any(r => r.Contains("读取错误")),
+            "Non-zero read errors must elevate disk to Warning.");
+        Require(evaluated.Disks[3].Level == DiskHealthLevel.Critical && evaluated.Disks[3].StatusLabel == "异常" &&
+            evaluated.Disks[3].Advice.Contains("备份"),
+            "PredictFailure == true must evaluate as Critical with urgent backup advice.");
+        Require(evaluated.Disks[4].Level == DiskHealthLevel.Unknown && evaluated.Disks[4].StatusLabel == "未知" &&
+            evaluated.Disks[4].DegradedReason.Contains("USB"),
+            "Degraded drive without SMART counters must evaluate as Unknown and never misreport Healthy.");
+
+        var canceled = false;
+        try { DiskHealthMonitor.Inspect(new CancellationToken(true), new FakeDiskHealthProvider(mockReport)); }
+        catch (OperationCanceledException) { canceled = true; }
+        Require(canceled, "DiskHealthMonitor must honor cancellation.");
+
+        // Unscanned DiskHealth == null fallback + populated Markdown/HTML export checks.
+        var emptyMd = DiagnosticReportExporter.ToMarkdown(new DiagnosticReportData { TargetDrive = @"C:\" });
+        var emptyHtml = DiagnosticReportExporter.ToHtml(new DiagnosticReportData { TargetDrive = @"C:\" });
+        Require(emptyMd.Contains("## 8. 磁盘健康（SMART）") && emptyMd.Contains("尚未执行磁盘健康（SMART）只读检测") &&
+            emptyHtml.Contains("8. 磁盘健康（SMART）") && emptyHtml.Contains("尚未执行磁盘健康（SMART）只读检测"),
+            "Unscanned report must annotate missing disk health check clearly.");
+
+        var populatedData = new DiagnosticReportData { TargetDrive = @"C:\", DiskHealth = evaluated };
+        var md = DiagnosticReportExporter.ToMarkdown(populatedData);
+        var html = DiagnosticReportExporter.ToHtml(populatedData);
+        Require(md.Contains("Samsung SSD 980") && md.Contains("Hot Worn SSD") && md.Contains("USB Enclosure Drive") &&
+            md.Contains("异常") && md.Contains("未知") && md.Contains("38 °C") && md.Contains("92%"),
+            "Markdown report must export all disk health summaries and risk states.");
+        Require(!html.Contains("<script>") && html.Contains("&lt;script&gt;&amp;&quot;safe&quot;") &&
+            html.Contains("Failing &lt;Disk&gt; &amp; Test") && html.Contains("Samsung SSD 980") &&
+            html.Contains("pill-danger") && html.Contains("pill-warn") && html.Contains("pill-neutral"),
+            "HTML report must escape special chars in disk health entries and render status badges.");
+
+        Console.WriteLine("PASS: disk SMART health monitor evaluates Healthy/Warning/Critical/Unknown degradation and exports report sections.");
     }
 
     private static Snapshot SnapshotWithPartition(long offset)

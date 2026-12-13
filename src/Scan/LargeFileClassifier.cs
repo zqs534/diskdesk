@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 
 namespace DiskDesk
@@ -12,7 +13,7 @@ namespace DiskDesk
         public double SharePercent { get; set; }
         public string Size { get { return Units.Size(Bytes); } }
         public string ExactSize { get { return Bytes.ToString("N0") + " 字节"; } }
-        public string ShareText { get { return SharePercent.ToString("F1") + "%"; } }
+        public string ShareText { get { return SharePercent.ToString("F1", CultureInfo.InvariantCulture) + "%"; } }
     }
 
     internal static class LargeFileClassifier
