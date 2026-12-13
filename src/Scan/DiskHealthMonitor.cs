@@ -222,7 +222,6 @@ namespace DiskDesk
                         {
                             using (counter)
                             {
-                                info.HasReliabilityCounter = true;
                                 var temp = NullableInt(counter, "Temperature");
                                 if (temp.HasValue && temp.Value > 0 && temp.Value < 150)
                                     info.TemperatureCelsius = temp.Value;
@@ -232,6 +231,7 @@ namespace DiskDesk
                                     info.WearPercent = wear.Value;
                                 info.ReadErrorsTotal = NullableLong(counter, "ReadErrorsTotal") ?? NullableLong(counter, "ReadErrorsUncorrected");
                                 info.WriteErrorsTotal = NullableLong(counter, "WriteErrorsTotal") ?? NullableLong(counter, "WriteErrorsUncorrected");
+                                info.HasReliabilityCounter = DiskHealthMonitor.HasValidReliabilityMetric(info);
                                 break;
                             }
                         }
@@ -472,6 +472,12 @@ namespace DiskDesk
             return report;
         }
 
+        internal static bool HasValidReliabilityMetric(DiskHealthInfo info)
+        {
+            return info != null && (info.TemperatureCelsius.HasValue || info.PowerOnHours.HasValue ||
+                info.WearPercent.HasValue || info.ReadErrorsTotal.HasValue || info.WriteErrorsTotal.HasValue);
+        }
+
         public static void Evaluate(DiskHealthInfo info)
         {
             if (info == null) return;
@@ -513,18 +519,18 @@ namespace DiskDesk
                 return;
             }
 
-            bool degradedWithoutTelemetry = !info.HasReliabilityCounter && !info.PredictFailure.HasValue &&
-                (info.PhysicalHealthStatus == null || info.PhysicalHealthStatus == 5 || !String.IsNullOrEmpty(info.DegradedReason));
-            if (degradedWithoutTelemetry)
+            bool hasValidCounter = info.HasReliabilityCounter && HasValidReliabilityMetric(info);
+            if (!hasValidCounter && !info.PredictFailure.HasValue)
             {
+                info.HasReliabilityCounter = false;
                 info.Level = DiskHealthLevel.Unknown;
                 if (String.IsNullOrEmpty(info.DegradedReason))
-                    info.DegradedReason = "未能获取 SMART 可靠性计数器或预测标志，无法确认磁盘底层物理健康状态。";
+                    info.DegradedReason = "未能获取有效的 SMART 可靠性计数器或预测标志，无法确认磁盘底层物理健康状态。";
                 info.Advice = "当前环境权限受限或硬件未透传 SMART 指标（如 USB 外置盘/虚拟机），不代表磁盘绝对健康，重要数据建议定期备份。";
                 return;
             }
 
-            if (info.PhysicalHealthStatus == 0 || info.PredictFailure == false || info.HasReliabilityCounter)
+            if (info.PhysicalHealthStatus == 0 || info.PredictFailure == false || hasValidCounter)
             {
                 info.Level = DiskHealthLevel.Healthy;
                 info.Advice = "未发现明显健康风险，常规保持重要数据定期备份习惯即可。";

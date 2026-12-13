@@ -23,7 +23,12 @@ namespace DiskDesk
             if (healthOperation != null)
             {
                 var currentOp = healthOperation;
-                actions.Children.Add(ui.Button("取消检测", () => currentOp.Cancel()));
+                actions.Children.Add(ui.Button("取消检测", () =>
+                {
+                    if (healthOperation != currentOp) return;
+                    try { currentOp.Cancel(); }
+                    catch (ObjectDisposedException) { }
+                }));
             }
             Heading("磁盘健康（SMART）",
                 "仅通过 Windows 内置 WMI 接口只读获取磁盘健康状态、温度、通电时长、磨损度与读写错误；受权限、USB 外置盒或虚拟化限制无法读取时自动降级说明。",

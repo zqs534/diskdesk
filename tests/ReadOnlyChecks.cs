@@ -900,6 +900,12 @@ internal static class ReadOnlyChecks
             SizeBytes = 512L << 30, PhysicalHealthStatus = 0, HasReliabilityCounter = false,
             DegradedReason = "权限不足或 USB 外置盒不支持 SMART 计数器"
         });
+        mockReport.Disks.Add(new DiskHealthInfo
+        {
+            DeviceId = "5", FriendlyName = "VM Empty Counter Drive", BusType = "SCSI", MediaType = "未知",
+            SizeBytes = 256L << 30, PhysicalHealthStatus = 0, HasReliabilityCounter = true,
+            PredictFailure = null
+        });
 
         var evaluated = DiskHealthMonitor.Inspect(CancellationToken.None, new FakeDiskHealthProvider(mockReport));
         Require(evaluated.Disks[0].Level == DiskHealthLevel.Healthy && evaluated.Disks[0].StatusLabel == "健康" &&
@@ -918,6 +924,8 @@ internal static class ReadOnlyChecks
         Require(evaluated.Disks[4].Level == DiskHealthLevel.Unknown && evaluated.Disks[4].StatusLabel == "未知" &&
             evaluated.Disks[4].DegradedReason.Contains("USB"),
             "Degraded drive without SMART counters must evaluate as Unknown and never misreport Healthy.");
+        Require(evaluated.Disks[5].Level == DiskHealthLevel.Unknown && evaluated.Disks[5].StatusLabel == "未知",
+            "Empty counter object with all null metrics must evaluate as Unknown instead of Healthy.");
 
         var canceled = false;
         try { DiskHealthMonitor.Inspect(new CancellationToken(true), new FakeDiskHealthProvider(mockReport)); }

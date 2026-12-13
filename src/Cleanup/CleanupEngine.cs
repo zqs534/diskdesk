@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
@@ -492,11 +493,63 @@ namespace DiskDesk
         private long creation;
         private ulong volume, id, highId;
 
+        public string PhysicalKey
+        {
+            get { return volume.ToString("x") + ":" + highId.ToString("x") + ":" + id.ToString("x"); }
+        }
+
         public static bool Read(string path, out FileIdentity identity, CacheFormat format = CacheFormat.None)
         {
             uint access = ReadAttributes | (format == CacheFormat.None ? 0 : ReadData);
             using (var handle = CreateFile(NativePath(path), access, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
                 return Inspect(handle, path, out identity) && IsCacheFile(handle, format, path, identity.Bytes);
+        }
+
+        public static bool TryReadPhysical(string path, out string physicalKey, out uint links, out FileIdentity identity)
+        {
+            physicalKey = null;
+            links = 0;
+            using (var handle = CreateFile(NativePath(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            {
+                if (!InspectWithLinks(handle, path, false, out identity, out links)) return false;
+                physicalKey = identity.PhysicalKey;
+                return true;
+            }
+        }
+
+        public static string VerifyUnchanged(string path, FileIdentity expected, byte[] expectedSha256, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            uint access = ReadAttributes | (expectedSha256 != null ? ReadData : 0);
+            using (var handle = CreateFile(NativePath(path), access, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            {
+                if (handle.IsInvalid) return Reason(Marshal.GetLastWin32Error());
+                FileIdentity current;
+                if (!Inspect(handle, path, out current) || !current.Matches(expected))
+                    return "路径或文件自扫描后已变化";
+                if (expectedSha256 != null && !VerifyHandleSha256(handle, expectedSha256, token))
+                    return "文件内容自扫描后已变化";
+            }
+            return null;
+        }
+
+        public static string DeleteVerified(string path, FileIdentity expected, byte[] expectedSha256, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            uint access = ReadAttributes | DeleteAccess | (expectedSha256 != null ? ReadData : 0);
+            using (var handle = CreateFile(NativePath(path), access, 0, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            {
+                if (handle.IsInvalid) return Reason(Marshal.GetLastWin32Error());
+                FileIdentity current;
+                if (!Inspect(handle, path, out current) || !current.Matches(expected))
+                    return "路径或文件自预览后已变化";
+                if (expectedSha256 != null && !VerifyHandleSha256(handle, expectedSha256, token))
+                    return "文件内容已变化或读取失败";
+                byte delete = 1;
+                if (!SetFileInformationByHandle(handle, 4, ref delete, 1))
+                    return Reason(Marshal.GetLastWin32Error());
+            }
+            return null;
         }
 
         public static string Delete(CleanupFile file, CacheFormat format = CacheFormat.None)
@@ -532,14 +585,46 @@ namespace DiskDesk
                 && ChromiumCache.Verify(format, path, size, header);
         }
 
+        private static bool VerifyHandleSha256(SafeFileHandle handle, byte[] expectedSha256, CancellationToken token)
+        {
+            if (expectedSha256 == null) return true;
+            var buffer = new byte[65536];
+            using (var sha = SHA256.Create())
+            {
+                uint read;
+                while (true)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (!ReadFile(handle, buffer, (uint)buffer.Length, out read, IntPtr.Zero)) return false;
+                    if (read == 0) break;
+                    sha.TransformBlock(buffer, 0, (int)read, null, 0);
+                }
+                sha.TransformFinalBlock(new byte[0], 0, 0);
+                var actual = sha.Hash;
+                if (actual == null || actual.Length != expectedSha256.Length) return false;
+                for (int i = 0; i < actual.Length; i++)
+                    if (actual[i] != expectedSha256[i]) return false;
+                return true;
+            }
+        }
+
         private static bool Inspect(SafeFileHandle handle, string path, out FileIdentity info)
         {
+            uint links;
+            return InspectWithLinks(handle, path, true, out info, out links);
+        }
+
+        private static bool InspectWithLinks(SafeFileHandle handle, string path, bool requireSingleLink, out FileIdentity info, out uint links)
+        {
             info = default(FileIdentity);
+            links = 0;
             if (handle.IsInvalid) return false;
             ByHandle data;
             BasicInfo basic;
-            if (!GetFileInformationByHandle(handle, out data) || !CleanupAttributes.Ordinary(data.Attributes)
-                || data.Links != 1 || !GetFileInformationByHandleEx(handle, 0, out basic, Marshal.SizeOf(typeof(BasicInfo)))) return false;
+            if (!GetFileInformationByHandle(handle, out data) || !CleanupAttributes.Ordinary(data.Attributes)) return false;
+            links = data.Links;
+            if (requireSingleLink && data.Links != 1) return false;
+            if (!GetFileInformationByHandleEx(handle, 0, out basic, Marshal.SizeOf(typeof(BasicInfo)))) return false;
             var name = new StringBuilder(512);
             uint length = GetFinalPathNameByHandle(handle, name, name.Capacity, 0);
             if (length >= name.Capacity && length <= 32768)

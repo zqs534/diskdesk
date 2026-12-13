@@ -82,6 +82,7 @@ internal static class CleanupChecks
         BrowserCacheChecks(root);
         ElectronCacheChecks(root);
         GpuShaderCacheChecks(root);
+        DuplicateFinderChecks(root);
         Console.WriteLine("PASS: dry run keeps all files, ignores unapproved files, reports changed files, and leaves the plan usable.");
         Console.WriteLine("PASS: immutable selection, no preview writes, replacements, modified/locked files, exact deletion counts, free-space readings, cancellation, plan single use.");
     }
@@ -289,6 +290,183 @@ internal static class CleanupChecks
         finally
         {
             if (Directory.Exists(nvGlJunction)) Directory.Delete(nvGlJunction);
+        }
+    }
+
+    private static void DuplicateFinderChecks(string root)
+    {
+        var dupRoot = Directory.CreateDirectory(Path.Combine(root, "DuplicateChecks")).FullName;
+        var winDir = Directory.CreateDirectory(Path.Combine(dupRoot, "Windows")).FullName;
+        var progDir = Directory.CreateDirectory(Path.Combine(dupRoot, "Program Files")).FullName;
+        var prog86Dir = Directory.CreateDirectory(Path.Combine(dupRoot, "Program Files (x86)")).FullName;
+        var progDataDir = Directory.CreateDirectory(Path.Combine(dupRoot, "ProgramData")).FullName;
+        var recycleDir = Directory.CreateDirectory(Path.Combine(dupRoot, "$Recycle.Bin")).FullName;
+        var sviDir = Directory.CreateDirectory(Path.Combine(dupRoot, "System Volume Information")).FullName;
+        var userHome = Directory.CreateDirectory(Path.Combine(dupRoot, "Users", "DemoUser")).FullName;
+        var appDataDir = Directory.CreateDirectory(Path.Combine(userHome, "AppData")).FullName;
+        var localAppDir = Directory.CreateDirectory(Path.Combine(appDataDir, "Local")).FullName;
+        var roamingAppDir = Directory.CreateDirectory(Path.Combine(appDataDir, "Roaming")).FullName;
+        var appSubDir = Directory.CreateDirectory(Path.Combine(localAppDir, "SubApp")).FullName;
+        var docsDir = Directory.CreateDirectory(Path.Combine(userHome, "Documents")).FullName;
+
+        var testEnv = new DuplicatePathEnvironment
+        {
+            WindowsDir = winDir,
+            ProgramFiles = progDir,
+            ProgramFilesX86 = prog86Dir,
+            ProgramData = progDataDir,
+            UserProfile = userHome,
+            LocalAppData = localAppDir,
+            RoamingAppData = roamingAppDir,
+            RecycleBinDir = recycleDir,
+            SystemVolumeInformationDir = sviDir,
+            BlockGenericUsersAppData = false
+        };
+
+        // 1. Blocked system/root/AppData paths and junction root rejection.
+        var outside = Directory.CreateDirectory(Path.Combine(dupRoot, "OutsideTarget")).FullName;
+        var junctionRoot = Path.Combine(userHome, "LinkedPhotos");
+        MigrationJunction.Create(junctionRoot, outside);
+        try
+        {
+            foreach (var forbidden in new[]
+            {
+                Path.GetPathRoot(root), winDir, progDir, prog86Dir, progDataDir,
+                recycleDir, sviDir, appDataDir, localAppDir, roamingAppDir, appSubDir, junctionRoot
+            })
+            {
+                bool blocked = false;
+                try { DuplicateFinder.ValidateScanRoot(forbidden, testEnv); }
+                catch (IOException) { blocked = true; }
+                Require(blocked, "DuplicateFinder must reject forbidden or linked root: " + forbidden);
+            }
+
+            // Also verify production-style Users\*\AppData pattern rejection.
+            bool genericAppDataBlocked = false;
+            try { DuplicateFinder.ValidateScanRoot(@"C:\Users\SomeUser\AppData\Local", new DuplicatePathEnvironment { BlockGenericUsersAppData = true }); }
+            catch (IOException) { genericAppDataBlocked = true; }
+            Require(genericAppDataBlocked, "Generic C:\\Users\\*\\AppData paths must be blocked by default.");
+
+            // 2. Three-stage SHA-256 deduplication across nested folders, middle-byte collision differentiation, hard-link deduplication, and junction/offline skip.
+            var folderA = Directory.CreateDirectory(Path.Combine(docsDir, "Photos", "2026")).FullName;
+            var folderB = Directory.CreateDirectory(Path.Combine(docsDir, "Backup")).FullName;
+            var folderSmall = Directory.CreateDirectory(Path.Combine(docsDir, "Small")).FullName;
+
+            var bigPayload1 = new byte[160 * 1024];
+            var bigPayload2 = new byte[160 * 1024];
+            for (int i = 0; i < bigPayload1.Length; i++)
+            {
+                byte v = (byte)((i * 31 + 7) & 0xFF);
+                bigPayload1[i] = v;
+                bigPayload2[i] = v;
+            }
+            // Differ ONLY in the middle beyond the 64 KiB edge samples!
+            bigPayload2[80 * 1024] ^= 0x5A;
+
+            var dupBigA = Path.Combine(folderA, "video.bin");
+            var dupBigB = Path.Combine(folderB, "video-copy.bin");
+            var dupBigC = Path.Combine(folderSmall, "video-third.bin");
+            var sameEdgeDiffMiddle = Path.Combine(folderB, "different-middle.bin");
+            File.WriteAllBytes(dupBigA, bigPayload1);
+            File.WriteAllBytes(dupBigB, bigPayload1);
+            File.WriteAllBytes(dupBigC, bigPayload1);
+            File.WriteAllBytes(sameEdgeDiffMiddle, bigPayload2);
+            File.SetLastWriteTimeUtc(dupBigA, DateTime.UtcNow.AddDays(-5));
+            File.SetLastWriteTimeUtc(dupBigB, DateTime.UtcNow.AddDays(-3));
+            File.SetLastWriteTimeUtc(dupBigC, DateTime.UtcNow.AddDays(-1));
+
+            var smallDupA = Path.Combine(folderA, "doc.txt");
+            var smallDupB = Path.Combine(folderB, "doc-dup.txt");
+            var medBytes = new byte[2048];
+            for (int i = 0; i < medBytes.Length; i++) medBytes[i] = (byte)(i % 97);
+            File.WriteAllBytes(smallDupA, medBytes);
+            File.WriteAllBytes(smallDupB, medBytes);
+            File.SetLastWriteTimeUtc(smallDupA, DateTime.UtcNow.AddDays(-4));
+            File.SetLastWriteTimeUtc(smallDupB, DateTime.UtcNow.AddDays(-2));
+
+            // Hard link pair must collapse into 1 physical file and NOT appear as a duplicate group.
+            var hardOrig = Path.Combine(folderA, "hardlink-only.dat");
+            var hardClone = Path.Combine(folderB, "hardlink-clone.dat");
+            var hardBytes = new byte[4096];
+            for (int i = 0; i < hardBytes.Length; i++) hardBytes[i] = 0x7E;
+            File.WriteAllBytes(hardOrig, hardBytes);
+            Require(CreateHardLink(hardClone, hardOrig, IntPtr.Zero), "Fixture must create NTFS hard link.");
+
+            // Offline placeholder, zero-byte, and junction inside scan root must be skipped safely.
+            var zeroA = Path.Combine(folderA, "empty1.txt");
+            var zeroB = Path.Combine(folderB, "empty2.txt");
+            File.WriteAllBytes(zeroA, new byte[0]);
+            File.WriteAllBytes(zeroB, new byte[0]);
+            var offlineDup = Path.Combine(folderA, "cloud.bin");
+            File.WriteAllBytes(offlineDup, medBytes);
+            File.SetAttributes(offlineDup, File.GetAttributes(offlineDup) | FileAttributes.Offline);
+            var dupOutside = Path.Combine(outside, "leak.bin");
+            File.WriteAllBytes(dupOutside, bigPayload1);
+            var nestedJunction = Path.Combine(folderA, "linked-outside");
+            MigrationJunction.Create(nestedJunction, outside);
+
+            try
+            {
+                var scan = DuplicateFinder.Scan(docsDir, 512, CancellationToken.None, null, testEnv);
+                Require(scan.SkippedHardLinks >= 1 && scan.SkippedLinksOrCloud >= 2,
+                    "Scan must collapse hard links and skip junction/offline files.");
+                Require(scan.Groups.Count == 2,
+                    "Expected exactly 2 duplicate groups (big x3, med x2), excluding hard link, zero-byte, and middle-different file. Got " + scan.Groups.Count);
+                Require(scan.Groups[0].FileBytes == bigPayload1.Length && scan.Groups[0].Entries.Count == 3 &&
+                    scan.Groups[0].ReclaimableBytes == bigPayload1.Length * 2L &&
+                    scan.Groups[1].FileBytes == medBytes.Length && scan.Groups[1].Entries.Count == 2 &&
+                    !scan.Groups.Any(g => g.Entries.Any(e => e.Path == sameEdgeDiffMiddle || e.Path == hardOrig || e.Path == hardClone || e.Path == dupOutside)),
+                    "Groups must sort by reclaimable bytes descending, exclude middle-differing/hardlink/junction files, and find all 3+2 copies.");
+
+                // 3. Selecting all files in any group must be blocked by Prepare().
+                var bigGroup = scan.Groups[0];
+                bool allSelectedBlocked = false;
+                try { DuplicateFinder.Prepare(scan, bigGroup.Entries); }
+                catch (InvalidOperationException) { allSelectedBlocked = true; }
+                Require(allSelectedBlocked, "Prepare must reject selecting all copies in a duplicate group.");
+
+                // 4. Smart selection keeps earliest copy per group and DryRun protects tampered files.
+                DuplicateFinder.ApplySmartSelection(scan, true);
+                Require(!bigGroup.Entries.First(e => e.Path == dupBigA).Selected &&
+                    bigGroup.Entries.Count(e => e.Selected) == 2 &&
+                    !scan.Groups[1].Entries.First(e => e.Path == smallDupA).Selected &&
+                    scan.Groups[1].Entries.First(e => e.Path == smallDupB).Selected,
+                    "ApplySmartSelection(keepEarliest:true) must keep oldest file in each group.");
+
+                var selected = scan.Groups.SelectMany(g => g.Entries.Where(e => e.Selected)).ToList();
+                var plan = DuplicateFinder.Prepare(scan, selected);
+
+                // Mutate dupBigC to simulate TOCTOU modification after scan.
+                File.WriteAllBytes(dupBigC, bigPayload2);
+                var dry = DuplicateFinder.DryRun(plan, CancellationToken.None);
+                Require(dry.Selected == 3 && dry.Eligible == 2 && dry.Skipped == 1 &&
+                    new[] { dupBigA, dupBigB, dupBigC, smallDupA, smallDupB }.All(File.Exists),
+                    "DryRun must flag tampered duplicate without deleting any file and keep plan usable.");
+
+                // 5. Safe handle-level execution deletes only verified unchanged selected copies and blocks reuse.
+                var outcome = DuplicateFinder.Execute(plan, CancellationToken.None);
+                Require(outcome.Deleted == 2 && outcome.Skipped == 1 &&
+                    outcome.DeletedBytes == bigPayload1.Length + medBytes.Length &&
+                    File.Exists(dupBigA) && File.Exists(smallDupA) && File.Exists(dupBigC) &&
+                    !File.Exists(dupBigB) && !File.Exists(smallDupB) &&
+                    File.Exists(hardOrig) && File.Exists(hardClone) && File.Exists(dupOutside),
+                    "Execute must delete only verified selected duplicates, keep earliest copy + tampered copy + hard links, and measure deleted bytes.");
+
+                bool reusedBlocked = false;
+                try { DuplicateFinder.Execute(plan, CancellationToken.None); }
+                catch (InvalidOperationException) { reusedBlocked = true; }
+                Require(reusedBlocked, "DuplicatePlan must be strictly single-use.");
+                Console.WriteLine("PASS: duplicate finder enforces protected roots, 3-stage SHA-256, hardlink exclusion, >=1 kept invariant, DryRun, and verified deletion.");
+            }
+            finally
+            {
+                if (Directory.Exists(nestedJunction)) Directory.Delete(nestedJunction);
+                if (File.Exists(offlineDup)) File.SetAttributes(offlineDup, FileAttributes.Normal);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(junctionRoot)) Directory.Delete(junctionRoot);
         }
     }
 

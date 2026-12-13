@@ -1,0 +1,783 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+
+namespace DiskDesk
+{
+    internal sealed class DuplicatePathEnvironment
+    {
+        public string WindowsDir { get; set; }
+        public string ProgramFiles { get; set; }
+        public string ProgramFilesX86 { get; set; }
+        public string ProgramData { get; set; }
+        public string UserProfile { get; set; }
+        public string LocalAppData { get; set; }
+        public string RoamingAppData { get; set; }
+        public string RecycleBinDir { get; set; }
+        public string SystemVolumeInformationDir { get; set; }
+        public bool BlockGenericUsersAppData { get; set; }
+
+        public DuplicatePathEnvironment()
+        {
+            BlockGenericUsersAppData = true;
+        }
+
+        public static DuplicatePathEnvironment FromSystem()
+        {
+            return new DuplicatePathEnvironment
+            {
+                WindowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                ProgramFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                ProgramFilesX86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                ProgramData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                UserProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                LocalAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                RoamingAppData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                BlockGenericUsersAppData = true
+            };
+        }
+    }
+
+    internal sealed class DuplicateFileEntry
+    {
+        public string GroupHash { get; set; }
+        public string Name { get; set; }
+        public string Path { get; set; }
+        public long Bytes { get; set; }
+        public DateTime LastWriteUtc { get; set; }
+        public bool CanDelete { get; set; }
+        public bool Selected { get; set; }
+        internal FileIdentity Identity;
+        internal byte[] Sha256Bytes;
+
+        public string Size { get { return Units.Size(Bytes); } }
+        public string ModifiedText { get { return LastWriteUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture); } }
+        public string Note { get { return CanDelete ? "" : "存在多处硬链接（安全保留）"; } }
+    }
+
+    internal sealed class DuplicateGroup
+    {
+        public string HashHex { get; set; }
+        public long FileBytes { get; set; }
+        public readonly List<DuplicateFileEntry> Entries = new List<DuplicateFileEntry>();
+
+        public string ShortHash { get { return !String.IsNullOrEmpty(HashHex) && HashHex.Length > 12 ? HashHex.Substring(0, 12) : (HashHex ?? ""); } }
+        public string FileSize { get { return Units.Size(FileBytes); } }
+        public int Count { get { return Entries.Count; } }
+        public long ReclaimableBytes { get { return Entries.Count > 1 ? FileBytes * (Entries.Count - 1) : 0L; } }
+        public string ReclaimableSize { get { return Units.Size(ReclaimableBytes); } }
+        public int SelectedCount { get { return Entries.Count(entry => entry.Selected); } }
+        public int KeptCount { get { return Entries.Count(entry => !entry.Selected); } }
+    }
+
+    internal sealed class DuplicateScanResult
+    {
+        public string Root { get; set; }
+        public string DriveRoot { get; set; }
+        public long MinBytes { get; set; }
+        public DateTime CompletedAt { get; set; }
+        public long ScannedFiles { get; set; }
+        public int SkippedHardLinks { get; set; }
+        public int SkippedLinksOrCloud { get; set; }
+        public int SkippedProtected { get; set; }
+        public int SkippedErrors { get; set; }
+        public readonly List<DuplicateGroup> Groups = new List<DuplicateGroup>();
+
+        public long MaxReclaimableBytes { get { return Groups.Sum(g => g.ReclaimableBytes); } }
+        public int SelectedCount { get { return Groups.Sum(g => g.SelectedCount); } }
+        public long SelectedBytes { get { return Groups.Sum(g => g.Entries.Where(e => e.Selected).Sum(e => e.Bytes)); } }
+    }
+
+    internal sealed class DuplicatePlan
+    {
+        private int consumed;
+        public readonly DuplicateScanResult Scan;
+        public readonly IReadOnlyList<DuplicateFileEntry> Files;
+        public readonly long Bytes;
+
+        internal DuplicatePlan(DuplicateScanResult scan, List<DuplicateFileEntry> files)
+        {
+            Scan = scan;
+            Files = new List<DuplicateFileEntry>(files).AsReadOnly();
+            Bytes = Files.Sum(file => file.Bytes);
+        }
+
+        public void Consume()
+        {
+            if (Interlocked.Exchange(ref consumed, 1) != 0)
+                throw new InvalidOperationException("此去重清理计划仅限执行一次，请重新预览或扫描。");
+        }
+    }
+
+    internal sealed class DuplicateDryRunResult
+    {
+        public DateTime CompletedAt { get; private set; }
+        public int Selected { get; private set; }
+        public int Eligible { get; private set; }
+        public int Skipped { get { return Selected - Eligible; } }
+        public long EligibleBytes { get; private set; }
+        public readonly IReadOnlyList<string> Details;
+
+        public DuplicateDryRunResult(int selected, int eligible, long eligibleBytes, List<string> details)
+        {
+            CompletedAt = DateTime.Now;
+            Selected = selected;
+            Eligible = eligible;
+            EligibleBytes = eligibleBytes;
+            Details = details.AsReadOnly();
+        }
+    }
+
+    internal sealed class DuplicateDeleteOutcome
+    {
+        public long? FreeBefore;
+        public long? FreeAfter;
+        public int Deleted;
+        public int Skipped;
+        public int NotProcessed;
+        public bool Cancelled;
+        public long DeletedBytes;
+        public readonly List<string> Details = new List<string>();
+    }
+
+    internal static class DuplicateFinder
+    {
+        public const long DefaultMinBytes = 1048576L;
+        private const int EdgeSampleBytes = 65536;
+        private const int StreamChunkBytes = 65536;
+        private const uint InvalidAttributes = 0xffffffff;
+        private const uint DirectoryAttribute = 0x10;
+        private const uint LinkOrCloudAttributes = 0x400 | 0x1000 | 0x40000 | 0x400000;
+        private static readonly IntPtr InvalidHandle = new IntPtr(-1);
+
+        private sealed class Candidate
+        {
+            public string Name;
+            public string Path;
+            public long Bytes;
+            public DateTime LastWriteUtc;
+            public FileIdentity Identity;
+            public uint Links;
+            public byte[] FullSha256;
+            public string FullHex;
+        }
+
+        public static string ValidateScanRoot(string folderPath, DuplicatePathEnvironment env = null)
+        {
+            if (String.IsNullOrWhiteSpace(folderPath))
+                throw new IOException("请选择要查重的个人文件夹。");
+            var activeEnv = env ?? DuplicatePathEnvironment.FromSystem();
+            var normalized = PortableCopy.LocalPath(folderPath);
+            if (normalized.Length <= 3)
+                throw new IOException("严禁直接扫描磁盘根目录（如 " + normalized + "），请选择具体的个人资料目录（如下载、文档、照片、项目目录）。");
+
+            var reason = ProtectedReason(normalized, activeEnv);
+            if (reason != null)
+                throw new IOException("拒绝扫描受保护目录：" + reason);
+
+            if (!ReachablePlainDirectory(normalized))
+                throw new IOException("目录不存在、无法访问或包含重解析点/云盘占位符：" + normalized);
+
+            return normalized;
+        }
+
+        public static DuplicateScanResult Scan(string folderPath, long minBytes, CancellationToken token,
+            Action<string> progress = null, DuplicatePathEnvironment env = null)
+        {
+            token.ThrowIfCancellationRequested();
+            if (minBytes <= 0) throw new ArgumentOutOfRangeException("minBytes", "最小文件阈值必须大于 0 字节。");
+            var activeEnv = env ?? DuplicatePathEnvironment.FromSystem();
+            var root = ValidateScanRoot(folderPath, activeEnv);
+            var result = new DuplicateScanResult
+            {
+                Root = root,
+                DriveRoot = Path.GetPathRoot(root),
+                MinBytes = minBytes
+            };
+
+            // Stage 1: Safe traversal + group by exact file size.
+            var bySize = new Dictionary<long, List<Candidate>>();
+            var folders = new Stack<string>();
+            folders.Push(root);
+            while (folders.Count != 0)
+            {
+                token.ThrowIfCancellationRequested();
+                var folder = folders.Pop();
+                if (!DirectorySafe(folder, result)) continue;
+                if (progress != null) progress("正在扫描目录  " + folder);
+
+                VisitDirectory(folder, result, token, (entry, entryPath) =>
+                {
+                    if (entry.IsDirectory)
+                    {
+                        if (ProtectedReason(entryPath, activeEnv) != null)
+                            result.SkippedProtected++;
+                        else
+                            folders.Push(entryPath);
+                        return;
+                    }
+
+                    if (!CleanupAttributes.Ordinary(entry.Attributes)) return;
+                    long length = entry.Length;
+                    result.ScannedFiles++;
+                    if (length <= 0 || length < minBytes) return;
+
+                    List<Candidate> bucket;
+                    if (!bySize.TryGetValue(length, out bucket))
+                    {
+                        bucket = new List<Candidate>();
+                        bySize[length] = bucket;
+                    }
+                    bucket.Add(new Candidate
+                    {
+                        Name = entry.Name,
+                        Path = entryPath,
+                        Bytes = length,
+                        LastWriteUtc = FileTimeUtc(entry.WriteLow, entry.WriteHigh)
+                    });
+                });
+            }
+
+            // Stage 2: Read FileIdInfo per same-size bucket and collapse hard links to the same physical file.
+            var physicalBuckets = new List<List<Candidate>>();
+            foreach (var bucket in bySize.Values)
+            {
+                token.ThrowIfCancellationRequested();
+                if (bucket.Count < 2) continue;
+                if (progress != null) progress("正在核对硬链接与文件身份（" + Units.Size(bucket[0].Bytes) + "）");
+
+                var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+                var distinct = new List<Candidate>(bucket.Count);
+                foreach (var candidate in bucket)
+                {
+                    token.ThrowIfCancellationRequested();
+                    string physicalKey;
+                    uint links;
+                    FileIdentity identity;
+                    if (!FileIdentity.TryReadPhysical(candidate.Path, out physicalKey, out links, out identity) ||
+                        identity.Bytes != candidate.Bytes)
+                    {
+                        result.SkippedErrors++;
+                        continue;
+                    }
+                    if (!seenKeys.Add(physicalKey))
+                    {
+                        result.SkippedHardLinks++;
+                        continue;
+                    }
+                    candidate.Identity = identity;
+                    candidate.Links = links;
+                    distinct.Add(candidate);
+                }
+
+                if (distinct.Count >= 2)
+                    physicalBuckets.Add(distinct);
+            }
+
+            // Stage 3: Edge sample hash pruning (first/last 64 KiB) followed by verified full SHA-256.
+            foreach (var bucket in physicalBuckets)
+            {
+                token.ThrowIfCancellationRequested();
+                long size = bucket[0].Bytes;
+                if (progress != null) progress("正在校验文件内容哈希（" + Units.Size(size) + "）");
+
+                var bySample = new Dictionary<string, List<Candidate>>(StringComparer.Ordinal);
+                foreach (var candidate in bucket)
+                {
+                    token.ThrowIfCancellationRequested();
+                    byte[] sampleOrFull;
+                    bool isFull;
+                    if (!TryComputeSampleOrFullHash(candidate.Path, candidate.Identity, out sampleOrFull, out isFull, token))
+                    {
+                        result.SkippedErrors++;
+                        continue;
+                    }
+                    string sampleHex = ToHex(sampleOrFull);
+                    if (isFull)
+                    {
+                        candidate.FullSha256 = sampleOrFull;
+                        candidate.FullHex = sampleHex;
+                    }
+                    List<Candidate> sub;
+                    if (!bySample.TryGetValue(sampleHex, out sub))
+                    {
+                        sub = new List<Candidate>();
+                        bySample[sampleHex] = sub;
+                    }
+                    sub.Add(candidate);
+                }
+
+                foreach (var sampleBucket in bySample.Values)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (sampleBucket.Count < 2) continue;
+
+                    var byFullHash = new Dictionary<string, DuplicateGroup>(StringComparer.Ordinal);
+                    foreach (var candidate in sampleBucket)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (candidate.FullSha256 == null)
+                        {
+                            byte[] fullBytes;
+                            if (!TryComputeFullHash(candidate.Path, candidate.Identity, out fullBytes, token))
+                            {
+                                result.SkippedErrors++;
+                                continue;
+                            }
+                            candidate.FullSha256 = fullBytes;
+                            candidate.FullHex = ToHex(fullBytes);
+                        }
+
+                        DuplicateGroup group;
+                        if (!byFullHash.TryGetValue(candidate.FullHex, out group))
+                        {
+                            group = new DuplicateGroup { HashHex = candidate.FullHex, FileBytes = candidate.Bytes };
+                            byFullHash[candidate.FullHex] = group;
+                        }
+                        group.Entries.Add(new DuplicateFileEntry
+                        {
+                            GroupHash = candidate.FullHex,
+                            Name = candidate.Name,
+                            Path = candidate.Path,
+                            Bytes = candidate.Bytes,
+                            LastWriteUtc = candidate.LastWriteUtc,
+                            CanDelete = candidate.Links == 1,
+                            Selected = false,
+                            Identity = candidate.Identity,
+                            Sha256Bytes = candidate.FullSha256
+                        });
+                    }
+
+                    foreach (var group in byFullHash.Values)
+                    {
+                        if (group.Entries.Count < 2 || !group.Entries.Any(e => e.CanDelete)) continue;
+                        group.Entries.Sort((a, b) =>
+                        {
+                            int byTime = a.LastWriteUtc.CompareTo(b.LastWriteUtc);
+                            if (byTime != 0) return byTime;
+                            int byLen = a.Path.Length.CompareTo(b.Path.Length);
+                            return byLen != 0 ? byLen : String.Compare(a.Path, b.Path, StringComparison.OrdinalIgnoreCase);
+                        });
+                        result.Groups.Add(group);
+                    }
+                }
+            }
+
+            result.Groups.Sort((a, b) =>
+            {
+                int byReclaim = b.ReclaimableBytes.CompareTo(a.ReclaimableBytes);
+                if (byReclaim != 0) return byReclaim;
+                int byFile = b.FileBytes.CompareTo(a.FileBytes);
+                return byFile != 0 ? byFile : String.Compare(a.HashHex, b.HashHex, StringComparison.Ordinal);
+            });
+            result.CompletedAt = DateTime.Now;
+            return result;
+        }
+
+        public static void ApplySmartSelection(DuplicateScanResult scan, bool keepEarliest)
+        {
+            if (scan == null) return;
+            foreach (var group in scan.Groups)
+            {
+                if (group.Entries.Count < 2) continue;
+                DuplicateFileEntry keeper = group.Entries
+                    .OrderBy(e => e.CanDelete ? 1 : 0)
+                    .ThenBy(e => keepEarliest ? e.LastWriteUtc.Ticks : (long)e.Path.Length)
+                    .ThenBy(e => e.Path.Length)
+                    .ThenBy(e => e.Path, StringComparer.OrdinalIgnoreCase)
+                    .First();
+                foreach (var entry in group.Entries)
+                    entry.Selected = entry != keeper && entry.CanDelete;
+            }
+        }
+
+        public static void ClearSelection(DuplicateScanResult scan)
+        {
+            if (scan == null) return;
+            foreach (var group in scan.Groups)
+                foreach (var entry in group.Entries)
+                    entry.Selected = false;
+        }
+
+        public static DuplicatePlan Prepare(DuplicateScanResult scan, IEnumerable<DuplicateFileEntry> selected)
+        {
+            if (scan == null) throw new ArgumentNullException("scan");
+            if (selected == null) throw new ArgumentNullException("selected");
+
+            var list = selected.Where(entry => entry != null).ToList();
+            if (list.Count == 0)
+                throw new InvalidOperationException("请至少勾选 1 个需要清理的重复文件副本。");
+
+            var knownEntries = new HashSet<DuplicateFileEntry>();
+            foreach (var group in scan.Groups)
+                foreach (var entry in group.Entries)
+                    knownEntries.Add(entry);
+
+            var selectedSet = new HashSet<DuplicateFileEntry>();
+            foreach (var item in list)
+            {
+                if (!knownEntries.Contains(item))
+                    throw new InvalidOperationException("所选文件不属于当前查重扫描结果，请重新扫描。");
+                if (!item.CanDelete)
+                    throw new InvalidOperationException("所选文件存在多处硬链接，禁止删除：" + item.Path);
+                if (!selectedSet.Add(item))
+                    throw new InvalidOperationException("存在重复选择的条目：" + item.Path);
+            }
+
+            EnforceKeepOnePerGroup(scan, selectedSet);
+            return new DuplicatePlan(scan, list);
+        }
+
+        public static DuplicateDryRunResult DryRun(DuplicatePlan plan, CancellationToken token)
+        {
+            if (plan == null) throw new ArgumentNullException("plan");
+            token.ThrowIfCancellationRequested();
+
+            var selectedSet = new HashSet<DuplicateFileEntry>(plan.Files);
+            EnforceKeepOnePerGroup(plan.Scan, selectedSet);
+
+            int eligible = 0;
+            long bytes = 0;
+            var details = new List<string>();
+            foreach (var file in plan.Files)
+            {
+                token.ThrowIfCancellationRequested();
+                string problem = FileIdentity.VerifyUnchanged(file.Path, file.Identity, file.Sha256Bytes, token);
+                if (problem == null)
+                {
+                    eligible++;
+                    bytes += file.Bytes;
+                }
+                else
+                {
+                    details.Add(file.Path + "：" + problem);
+                }
+            }
+            return new DuplicateDryRunResult(plan.Files.Count, eligible, bytes, details);
+        }
+
+        public static DuplicateDeleteOutcome Execute(DuplicatePlan plan, CancellationToken token, Action<string> progress = null)
+        {
+            if (plan == null) throw new ArgumentNullException("plan");
+            token.ThrowIfCancellationRequested();
+
+            var selectedSet = new HashSet<DuplicateFileEntry>(plan.Files);
+            EnforceKeepOnePerGroup(plan.Scan, selectedSet);
+            plan.Consume();
+
+            var outcome = new DuplicateDeleteOutcome { FreeBefore = ReadFreeSpace(plan.Scan.DriveRoot) };
+            for (int i = 0; i < plan.Files.Count; i++)
+            {
+                if (token.IsCancellationRequested)
+                {
+                    outcome.Cancelled = true;
+                    outcome.NotProcessed = plan.Files.Count - i;
+                    break;
+                }
+                var file = plan.Files[i];
+                if (progress != null) progress("正在安全删除重复副本  " + file.Path);
+
+                string problem = FileIdentity.DeleteVerified(file.Path, file.Identity, file.Sha256Bytes, token);
+                if (problem == null)
+                {
+                    outcome.Deleted++;
+                    outcome.DeletedBytes += file.Bytes;
+                }
+                else
+                {
+                    outcome.Skipped++;
+                    outcome.Details.Add(file.Path + "：" + problem);
+                }
+            }
+            outcome.FreeAfter = ReadFreeSpace(plan.Scan.DriveRoot);
+            return outcome;
+        }
+
+        private static void EnforceKeepOnePerGroup(DuplicateScanResult scan, HashSet<DuplicateFileEntry> selectedSet)
+        {
+            foreach (var group in scan.Groups)
+            {
+                if (!group.Entries.Any(entry => selectedSet.Contains(entry))) continue;
+                int kept = group.Entries.Count(entry => !selectedSet.Contains(entry));
+                if (kept < 1)
+                {
+                    throw new InvalidOperationException("重复组（" + group.ShortHash + "）至少必须保留 1 份副本，已拦截全选删除操作。");
+                }
+            }
+        }
+
+        private static string ProtectedReason(string normalizedPath, DuplicatePathEnvironment env)
+        {
+            var drive = Path.GetPathRoot(normalizedPath);
+            if (!String.IsNullOrEmpty(drive))
+            {
+                var fixedDirs = new[]
+                {
+                    new[] { Path.Combine(drive, "Windows"), "Windows 系统目录" },
+                    new[] { Path.Combine(drive, "Program Files"), "Program Files 程序目录" },
+                    new[] { Path.Combine(drive, "Program Files (x86)"), "Program Files (x86) 程序目录" },
+                    new[] { Path.Combine(drive, "ProgramData"), "ProgramData 数据目录" },
+                    new[] { Path.Combine(drive, "$Recycle.Bin"), "系统回收站目录 ($Recycle.Bin)" },
+                    new[] { Path.Combine(drive, "System Volume Information"), "System Volume Information 卷元数据目录" }
+                };
+                foreach (var pair in fixedDirs)
+                {
+                    if (IsSameOrChild(normalizedPath, pair[0])) return pair[1];
+                }
+            }
+
+            var envDirs = new[]
+            {
+                new[] { env.WindowsDir, "Windows 系统目录" },
+                new[] { env.ProgramFiles, "Program Files 程序目录" },
+                new[] { env.ProgramFilesX86, "Program Files (x86) 程序目录" },
+                new[] { env.ProgramData, "ProgramData 数据目录" },
+                new[] { env.LocalAppData, "用户 AppData\\Local 应用数据目录" },
+                new[] { env.RoamingAppData, "用户 AppData\\Roaming 应用数据目录" },
+                new[] { env.RecycleBinDir, "系统回收站目录 ($Recycle.Bin)" },
+                new[] { env.SystemVolumeInformationDir, "System Volume Information 卷元数据目录" },
+                new[] { String.IsNullOrWhiteSpace(env.UserProfile) ? null : Path.Combine(env.UserProfile, "AppData"), "用户 AppData 目录" }
+            };
+            foreach (var pair in envDirs)
+            {
+                if (!String.IsNullOrWhiteSpace(pair[0]) && IsSameOrChild(normalizedPath, pair[0]))
+                    return pair[1];
+            }
+
+            if (env.BlockGenericUsersAppData)
+            {
+                var rest = normalizedPath.Length > 3 ? normalizedPath.Substring(3) : "";
+                var parts = rest.Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length >= 3 &&
+                    String.Equals(parts[0], "Users", StringComparison.OrdinalIgnoreCase) &&
+                    String.Equals(parts[2], "AppData", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "用户 AppData 应用数据目录";
+                }
+            }
+
+            return null;
+        }
+
+        private static bool IsSameOrChild(string candidate, string blockedRoot)
+        {
+            try
+            {
+                var left = Path.GetFullPath(candidate).TrimEnd('\\');
+                var right = Path.GetFullPath(blockedRoot).TrimEnd('\\');
+                if (String.Equals(left, right, StringComparison.OrdinalIgnoreCase)) return true;
+                return left.StartsWith(right + "\\", StringComparison.OrdinalIgnoreCase);
+            }
+            catch (ArgumentException) { return false; }
+            catch (NotSupportedException) { return false; }
+            catch (PathTooLongException) { return false; }
+        }
+
+        private static bool ReachablePlainDirectory(string path)
+        {
+            var full = Path.GetFullPath(path);
+            var root = Path.GetPathRoot(full);
+            if (!PlainDirectoryExists(root)) return false;
+            var cursor = root;
+            foreach (var segment in full.Substring(root.Length).Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                cursor = Path.Combine(cursor, segment);
+                if (!PlainDirectoryExists(cursor)) return false;
+            }
+            return true;
+        }
+
+        private static bool PlainDirectoryExists(string path)
+        {
+            uint attrs = GetFileAttributes(@"\\?\" + path);
+            if (attrs == InvalidAttributes) return false;
+            if ((attrs & LinkOrCloudAttributes) != 0) return false;
+            return (attrs & DirectoryAttribute) != 0;
+        }
+
+        private static bool DirectorySafe(string path, DuplicateScanResult result)
+        {
+            uint attrs = GetFileAttributes(@"\\?\" + path);
+            if (attrs == InvalidAttributes)
+            {
+                result.SkippedErrors++;
+                return false;
+            }
+            if ((attrs & LinkOrCloudAttributes) != 0)
+            {
+                result.SkippedLinksOrCloud++;
+                return false;
+            }
+            return (attrs & DirectoryAttribute) != 0;
+        }
+
+        private static void VisitDirectory(string folder, DuplicateScanResult result, CancellationToken token, Action<FindData, string> yieldEntry)
+        {
+            var prefix = folder.EndsWith("\\") ? folder : folder + "\\";
+            FindData entry;
+            var handle = FindFirstFileEx(@"\\?\" + prefix + "*", 1, out entry, 0, IntPtr.Zero, 2);
+            int last = Marshal.GetLastWin32Error();
+            if (handle == InvalidHandle && last == 87)
+            {
+                handle = FindFirstFileEx(@"\\?\" + prefix + "*", 1, out entry, 0, IntPtr.Zero, 0);
+                last = Marshal.GetLastWin32Error();
+            }
+            if (handle == InvalidHandle)
+            {
+                result.SkippedErrors++;
+                return;
+            }
+            try
+            {
+                do
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (entry.Name == "." || entry.Name == "..") continue;
+                    if (entry.IsUnsafeLinkOrCloud) result.SkippedLinksOrCloud++;
+                    else yieldEntry(entry, prefix + entry.Name);
+                } while (FindNextFile(handle, out entry));
+                last = Marshal.GetLastWin32Error();
+                if (last != 18) result.SkippedErrors++;
+            }
+            finally { FindClose(handle); }
+        }
+
+        private static bool TryComputeSampleOrFullHash(string path, FileIdentity expected, out byte[] digest, out bool isFull, CancellationToken token)
+        {
+            digest = null;
+            isFull = false;
+            try
+            {
+                if (expected.Bytes <= EdgeSampleBytes * 2L)
+                {
+                    isFull = true;
+                    return TryComputeFullHash(path, expected, out digest, token);
+                }
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, StreamChunkBytes, FileOptions.SequentialScan))
+                {
+                    if (stream.Length != expected.Bytes) return false;
+                    var head = new byte[EdgeSampleBytes];
+                    var tail = new byte[EdgeSampleBytes];
+                    if (!ReadExact(stream, head, EdgeSampleBytes, token)) return false;
+                    stream.Seek(expected.Bytes - EdgeSampleBytes, SeekOrigin.Begin);
+                    if (!ReadExact(stream, tail, EdgeSampleBytes, token)) return false;
+
+                    FileIdentity after;
+                    uint links;
+                    string key;
+                    if (!FileIdentity.TryReadPhysical(path, out key, out links, out after) || !after.Matches(expected))
+                        return false;
+
+                    using (var sha = SHA256.Create())
+                    {
+                        sha.TransformBlock(head, 0, head.Length, null, 0);
+                        sha.TransformFinalBlock(tail, 0, tail.Length);
+                        digest = sha.Hash;
+                        return digest != null;
+                    }
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        private static bool TryComputeFullHash(string path, FileIdentity expected, out byte[] digest, CancellationToken token)
+        {
+            digest = null;
+            try
+            {
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, StreamChunkBytes, FileOptions.SequentialScan))
+                {
+                    if (stream.Length != expected.Bytes) return false;
+                    var buffer = new byte[StreamChunkBytes];
+                    using (var sha = SHA256.Create())
+                    {
+                        int read;
+                        while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            sha.TransformBlock(buffer, 0, read, null, 0);
+                        }
+                        sha.TransformFinalBlock(new byte[0], 0, 0);
+                        digest = sha.Hash;
+                    }
+                    FileIdentity after;
+                    uint links;
+                    string key;
+                    if (digest == null || !FileIdentity.TryReadPhysical(path, out key, out links, out after) || !after.Matches(expected))
+                    {
+                        digest = null;
+                        return false;
+                    }
+                    return true;
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        private static bool ReadExact(Stream stream, byte[] buffer, int count, CancellationToken token)
+        {
+            int offset = 0;
+            while (offset < count)
+            {
+                token.ThrowIfCancellationRequested();
+                int read = stream.Read(buffer, offset, count - offset);
+                if (read <= 0) return false;
+                offset += read;
+            }
+            return true;
+        }
+
+        private static string ToHex(byte[] bytes)
+        {
+            var sb = new StringBuilder(bytes.Length * 2);
+            foreach (var b in bytes) sb.Append(b.ToString("x2", CultureInfo.InvariantCulture));
+            return sb.ToString();
+        }
+
+        private static long? ReadFreeSpace(string driveRoot)
+        {
+            if (String.IsNullOrWhiteSpace(driveRoot)) return null;
+            try { return new DriveInfo(driveRoot).TotalFreeSpace; }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+
+        private static DateTime FileTimeUtc(uint low, uint high)
+        {
+            long fileTime = ((long)high << 32) | low;
+            return fileTime > 0 ? DateTime.FromFileTimeUtc(fileTime) : DateTime.MinValue;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct FindData
+        {
+            public uint Attributes;
+            public uint CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+            public uint SizeHigh, SizeLow, Reserved0, Reserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string AlternateName;
+            public bool IsDirectory { get { return (Attributes & DirectoryAttribute) != 0; } }
+            public bool IsUnsafeLinkOrCloud { get { return (Attributes & LinkOrCloudAttributes) != 0; } }
+            public long Length { get { return ((long)SizeHigh << 32) | SizeLow; } }
+        }
+
+        [DllImport("kernel32.dll", EntryPoint = "FindFirstFileExW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr FindFirstFileEx(string path, int level, out FindData data, int operation, IntPtr filter, int flags);
+        [DllImport("kernel32.dll", EntryPoint = "FindNextFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool FindNextFile(IntPtr handle, out FindData data);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FindClose(IntPtr handle);
+        [DllImport("kernel32.dll", EntryPoint = "GetFileAttributesW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFileAttributes(string path);
+    }
+}
