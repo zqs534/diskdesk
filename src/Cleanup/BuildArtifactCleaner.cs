@@ -190,6 +190,16 @@ namespace DiskDesk
         }
     }
 
+    internal sealed class BuildArtifactRemainingSnapshot
+    {
+        public long TotalBytesRaw;
+        public int TotalFileCountRaw;
+        public int DirectoryCount;
+        public bool HasRustRelease;
+        public long RustReleaseBytes;
+        public int RustReleaseFileCount;
+    }
+
     internal sealed class BuildArtifactDeleteOutcome
     {
         public long? FreeBefore;
@@ -206,6 +216,8 @@ namespace DiskDesk
         public string AuditWarning;
         public readonly List<string> DeletedItemPaths = new List<string>();
         public readonly List<string> PreservedItemPaths = new List<string>();
+        public readonly Dictionary<string, BuildArtifactRemainingSnapshot> RemainingItems =
+            new Dictionary<string, BuildArtifactRemainingSnapshot>(StringComparer.OrdinalIgnoreCase);
         public readonly List<string> Details = new List<string>();
     }
 
@@ -648,12 +660,17 @@ namespace DiskDesk
 
                     if (progress != null) progress("正在安全清理构建产物  " + item.Path);
                     bool preserveRelease = plan.KeepRustRelease && item.IsRustCargoTarget;
-                    DeleteArtifactTree(item.Path, preserveRelease, guarded, plan.Scan.Env, outcome, token);
+                    DeleteArtifactTree(item.Path, preserveRelease, item.IsRustCargoTarget, guarded, plan.Scan.Env, outcome, token);
                 }
                 catch (OperationCanceledException)
                 {
                     outcome.Cancelled = true;
                     outcome.NotProcessed = plan.Items.Count - i;
+                    if (i < plan.Items.Count)
+                    {
+                        var partial = TryMeasureRemainingSnapshot(plan.Items[i].Path, plan.Items[i].IsRustCargoTarget, guarded, plan.Scan.Env);
+                        if (partial != null) outcome.RemainingItems[plan.Items[i].Path] = partial;
+                    }
                     break;
                 }
             }
@@ -1030,7 +1047,43 @@ namespace DiskDesk
             maxWriteUtc = localMaxWriteUtc;
         }
 
-        private static void DeleteArtifactTree(string rootPath, bool preserveRustRelease, DirectoryProtection guarded,
+        private static BuildArtifactRemainingSnapshot TryMeasureRemainingSnapshot(string rootPath, bool isRustCargoTarget,
+            DirectoryProtection guarded, DuplicatePathEnvironment env)
+        {
+            if (String.IsNullOrWhiteSpace(rootPath) || !PlainDirectoryExists(rootPath)) return null;
+            try
+            {
+                long bytes;
+                int files;
+                int dirs;
+                bool hasRel;
+                long relBytes;
+                int relFiles;
+                DateTime maxWrite;
+                MeasureArtifact(rootPath, DateTime.MinValue, isRustCargoTarget, guarded, env ?? DuplicatePathEnvironment.FromSystem(),
+                    new BuildArtifactScanResult(), CancellationToken.None,
+                    out bytes, out files, out dirs, out hasRel, out relBytes, out relFiles, out maxWrite);
+                return new BuildArtifactRemainingSnapshot
+                {
+                    TotalBytesRaw = bytes,
+                    TotalFileCountRaw = files,
+                    DirectoryCount = dirs,
+                    HasRustRelease = hasRel,
+                    RustReleaseBytes = relBytes,
+                    RustReleaseFileCount = relFiles
+                };
+            }
+            catch (IOException)
+            {
+                return null;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return null;
+            }
+        }
+
+        private static void DeleteArtifactTree(string rootPath, bool preserveRustRelease, bool isRustCargoTarget, DirectoryProtection guarded,
             DuplicatePathEnvironment env, BuildArtifactDeleteOutcome outcome, CancellationToken token)
         {
             var activeEnv = env ?? DuplicatePathEnvironment.FromSystem();
@@ -1038,6 +1091,7 @@ namespace DiskDesk
             stack.Push(new DeleteDirFrame { Path = rootPath });
             bool rootDeleted = false;
             bool rootOnlyPreservedRelease = false;
+            bool rootHadPreservedRelease = false;
 
             while (stack.Count != 0)
             {
@@ -1103,6 +1157,7 @@ namespace DiskDesk
                             if (isRootFrame && preserveRustRelease && entry.IsDirectory && EqualsIgnoreCase(entry.Name, "release"))
                             {
                                 frame.HasIntentionalPreserve = true;
+                                rootHadPreservedRelease = true;
                                 outcome.PreservedRustReleaseCount++;
                                 AddDetail(outcome.Details, "已按设置保留 Rust 发布产物目录 · " + entryPath);
                                 continue;
@@ -1175,12 +1230,18 @@ namespace DiskDesk
             {
                 outcome.DeletedItems++;
                 outcome.PreservedItemPaths.Add(rootPath);
+                var rem = TryMeasureRemainingSnapshot(rootPath, isRustCargoTarget, guarded, activeEnv);
+                if (rem != null) outcome.RemainingItems[rootPath] = rem;
                 AddDetail(outcome.Details, "已清理 Rust 调试产物并完整保留 target\\release · " + rootPath);
             }
             else
             {
                 outcome.SkippedItems++;
-                AddDetail(outcome.Details, "部分文件或受保护项已安全跳过，目录已保留 · " + rootPath);
+                var rem = TryMeasureRemainingSnapshot(rootPath, isRustCargoTarget, guarded, activeEnv);
+                if (rem != null) outcome.RemainingItems[rootPath] = rem;
+                AddDetail(outcome.Details, rootHadPreservedRelease
+                    ? "部分文件或受保护项已安全跳过，已保留 target\\release 及未删目录 · " + rootPath
+                    : "部分文件或受保护项已安全跳过，目录已保留 · " + rootPath);
             }
         }
 

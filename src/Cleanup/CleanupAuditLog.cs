@@ -83,6 +83,8 @@ namespace DiskDesk
     {
         public const int MaxEntries = 200;
         private const int MaxDetailsPerEntry = 50;
+        private const int LockRetryCount = 15;
+        private const int LockRetryDelayMs = 40;
 
         public string FilePath { get; private set; }
 
@@ -130,14 +132,31 @@ namespace DiskDesk
                 if (!File.Exists(FilePath))
                     return new CleanupAuditEntry[0];
                 EnsureSafeTargetPath();
-                using (AcquireLock())
+                List<CleanupAuditEntry> list;
+                FileStream lockStream = null;
+                try
                 {
-                    var list = ReadCore(false);
-                    list.Sort((a, b) => String.Compare(b.TimestampUtc ?? "", a.TimestampUtc ?? "", StringComparison.Ordinal));
-                    if (list.Count > MaxEntries)
-                        list.RemoveRange(MaxEntries, list.Count - MaxEntries);
-                    return list.AsReadOnly();
+                    lockStream = AcquireLock();
                 }
+                catch (UnauthorizedAccessException)
+                {
+                    lockStream = null;
+                }
+                if (lockStream != null)
+                {
+                    using (lockStream)
+                    {
+                        list = ReadCore(false, FileShare.Read);
+                    }
+                }
+                else
+                {
+                    list = ReadCore(false, FileShare.ReadWrite);
+                }
+                list.Sort((a, b) => String.Compare(b.TimestampUtc ?? "", a.TimestampUtc ?? "", StringComparison.Ordinal));
+                if (list.Count > MaxEntries)
+                    list.RemoveRange(MaxEntries, list.Count - MaxEntries);
+                return list.AsReadOnly();
             }
             catch (Exception error)
             {
@@ -170,6 +189,10 @@ namespace DiskDesk
                 throw new IOException("审计日志路径为已存在的目录：" + FilePath);
             if (File.Exists(FilePath) && (File.GetAttributes(FilePath) & FileAttributes.ReparsePoint) != 0)
                 throw new IOException("审计日志路径不能为重解析点：" + FilePath);
+            var parent = Path.GetDirectoryName(FilePath);
+            if (!String.IsNullOrEmpty(parent) && Directory.Exists(parent) &&
+                (File.GetAttributes(parent) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("审计日志父目录不能为重解析点：" + parent);
         }
 
         private void EnsureParentDirectory()
@@ -187,7 +210,7 @@ namespace DiskDesk
         private FileStream AcquireLock()
         {
             var lockPath = FilePath + ".lock";
-            for (int attempt = 0; attempt < 5; attempt++)
+            for (int attempt = 0; attempt < LockRetryCount; attempt++)
             {
                 try
                 {
@@ -195,8 +218,8 @@ namespace DiskDesk
                 }
                 catch (IOException)
                 {
-                    if (attempt == 4) throw;
-                    Thread.Sleep(30);
+                    if (attempt == LockRetryCount - 1) throw;
+                    Thread.Sleep(LockRetryDelayMs);
                 }
             }
             return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
@@ -204,10 +227,15 @@ namespace DiskDesk
 
         private List<CleanupAuditEntry> ReadCore(bool tolerateCorruption)
         {
+            return ReadCore(tolerateCorruption, FileShare.Read);
+        }
+
+        private List<CleanupAuditEntry> ReadCore(bool tolerateCorruption, FileShare share)
+        {
             if (!File.Exists(FilePath)) return new List<CleanupAuditEntry>();
             try
             {
-                using (var stream = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var stream = new FileStream(FilePath, FileMode.Open, FileAccess.Read, share))
                 {
                     if (stream.Length == 0) return new List<CleanupAuditEntry>();
                     var serializer = new DataContractJsonSerializer(typeof(CleanupAuditDocument));

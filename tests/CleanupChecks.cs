@@ -820,6 +820,126 @@ internal static class CleanupChecks
         Require(rOutcome.Deleted == 1 && !File.Exists(resilientFile) && !String.IsNullOrEmpty(rOutcome.AuditWarning),
             "Audit write failure must warn non-blockingly without halting or failing primary cleanup.");
 
+        // 7. Rust target partial cleanup with BOTH preserved target\release AND skipped locked file + nested junction.
+        var partialWs = Directory.CreateDirectory(Path.Combine(sandbox, "rust-partial-ws")).FullName;
+        var partialProj = Directory.CreateDirectory(Path.Combine(partialWs, "rust-partial")).FullName;
+        File.WriteAllText(Path.Combine(partialProj, "Cargo.toml"), "[package]\nname=\"partial\"");
+        var partialSrc = Directory.CreateDirectory(Path.Combine(partialProj, "src")).FullName;
+        var partialLib = Path.Combine(partialSrc, "lib.rs");
+        File.WriteAllText(partialLib, "pub fn hi() {}");
+        File.SetLastWriteTimeUtc(partialLib, oldUtc);
+        var partialTarget = Directory.CreateDirectory(Path.Combine(partialProj, "target")).FullName;
+        var partialRelDir = Directory.CreateDirectory(Path.Combine(partialTarget, "release")).FullName;
+        var partialDbgDir = Directory.CreateDirectory(Path.Combine(partialTarget, "debug")).FullName;
+        var partialRelExe = Path.Combine(partialRelDir, "app.exe");
+        var partialCleanObj = Path.Combine(partialDbgDir, "cleanable.obj");
+        var partialLockedObj = Path.Combine(partialDbgDir, "locked.obj");
+        File.WriteAllBytes(partialRelExe, new byte[4096]);
+        File.WriteAllBytes(partialCleanObj, new byte[2048]);
+        File.WriteAllBytes(partialLockedObj, new byte[1024]);
+        File.SetLastWriteTimeUtc(partialRelExe, oldUtc);
+        File.SetLastWriteTimeUtc(partialCleanObj, oldUtc);
+        File.SetLastWriteTimeUtc(partialLockedObj, oldUtc);
+
+        var partialOutside = Directory.CreateDirectory(Path.Combine(sandbox, "rust-partial-outside")).FullName;
+        var partialOutsideFile = Path.Combine(partialOutside, "outside.txt");
+        File.WriteAllText(partialOutsideFile, "keep-outside");
+        var partialLink = Path.Combine(partialDbgDir, "ext-link");
+        MigrationJunction.Create(partialLink, partialOutside);
+        try
+        {
+            var partialScan = BuildArtifactCleaner.Scan(partialWs, CancellationToken.None, null, env, keepRustRelease: true);
+            var partialEntry = partialScan.Items.Single(i => i.Path == partialTarget);
+            Require(partialEntry.TotalBytesRaw == 7168 && partialEntry.RustReleaseBytes == 4096 && partialEntry.Bytes == 3072,
+                "Partial Rust fixture must count release (4096) + debug (3072) while skipping nested junction.");
+            var partialPlan = BuildArtifactCleaner.Prepare(partialScan, new[] { partialEntry }, keepRustRelease: true);
+
+            BuildArtifactDeleteOutcome partialOutcome;
+            using (var lockHandle = new FileStream(partialLockedObj, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                partialOutcome = BuildArtifactCleaner.Execute(partialPlan, CancellationToken.None, null, auditLog);
+            }
+            BuildArtifactRemainingSnapshot rem;
+            Require(File.Exists(partialRelExe) && !File.Exists(partialCleanObj) && File.Exists(partialLockedObj) &&
+                File.Exists(partialOutsideFile) &&
+                partialOutcome.PreservedRustReleaseCount == 1 && partialOutcome.SkippedItems == 1 &&
+                partialOutcome.SkippedFiles >= 2 && partialOutcome.DeletedBytes == 2048 &&
+                partialOutcome.RemainingItems.TryGetValue(partialTarget, out rem) &&
+                rem.HasRustRelease && rem.TotalBytesRaw == 5120 && rem.RustReleaseBytes == 4096 &&
+                (rem.TotalBytesRaw - rem.RustReleaseBytes) == 1024,
+                "Partial Rust target with both preserved release and skipped locked/junction items must report exact remaining cleanable bytes.");
+        }
+        finally
+        {
+            if (Directory.Exists(partialLink)) Directory.Delete(partialLink);
+        }
+
+        // 8. CleanupAuditLog read-only directory fallback when .lock cannot be created.
+        var roDir = Directory.CreateDirectory(Path.Combine(sandbox, "ro-audit")).FullName;
+        var roPath = Path.Combine(roDir, "cleanup-audit.json");
+        var roLog = new CleanupAuditLog(roPath);
+        Require(roLog.TryAppend(new CleanupAuditEntry
+        {
+            Id = "ro1",
+            TimestampUtc = baseTime.ToString("o"),
+            Module = "只读回退测试",
+            Target = "T-RO",
+            DeletedCount = 1,
+            FreedBytes = 123
+        }) == null, "Initial write to ro-audit must succeed.");
+        var roLockFile = roPath + ".lock";
+        if (File.Exists(roLockFile)) File.Delete(roLockFile);
+
+        bool roAclApplied = false;
+        using (var current = System.Security.Principal.WindowsIdentity.GetCurrent())
+        {
+            var roSecurity = new System.Security.AccessControl.DirectorySecurity();
+            roSecurity.SetAccessRuleProtection(true, false);
+            roSecurity.SetOwner(current.User);
+            roSecurity.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                current.User,
+                System.Security.AccessControl.FileSystemRights.CreateFiles,
+                System.Security.AccessControl.InheritanceFlags.None,
+                System.Security.AccessControl.PropagationFlags.None,
+                System.Security.AccessControl.AccessControlType.Deny));
+            roSecurity.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                current.User,
+                System.Security.AccessControl.FileSystemRights.FullControl &
+                    ~System.Security.AccessControl.FileSystemRights.CreateFiles,
+                System.Security.AccessControl.InheritanceFlags.ContainerInherit |
+                    System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+                System.Security.AccessControl.PropagationFlags.None,
+                System.Security.AccessControl.AccessControlType.Allow));
+            Directory.SetAccessControl(roDir, roSecurity);
+            roAclApplied = true;
+        }
+        try
+        {
+            var roEntries = roLog.TryRead(out readWarn);
+            Require(readWarn == null && roEntries.Count == 1 && roEntries[0].Target == "T-RO" && !File.Exists(roLockFile),
+                "CleanupAuditLog.TryRead must fall back to read-only open when directory denies lock file creation.");
+        }
+        finally
+        {
+            if (roAclApplied)
+            {
+                using (var current = System.Security.Principal.WindowsIdentity.GetCurrent())
+                {
+                    var restoreSec = new System.Security.AccessControl.DirectorySecurity();
+                    restoreSec.SetAccessRuleProtection(false, false);
+                    restoreSec.SetOwner(current.User);
+                    restoreSec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                        current.User,
+                        System.Security.AccessControl.FileSystemRights.FullControl,
+                        System.Security.AccessControl.InheritanceFlags.ContainerInherit |
+                            System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+                        System.Security.AccessControl.PropagationFlags.None,
+                        System.Security.AccessControl.AccessControlType.Allow));
+                    Directory.SetAccessControl(roDir, restoreSec);
+                }
+            }
+        }
+
         Console.WriteLine("PASS: project grouping, source activity, pyvenv.cfg anchor, Rust target\\release preservation, .env/.ssh block, and atomic CleanupAuditLog.");
     }
 

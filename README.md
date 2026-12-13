@@ -71,7 +71,7 @@
 - **受限环境优雅降级**：在 `asInvoker` 普通权限、USB 外置桥接芯片、RAID 或虚拟机环境中若无法获取有效可靠性指标（或控制器仅返回全 null 空计数器），状态明确归为「未知」并附带 `DegradedReason` 降级原因与备份建议，**绝不误报“健康”**。
 
 ### 9. 用户目录重复文件查找与安全去重
-- **敏感目录硬性拦截**：仅允许扫描普通个人数据目录（如下载、文档、照片、项目资料），在校验与遍历双端硬性拦截盘符根目录、重解析点/云占位符、`Windows`、`Program Files`、`Program Files (x86)`、`ProgramData`、`$Recycle.Bin`、`System Volume Information` 及用户 `AppData` 目录（含子目录）。
+- **敏感目录与环境密钥硬性拦截**：仅允许扫描普通个人数据目录（如下载、文档、照片、项目资料），在校验与遍历双端硬性拦截盘符根目录、重解析点/云占位符、`Windows`、`Program Files`、`Program Files (x86)`、`ProgramData`、`$Recycle.Bin`、`System Volume Information`、用户 `AppData` 目录，以及 `.env` / `.env.*` / `.ssh` 等敏感配置文件与目录。
 - **三阶段查重管线**：按可配最小阈值（默认 1 MiB，可选 1 / 10 / 50 / 100 MiB）跳过 0 字节、非普通文件与重解析点/云占位符，按精确文件大小分组 → 读取 `FileIdInfo` 折叠同一物理文件的 NTFS 硬链接（绝不将硬链接误判为重复副本）→ 对超过 128 KiB 文件先经 `CreateFile(..., FILE_FLAG_OPEN_REPARSE_POINT)` 句柄做首尾 64 KiB 采样剪枝再流式计算全量 SHA-256（并前后复核文件身份），按可释放空间降序排列结果。
 - **选择与预演**。查重会排除带有 NTFS 附加数据流或无法确认流信息的文件。智能预选仅作用于已展开的组。多处硬链接的文件禁止勾选，预计可释放空间只计入可删除的副本。更改勾选后，旧预演结果立即失效。
 - **保留副本保护**。预演和实际删除时，程序都会核验至少一份未勾选副本的身份和 SHA-256，并在处理整组期间锁定该副本。无法锁定并核验时跳过整组。程序在独占句柄上再次核对待删文件的身份和内容，支持中途取消并返回已删除统计。
@@ -83,9 +83,16 @@
   - **Rust / Maven 构建**：`target`（父目录须存在 `Cargo.toml` 或 `pom.xml`）；
   - **.NET 构建**：`bin`、`obj`（父目录须存在 `*.csproj`、`*.fsproj`、`*.vbproj` 或 `*.sln`）；
   - **Gradle 构建**：`build`、`.gradle`（父目录须存在 `build.gradle`、`build.gradle.kts`、`settings.gradle` 或 `settings.gradle.kts`）；
-  - **Python 环境与缓存**：`.venv`、`venv`（父目录须存在 `pyproject.toml`、`requirements.txt`、`setup.py` 或 `Pipfile`）、`__pycache__`（父目录须存在 `*.py` 或上述 Python 特征文件）。
-- **嵌套产物折叠与项目活跃度筛选**：命中某个产物目录（如 `project/node_modules`）即作为整体统计体积与文件数，不把其内部嵌套 `node_modules` 重复列为独立条目；综合项目根目录顶层普通文件、特征文件、`.git/HEAD`、`.git/index` 及产物目录的最新修改时间判定项目活跃度，支持按全部 / >7 天 / >30 天（默认）/ >90 天未活跃筛选，避免误清活跃开发项目。
-- **绝不穿透联接点与 .git / 源码保护**：禁止扫描盘符根目录、系统/AppData 敏感目录与 `.git` 目录；扫描与清理均不穿透任何重解析点/目录联接（如 `pnpm` / `npm link` 产生的内部联接点）与云占位符；“全选可见项”仅勾选当前展开批次，坚持“所见即所删”；句柄级自底向上安全删除自动跳过多硬链接（`Links > 1`）与被占用文件，支持 DryRun 只读演练、执行期切页/关窗保护与中途取消。
+  - **Python 环境与缓存**：`.venv`、`venv`（父目录须存在 `pyproject.toml`、`requirements.txt`、`setup.py` 或 `Pipfile`，且 `.venv` / `venv` 目录内须存在普通文件 `pyvenv.cfg` 锚点）、`__pycache__`（父目录须存在 `*.py` 或上述 Python 特征文件）。
+- **向上溯源项目聚合与双视图切换**：命中产物目录后在扫描根边界内按“最近 `.git` → 最外层项目特征目录 → 直接父目录”自动向上归集同一项目的多处产物，提供「项目聚合视图」与「按体积列表」双视图切换；所有分页、筛选与视图切换均即时清理隐藏勾选项并作废旧预演，严格坚持“所见即所删”。
+- **嵌套产物折叠与抗干扰源码活跃度**：命中某个产物目录（如 `project/node_modules`）即作为整体统计体积与文件数，不把其内部嵌套 `node_modules` 重复列为独立条目；活跃度计算仅统计项目内真实源码文件（`.cs`、`.ts`、`.rs`、`.py` 等白名单扩展名，跳过产物目录、隐藏目录与重解析点）及 `.git/HEAD`、`.git/index` 的最新修改时间，避免编辑配置或打包产物掩盖长期沉睡项目，支持按全部 / >7 天 / >30 天（默认）/ >90 天未活跃筛选。
+- **Rust `target\release` 细粒度保留开关**：扫描与清理 Rust `target` 时支持勾选保留 `target\release` 发布产物（DryRun 与可清理预估自动扣除 `release` 体积），仅清理 `debug`、`incremental` 等调试构建内容；若同时遇到部分被占用文件或嵌套联接被跳过，自动重测并刷新剩余可清理体积。
+- **绝不穿透联接点与 `.git` / `.env` / `.ssh` 永久禁区**：禁止扫描盘符根目录、系统/AppData 敏感目录，以及硬编码永久禁区 `.git`、`.env`、`.env.*`、`.ssh` 目录与文件；扫描与清理均不穿透任何重解析点/目录联接（如 `pnpm` / `npm link` 产生的内部联接点）与云占位符；句柄级自底向上安全删除自动跳过多硬链接（`Links > 1`）与被占用文件，支持 DryRun 只读演练、执行期切页/关窗保护与中途取消。
+
+### 11. 原子化本地清理审计日志
+- 在「常规清理」「重复文件」与「构建产物」三大清理引擎执行后自动记录清理审计条目（时间、模块、目标范围、已删除数、跳过/未处理数、释放字节数、取消状态与明细），按时间倒序最多保留最新 200 条。
+- 持久化位于便携同级 `data\cleanup-audit.json`，写入过程带同目录文件锁重试、临时文件与原子替换（`File.Replace` / `File.Move`）；读取时若所在目录为只读权限无法创建 `.lock` 文件，在确保目标与父目录非重解析点后自动回退只读共享打开；审计日志读写失败仅提示非阻断警告，绝不中断主清理流程。
+- 在「更多工具 → 清理审计」中提供历史记录查看、刷新与一键清空界面。
 
 ---
 
@@ -121,7 +128,8 @@
 - `docs/screenshots/diagnostics-folders.png` — 「空间大户」只读诊断与 Windows 已知用户文件夹原生迁移引导
 - `docs/screenshots/cleanup-dry-run.png` — 清理预览分类（含 Electron / GPU 缓存）、逐文件勾选与 DryRun 只读演练结果
 - `docs/screenshots/duplicate-finder.png` — 个人目录重复文件三阶段查重、智能预选与安全去重演练
-- `docs/screenshots/build-artifacts.png` — 开发构建产物识别、陈旧筛选与无穿透安全清理
+- `docs/screenshots/build-artifacts.png` — 开发构建产物项目聚合双视图、Rust release 保留与无穿透安全清理
+- `docs/screenshots/cleanup-audit.png` — 本地原子化清理审计日志（近 200 条执行明细查看与清空）
 - `docs/screenshots/disk-health.png` — 磁盘 SMART 健康只读检测卡片与受限环境降级提示
 - `docs/screenshots/migration-devcache.png` — Win32 可逆迁移与开发缓存环境变量迁移 / 回滚历史
 - `docs/screenshots/snapshots-partitions.png` — 环境快照目录增量追踪与物理磁盘分区布局
@@ -154,7 +162,7 @@
 
 > **IDE 开发提示**：根目录 [DiskDesk.csproj](DiskDesk.csproj) 仅用于 Visual Studio、Rider 或 VS Code（C# Dev Kit）的代码补全与跳转，**发布构建请始终使用 `.\build.ps1`**。
 
-> **便携运行数据目录**：程序同级 `data\` 下会按模块保存 `data\snapshots\`（环境快照）、`data\win32-migrations\`（Win32 迁移回执）与 `data\dev-cache-migrations\`（开发缓存环境变量迁移回执）。迁移便携目录时请一并保留 `data\`，且切勿将包含本机路径与软件清单的 `data\` 目录提交到公开仓库。
+> **便携运行数据目录**：程序同级 `data\` 下会按模块保存 `data\snapshots\`（环境快照）、`data\win32-migrations\`（Win32 迁移回执）、`data\dev-cache-migrations\`（开发缓存环境变量迁移回执）与 `data\cleanup-audit.json`（清理审计日志）。迁移便携目录时请一并保留 `data\`，且切勿将包含本机路径与软件清单的 `data\` 目录提交到公开仓库。
 
 ---
 
@@ -204,10 +212,10 @@ foreach ($mode in 'Win32PreviewFixture', 'Win32ExecutionFixture', 'Win32BackupCl
 ├── src/
 │   ├── Core/                    # 入口与平台基础（Program.cs、AssemblyInfo.cs、app.manifest、ExplorerLaunch.cs、WindowsPowerShell.cs）
 │   ├── Scan/                    # 只读扫描、诊断与健康（DiskScanner.cs、LargeFileClassifier.cs、DiskHealthMonitor.cs、NvmeHealth.cs、DiskLayout.cs、Snapshot.cs、SpaceDiagnostics.cs、DiagnosticReportExporter.cs）
-│   ├── Cleanup/                 # 句柄级安全清理、查重与构建产物清理（CleanupEngine.cs、DuplicateFinder.cs、BuildArtifactCleaner.cs、ChromiumCache.cs、GpuShaderCache.cs、RecycleItems.cs）
+│   ├── Cleanup/                 # 句柄级安全清理、查重、构建产物清理与审计日志（CleanupEngine.cs、DuplicateFinder.cs、BuildArtifactCleaner.cs、CleanupAuditLog.cs、ChromiumCache.cs、GpuShaderCache.cs、RecycleItems.cs）
 │   ├── Migration/               # Store / Win32 / 绿色 / 开发缓存迁移与 Fail-Closed 保护（StoreMigration.cs、Win32*.cs、DevCacheMigration.cs、DirectoryProtection.cs、MigrationJunction.cs、PortableCopy.cs、CopyObject.cs）
 │   ├── Partition/               # 分区命令、白名单参数与预览规划（PartitionCommands.cs、PartitionInput.cs、PartitionResize.cs、TransferPlan.cs）
-│   └── Ui/                      # WPF 界面与页面拆分（Window.xaml、Workspace.cs、UiComponents.cs、ToolsPages.cs、DiskHealthPage.cs、DuplicateFinderPage.cs、BuildArtifactsPage.cs 及各业务 *Page.cs）
+│   └── Ui/                      # WPF 界面与页面拆分（Window.xaml、Workspace.cs、UiComponents.cs、ToolsPages.cs、DiskHealthPage.cs、DuplicateFinderPage.cs、BuildArtifactsPage.cs、CleanupAuditPage.cs 及各业务 *Page.cs）
 ├── tests/
 │   ├── FixtureChecks.ps1        # 无头离线夹具测试入口（CI 运行项）
 │   ├── ReadOnlyChecks.cs        # 扫描、目录树、大文件分类、磁盘健康、空间大户、已知用户目录、快照增量与脱敏报告导出校验

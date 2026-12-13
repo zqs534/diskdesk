@@ -244,6 +244,7 @@ namespace DiskDesk
 
             if (scan.Items.Count == 0)
             {
+                ClearHiddenArtifactSelections();
                 ui.LabelIn(panel, "当前工作区内未检出带合法项目特征文件及锚点校验的构建或依赖产物。", 14, ui.Muted, new Thickness(0, 12, 0, 0));
                 return ui.Card(panel);
             }
@@ -251,6 +252,7 @@ namespace DiskDesk
             var staleList = StaleFilteredArtifacts();
             if (staleList.Count == 0)
             {
+                ClearHiddenArtifactSelections();
                 ui.LabelIn(panel, "按当前陈旧天数条件筛选后没有命中项目；可切换上方“陈旧项目筛选”查看全部项目。",
                     14, ui.Muted, new Thickness(0, 12, 0, 0));
                 return ui.Card(panel);
@@ -657,6 +659,7 @@ namespace DiskDesk
         private async void RunArtifactDryRun()
         {
             if (!NativeIdle || artifactScan == null) return;
+            ClearHiddenArtifactSelections();
             BuildArtifactPlan plan;
             try
             {
@@ -712,6 +715,7 @@ namespace DiskDesk
         private async void ExecuteArtifactCleanup()
         {
             if (!NativeIdle || artifactScan == null) return;
+            ClearHiddenArtifactSelections();
             BuildArtifactPlan plan;
             try
             {
@@ -804,15 +808,32 @@ namespace DiskDesk
             artifactScan.Items.RemoveAll(item => removed.Contains(item.Path) || !System.IO.Directory.Exists(item.Path));
             foreach (var item in artifactScan.Items)
             {
-                if (preserved.Contains(item.Path))
+                BuildArtifactRemainingSnapshot rem;
+                if (outcome != null && outcome.RemainingItems.TryGetValue(item.Path, out rem))
+                {
+                    item.TotalBytesRaw = rem.TotalBytesRaw;
+                    item.TotalFileCountRaw = rem.TotalFileCountRaw;
+                    item.Bytes = rem.TotalBytesRaw;
+                    item.FileCount = rem.TotalFileCountRaw;
+                    item.DirectoryCount = rem.DirectoryCount;
+                    item.RustReleaseExists = rem.HasRustRelease;
+                    item.RustReleaseBytes = rem.RustReleaseBytes;
+                    item.RustReleaseFileCount = rem.RustReleaseFileCount;
+                    item.ApplyKeepRustRelease(artifactKeepRustRelease);
+                    item.Selected = false;
+                }
+                else if (preserved.Contains(item.Path))
                 {
                     item.TotalBytesRaw = item.RustReleaseBytes;
                     item.TotalFileCountRaw = item.RustReleaseFileCount;
+                    item.Bytes = item.RustReleaseBytes;
+                    item.FileCount = item.RustReleaseFileCount;
                     item.ApplyKeepRustRelease(artifactKeepRustRelease);
                     item.Selected = false;
                 }
             }
             artifactScan.ApplyKeepRustRelease(artifactKeepRustRelease);
+            ClearHiddenArtifactSelections();
         }
     }
 }
