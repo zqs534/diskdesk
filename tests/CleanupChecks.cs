@@ -123,6 +123,7 @@ internal static class CleanupChecks
         GpuShaderCacheChecks(root);
         DuplicateFinderChecks(root);
         BuildArtifactCleanerChecks(root);
+        RepoSlimEnhancementChecks(root);
         Console.WriteLine("PASS: dry run keeps all files, ignores unapproved files, reports changed files, and leaves the plan usable.");
         Console.WriteLine("PASS: immutable selection, no preview writes, replacements, modified/locked files, exact deletion counts, free-space readings, cancellation, plan single use.");
     }
@@ -463,9 +464,12 @@ internal static class CleanupChecks
             var pyproject = Path.Combine(pyProj, "pyproject.toml");
             File.WriteAllText(pyproject, "[project]\nname=\"demo\"");
             var venvDir = Directory.CreateDirectory(Path.Combine(pyProj, ".venv")).FullName;
+            var venvCfg = Path.Combine(venvDir, "pyvenv.cfg");
+            File.WriteAllText(venvCfg, "home = C:\\Python311\n");
             var venvFile = Path.Combine(venvDir, "site.py");
             File.WriteAllBytes(venvFile, new byte[256]);
             File.SetLastWriteTimeUtc(pyproject, oldUtc);
+            File.SetLastWriteTimeUtc(venvCfg, oldUtc);
             File.SetLastWriteTimeUtc(venvFile, oldUtc);
             Directory.SetLastWriteTimeUtc(venvDir, oldUtc);
 
@@ -580,6 +584,243 @@ internal static class CleanupChecks
         {
             if (Directory.Exists(innerJunction)) Directory.Delete(innerJunction);
         }
+    }
+
+    private static void RepoSlimEnhancementChecks(string root)
+    {
+        var sandbox = Directory.CreateDirectory(Path.Combine(root, "reposlim-enhancements")).FullName;
+        var env = new DuplicatePathEnvironment
+        {
+            WindowsDir = Path.Combine(sandbox, "Win"),
+            ProgramFiles = Path.Combine(sandbox, "PF"),
+            ProgramFilesX86 = Path.Combine(sandbox, "PF86"),
+            ProgramData = Path.Combine(sandbox, "PD"),
+            UserProfile = Path.Combine(sandbox, "User"),
+            LocalAppData = Path.Combine(sandbox, @"User\AppData\Local"),
+            RoamingAppData = Path.Combine(sandbox, @"User\AppData\Roaming"),
+            BlockGenericUsersAppData = false
+        };
+        var ws = Directory.CreateDirectory(Path.Combine(sandbox, "Work")).FullName;
+        var oldUtc = DateTime.UtcNow.AddDays(-60);
+        var freshUtc = DateTime.UtcNow.AddDays(-1);
+
+        // 1. Upward project aggregation (.git monorepo & .git-less monorepo) + anti-noise source activity.
+        var monoA = Directory.CreateDirectory(Path.Combine(ws, "mono-git-app")).FullName;
+        Directory.CreateDirectory(Path.Combine(monoA, ".git"));
+        var monoAPkg = Path.Combine(monoA, "package.json");
+        File.WriteAllText(monoAPkg, "{}");
+        var monoAModules = Directory.CreateDirectory(Path.Combine(monoA, "node_modules")).FullName;
+        File.WriteAllBytes(Path.Combine(monoAModules, "a.js"), new byte[1024]);
+        var monoATauri = Directory.CreateDirectory(Path.Combine(monoA, "src-tauri")).FullName;
+        File.WriteAllText(Path.Combine(monoATauri, "Cargo.toml"), "[package]\nname=\"t\"");
+        var monoATarget = Directory.CreateDirectory(Path.Combine(monoATauri, "target")).FullName;
+        File.WriteAllBytes(Path.Combine(monoATarget, "a.rlib"), new byte[1024]);
+        var monoASrc = Directory.CreateDirectory(Path.Combine(monoA, "src")).FullName;
+        var monoASourceRs = Path.Combine(monoASrc, "app.rs");
+        File.WriteAllText(monoASourceRs, "fn main() {}");
+        foreach (var f in new[] { monoAPkg, Path.Combine(monoAModules, "a.js"), Path.Combine(monoATauri, "Cargo.toml"), Path.Combine(monoATarget, "a.rlib") })
+            File.SetLastWriteTimeUtc(f, oldUtc);
+        File.SetLastWriteTimeUtc(monoASourceRs, freshUtc);
+
+        var monoB = Directory.CreateDirectory(Path.Combine(ws, "mono-marker-app")).FullName;
+        var monoBPkg = Path.Combine(monoB, "package.json");
+        File.WriteAllText(monoBPkg, "{}");
+        var monoBModules = Directory.CreateDirectory(Path.Combine(monoB, "node_modules")).FullName;
+        File.WriteAllBytes(Path.Combine(monoBModules, "b.js"), new byte[1024]);
+        var monoBRust = Directory.CreateDirectory(Path.Combine(monoB, "rust-core")).FullName;
+        File.WriteAllText(Path.Combine(monoBRust, "Cargo.toml"), "[package]\nname=\"b\"");
+        var monoBTarget = Directory.CreateDirectory(Path.Combine(monoBRust, "target")).FullName;
+        File.WriteAllBytes(Path.Combine(monoBTarget, "b.rlib"), new byte[512]);
+        var monoBSrc = Directory.CreateDirectory(Path.Combine(monoB, "src")).FullName;
+        var monoBTs = Path.Combine(monoBSrc, "index.ts");
+        File.WriteAllText(monoBTs, "export const x = 1;");
+        foreach (var f in new[] { Path.Combine(monoBModules, "b.js"), Path.Combine(monoBRust, "Cargo.toml"), Path.Combine(monoBTarget, "b.rlib"), monoBTs })
+            File.SetLastWriteTimeUtc(f, oldUtc);
+        // Edit only package.json on monoB -> real source src/index.ts is still 60d old, so monoB remains stale!
+        File.SetLastWriteTimeUtc(monoBPkg, freshUtc);
+
+        // 2. .venv pyvenv.cfg anchor check (missing cfg vs present cfg).
+        var pyNoCfg = Directory.CreateDirectory(Path.Combine(ws, "py-no-cfg")).FullName;
+        File.WriteAllText(Path.Combine(pyNoCfg, "pyproject.toml"), "[project]");
+        var venvNoCfg = Directory.CreateDirectory(Path.Combine(pyNoCfg, ".venv")).FullName;
+        File.WriteAllBytes(Path.Combine(venvNoCfg, "fake.py"), new byte[512]);
+
+        var pyWithCfg = Directory.CreateDirectory(Path.Combine(ws, "py-with-cfg")).FullName;
+        File.WriteAllText(Path.Combine(pyWithCfg, "pyproject.toml"), "[project]");
+        var venvWithCfg = Directory.CreateDirectory(Path.Combine(pyWithCfg, ".venv")).FullName;
+        var venvCfgFile = Path.Combine(venvWithCfg, "pyvenv.cfg");
+        File.WriteAllText(venvCfgFile, "home = C:\\Python\n");
+        File.WriteAllBytes(Path.Combine(venvWithCfg, "lib.py"), new byte[512]);
+
+        // 3. Rust target/release preservation fixture.
+        var rustRelProj = Directory.CreateDirectory(Path.Combine(ws, "rust-release-app")).FullName;
+        File.WriteAllText(Path.Combine(rustRelProj, "Cargo.toml"), "[package]\nname=\"rel\"");
+        var rustRelTarget = Directory.CreateDirectory(Path.Combine(rustRelProj, "target")).FullName;
+        var releaseDir = Directory.CreateDirectory(Path.Combine(rustRelTarget, "release")).FullName;
+        var debugDir = Directory.CreateDirectory(Path.Combine(rustRelTarget, "debug")).FullName;
+        var releaseExe = Path.Combine(releaseDir, "app.exe");
+        var debugObj = Path.Combine(debugDir, "dbg.obj");
+        File.WriteAllBytes(releaseExe, new byte[4096]);
+        File.WriteAllBytes(debugObj, new byte[2048]);
+        File.SetLastWriteTimeUtc(releaseExe, oldUtc);
+        File.SetLastWriteTimeUtc(debugObj, oldUtc);
+
+        // 4. Hardcoded .env and .ssh protection inside an artifact directory.
+        var envProj = Directory.CreateDirectory(Path.Combine(ws, "sensitive-proj")).FullName;
+        File.WriteAllText(Path.Combine(envProj, "package.json"), "{}");
+        var envModules = Directory.CreateDirectory(Path.Combine(envProj, "node_modules")).FullName;
+        var normalJs = Path.Combine(envModules, "ok.js");
+        var dotEnv = Path.Combine(envModules, ".env");
+        var dotEnvLocal = Path.Combine(envModules, ".env.local");
+        var dotSshDir = Directory.CreateDirectory(Path.Combine(envModules, ".ssh")).FullName;
+        var sshKey = Path.Combine(dotSshDir, "id_rsa");
+        File.WriteAllBytes(normalJs, new byte[1024]);
+        File.WriteAllText(dotEnv, "SECRET=123");
+        File.WriteAllText(dotEnvLocal, "TOKEN=456");
+        File.WriteAllText(sshKey, "PRIVATE KEY");
+
+        // Verify direct scanning of .ssh or .env fails in both BuildArtifactCleaner and DuplicateFinder.
+        var topSsh = Directory.CreateDirectory(Path.Combine(ws, ".ssh")).FullName;
+        var blockedSshArtifact = false;
+        try { BuildArtifactCleaner.Scan(topSsh, CancellationToken.None, null, env); }
+        catch (IOException) { blockedSshArtifact = true; }
+        var blockedSshDup = false;
+        try { DuplicateFinder.Scan(topSsh, 512, CancellationToken.None, null, env); }
+        catch (IOException) { blockedSshDup = true; }
+        Require(blockedSshArtifact && blockedSshDup, "Both BuildArtifactCleaner and DuplicateFinder must reject scanning .ssh root.");
+
+        var scan = BuildArtifactCleaner.Scan(ws, CancellationToken.None, null, env, keepRustRelease: true);
+
+        // Assert aggregation (monoA and monoB each collapse to 1 group).
+        var groupA = scan.Projects.Single(g => g.ProjectRoot == monoA);
+        var groupB = scan.Projects.Single(g => g.ProjectRoot == monoB);
+        Require(groupA.Artifacts.Count == 2 && groupA.TotalBytes == 2048 &&
+            groupB.Artifacts.Count == 2 && groupB.TotalBytes == 1536,
+            "Monorepo sub-artifacts must aggregate to a single BuildArtifactProjectGroup.");
+
+        // Assert anti-noise source activity.
+        Require(groupA.Artifacts.All(a => !BuildArtifactCleaner.MatchesStaleDays(a, 30, scan.CompletedAtUtc)) &&
+            groupB.Artifacts.All(a => BuildArtifactCleaner.MatchesStaleDays(a, 30, scan.CompletedAtUtc)),
+            "Recent src/app.rs keeps monoA active while editing package.json alone must not mask 60d-old src/index.ts.");
+
+        // Assert pyvenv.cfg anchor.
+        Require(!scan.Items.Any(i => i.Path == venvNoCfg) && scan.Items.Any(i => i.Path == venvWithCfg),
+            "Only .venv containing pyvenv.cfg may match.");
+        File.Delete(venvCfgFile);
+        var missingCfgPlan = false;
+        try { BuildArtifactCleaner.Prepare(scan, new[] { scan.Items.Single(i => i.Path == venvWithCfg) }); }
+        catch (IOException) { missingCfgPlan = true; }
+        Require(missingCfgPlan, "Deleting pyvenv.cfg after scan must block Prepare.");
+
+        // Assert KeepRustRelease calculations + DryRun + Execute preserving target/release.
+        var rustRelEntry = scan.Items.Single(i => i.Path == rustRelTarget);
+        Require(rustRelEntry.HasRustRelease && rustRelEntry.TotalBytesRaw == 6144 &&
+            rustRelEntry.RustReleaseBytes == 4096 && rustRelEntry.Bytes == 2048,
+            "KeepRustRelease must subtract release bytes from cleanable Bytes.");
+        var rustPlan = BuildArtifactCleaner.Prepare(scan, new[] { rustRelEntry }, keepRustRelease: true);
+        var rustDry = BuildArtifactCleaner.DryRun(rustPlan, CancellationToken.None);
+        Require(rustDry.Eligible == 1 && rustDry.EligibleBytes == 2048, "Rust DryRun must estimate only non-release bytes.");
+
+        // Assert .env / .ssh exclusion inside BuildArtifactCleaner.
+        var envEntry = scan.Items.Single(i => i.Path == envModules);
+        Require(envEntry.Bytes == 1024 && envEntry.FileCount == 1,
+            "BuildArtifactCleaner must exclude .env, .env.* and .ssh from artifact counts.");
+        var envPlan = BuildArtifactCleaner.Prepare(scan, new[] { envEntry });
+
+        // 5. Permanent .env / .ssh protection inside DuplicateFinder.
+        var dupRoot = Directory.CreateDirectory(Path.Combine(ws, "dup-sensitive")).FullName;
+        var payload = new byte[1024];
+        for (int i = 0; i < payload.Length; i++) payload[i] = 0x5A;
+        var dupA = Path.Combine(dupRoot, "a.bin");
+        var dupB = Path.Combine(dupRoot, "b.bin");
+        var subDup1 = Directory.CreateDirectory(Path.Combine(dupRoot, "sub1")).FullName;
+        var subDup2 = Directory.CreateDirectory(Path.Combine(dupRoot, "sub2")).FullName;
+        File.WriteAllBytes(dupA, payload);
+        File.WriteAllBytes(dupB, payload);
+        File.WriteAllBytes(Path.Combine(subDup1, ".env"), payload);
+        File.WriteAllBytes(Path.Combine(subDup2, ".env"), payload);
+        File.WriteAllBytes(Path.Combine(subDup1, ".env.production"), payload);
+        File.WriteAllBytes(Path.Combine(subDup2, ".env.production"), payload);
+        var dupSsh1 = Directory.CreateDirectory(Path.Combine(subDup1, ".ssh")).FullName;
+        var dupSsh2 = Directory.CreateDirectory(Path.Combine(subDup2, ".ssh")).FullName;
+        File.WriteAllBytes(Path.Combine(dupSsh1, "config"), payload);
+        File.WriteAllBytes(Path.Combine(dupSsh2, "config"), payload);
+
+        var dupScan = DuplicateFinder.Scan(dupRoot, 512, CancellationToken.None, null, env);
+        Require(dupScan.Groups.Count == 1 && dupScan.Groups.Single().Entries.Count == 2 &&
+            dupScan.SkippedProtected >= 6,
+            "DuplicateFinder must ignore .env, .env.* and .ssh files/folders.");
+
+        // 6. Execute across BuildArtifactCleaner, DuplicateFinder, and CleanupEngine + CleanupAuditLog checks.
+        var auditDir = Directory.CreateDirectory(Path.Combine(sandbox, "audit-data")).FullName;
+        var auditPath = Path.Combine(auditDir, "cleanup-audit.json");
+        var auditLog = new CleanupAuditLog(auditPath);
+
+        var rustOutcome = BuildArtifactCleaner.Execute(rustPlan, CancellationToken.None, null, auditLog);
+        Require(rustOutcome.DeletedItems == 1 && rustOutcome.PreservedRustReleaseCount == 1 &&
+            rustOutcome.DeletedBytes == 2048 && !File.Exists(debugObj) &&
+            File.Exists(releaseExe) && Directory.Exists(rustRelTarget) && rustOutcome.AuditWarning == null,
+            "Execute with KeepRustRelease must delete debug files, preserve target\\release, and log audit entry.");
+
+        var envOutcome = BuildArtifactCleaner.Execute(envPlan, CancellationToken.None, null, auditLog);
+        Require(!File.Exists(normalJs) && File.Exists(dotEnv) && File.Exists(dotEnvLocal) && File.Exists(sshKey),
+            "BuildArtifactCleaner must clean ordinary files while preserving .env, .env.* and .ssh.");
+
+        var dupPlan = DuplicateFinder.Prepare(dupScan, new[] { dupScan.Groups.Single().Entries.Single(e => e.Path == dupB) });
+        var dupOutcome = DuplicateFinder.Execute(dupPlan, CancellationToken.None, null, auditLog);
+        Require(dupOutcome.Deleted == 1 && dupOutcome.AuditWarning == null, "DuplicateFinder must write audit log.");
+
+        var cleanupDir = Directory.CreateDirectory(Path.Combine(sandbox, "cleanup-audit-src")).FullName;
+        var staleCleanup = OldFile(cleanupDir, "old.tmp", 512);
+        var cleanEngine = new CleanupEngine(new DiskScanner(), Path.GetPathRoot(root),
+            new[] { new CleanupSource("tmp", "Tmp", cleanupDir) }, false, auditLog: auditLog);
+        var cPlan = cleanEngine.Prepare(new[] { "tmp" }, CancellationToken.None);
+        var cOutcome = cleanEngine.Execute(cPlan, CancellationToken.None, null, cPlan.Files);
+        Require(cOutcome.Deleted == 1 && !File.Exists(staleCleanup) && cOutcome.AuditWarning == null,
+            "CleanupEngine must write audit log.");
+
+        string readWarn;
+        var entries = auditLog.TryRead(out readWarn);
+        Require(readWarn == null && entries.Count == 4 &&
+            entries[0].Module == "常规安全清理" && entries[1].Module == "重复文件去重" &&
+            entries[2].Module == "构建产物安全清理" &&
+            Directory.GetFiles(auditDir, "*.tmp").Length == 0,
+            "CleanupAuditLog must preserve reverse chronological entries cleanly without leftover .tmp files.");
+
+        // 200-entry retention cap & clear.
+        var capLog = new CleanupAuditLog(Path.Combine(auditDir, "cap-audit.json"));
+        var baseTime = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        for (int i = 0; i < 215; i++)
+        {
+            Require(capLog.TryAppend(new CleanupAuditEntry
+            {
+                Id = i.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                TimestampUtc = baseTime.AddMinutes(i).ToString("o"),
+                Module = "测试",
+                Target = "T" + i,
+                DeletedCount = 1,
+                FreedBytes = 100
+            }) == null, "Cap test append must succeed.");
+        }
+        var capped = capLog.TryRead(out readWarn);
+        Require(readWarn == null && capped.Count == CleanupAuditLog.MaxEntries && capped[0].Target == "T214" &&
+            capped[199].Target == "T15",
+            "CleanupAuditLog must retain strictly the newest 200 entries.");
+        Require(capLog.TryClear() == null && capLog.TryRead(out readWarn).Count == 0 && readWarn == null,
+            "TryClear must reset audit log cleanly.");
+
+        // Non-blocking failure when audit path cannot be written (path is an existing directory).
+        var brokenAuditDir = Directory.CreateDirectory(Path.Combine(sandbox, "audit-blocked-dir")).FullName;
+        var brokenLog = new CleanupAuditLog(brokenAuditDir);
+        var resilientFile = OldFile(cleanupDir, "still-clean.tmp", 256);
+        var resilientEngine = new CleanupEngine(new DiskScanner(), Path.GetPathRoot(root),
+            new[] { new CleanupSource("tmp", "Tmp", cleanupDir) }, false, auditLog: brokenLog);
+        var rPlan = resilientEngine.Prepare(new[] { "tmp" }, CancellationToken.None);
+        var rOutcome = resilientEngine.Execute(rPlan, CancellationToken.None, null, rPlan.Files);
+        Require(rOutcome.Deleted == 1 && !File.Exists(resilientFile) && !String.IsNullOrEmpty(rOutcome.AuditWarning),
+            "Audit write failure must warn non-blockingly without halting or failing primary cleanup.");
+
+        Console.WriteLine("PASS: project grouping, source activity, pyvenv.cfg anchor, Rust target\\release preservation, .env/.ssh block, and atomic CleanupAuditLog.");
     }
 
     private static void DuplicateFinderChecks(string root)

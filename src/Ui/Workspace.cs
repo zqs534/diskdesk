@@ -45,11 +45,12 @@ namespace DiskDesk
 
         private readonly UiComponents ui;
         private readonly Func<DirectoryProtection> migrationProtection;
+        private readonly CleanupAuditLog auditLog;
 
         public Workspace(Window window, string snapshots, DiskScanner scanner, Func<string, CleanupEngine> cleanupForDrive = null,
             Func<CancellationToken, IReadOnlyList<InstalledApp>> readWin32Apps = null, Win32Migration win32Migration = null,
             Func<string, CancellationToken, Action<string>, SpaceDiagnosticsReport> inspectSpace = null,
-            DevCacheMigration devCacheMigration = null, IDiskHealthProvider diskHealthProvider = null)
+            DevCacheMigration devCacheMigration = null, IDiskHealthProvider diskHealthProvider = null, CleanupAuditLog auditLog = null)
         {
             this.window = window;
             ui = new UiComponents(window);
@@ -60,8 +61,9 @@ namespace DiskDesk
             var snapshotDir = System.IO.Path.GetDirectoryName(snapshots);
             this.win32Migration = win32Migration ?? new Win32Migration(System.IO.Path.Combine(snapshotDir, "win32-migrations"), localApps);
             this.devCacheMigration = devCacheMigration ?? new DevCacheMigration(System.IO.Path.Combine(snapshotDir, "dev-cache-migrations"));
+            this.auditLog = auditLog ?? new CleanupAuditLog(System.IO.Path.Combine(snapshotDir, "cleanup-audit.json"));
             migrationProtection = () => DirectoryProtection.Read(this.win32Migration, this.devCacheMigration, snapshotDir);
-            this.cleanupForDrive = cleanupForDrive ?? (root => CleanupEngine.ForDrive(scanner, root, migrationProtection));
+            this.cleanupForDrive = cleanupForDrive ?? (root => CleanupEngine.ForDrive(scanner, root, migrationProtection, this.auditLog));
             cleanupEngine = this.cleanupForDrive(scanDrive);
             this.diskHealthProvider = diskHealthProvider ?? new WmiDiskHealthProvider();
             store = new SnapshotStore(snapshots);
@@ -143,6 +145,7 @@ namespace DiskDesk
             page = target;
             if (resultTab != null) tab = resultTab;
             if (target == "环境快照" && activeSnapshot == null) LoadLatest();
+            if (target == "清理审计") LoadCleanupAudit(render: false);
             viewport.ScrollToTop();
             Render();
             StartDiagnosticsIfNeeded();
@@ -164,6 +167,7 @@ namespace DiskDesk
             Nav("软件迁移", "\uE8AB", () => Show("软件迁移"), page == "软件迁移");
             Nav("重复文件", "\uE8C8", () => Show("重复文件"), page == "重复文件");
             Nav("构建产物", "\uE74C", () => Show("构建产物"), page == "构建产物");
+            Nav("清理审计", "\uE81C", () => Show("清理审计"), page == "清理审计");
             Nav("磁盘健康", "\uE95E", () => Show("磁盘健康"), page == "磁盘健康");
             Nav("磁盘分区", "\uEDA2", () => Show("磁盘分区"), page == "磁盘分区");
 
@@ -175,6 +179,7 @@ namespace DiskDesk
             else if (page == "软件迁移") Migration();
             else if (page == "重复文件") DuplicateFinderView();
             else if (page == "构建产物") BuildArtifactsView();
+            else if (page == "清理审计") CleanupAuditView();
             else if (page == "磁盘健康") DiskHealth();
             else Partitions();
         }

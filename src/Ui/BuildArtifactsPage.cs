@@ -14,6 +14,8 @@ namespace DiskDesk
         private string artifactRoot = "";
         private int artifactMinStaleDays = 30;
         private string artifactCategoryFilter = BuildArtifactCleaner.AllCategories;
+        private bool artifactGroupView = true;
+        private bool artifactKeepRustRelease = true;
         private BuildArtifactScanResult artifactScan;
         private BuildArtifactDryRunResult artifactDryRun;
         private BuildArtifactDeleteOutcome artifactOutcome;
@@ -50,10 +52,10 @@ namespace DiskDesk
         {
             artifactProgressView = null;
             Heading("构建产物",
-                "按项目特征文件精确识别开发构建与依赖产物（node_modules、dist、.next、.nuxt、target、bin、obj、build、.gradle、.venv、venv、__pycache__）。严禁触碰 .git 目录与重解析点/联接点，严格遵循 Fail-Closed 迁移保护。");
+                "按项目特征文件精确识别开发构建与依赖产物（node_modules、dist、.next、.nuxt、target、bin、obj、build、.gradle、.venv、venv、__pycache__）。永久跳过 .git、.env 与 .ssh，禁止穿透联接点，严格遵循 Fail-Closed 迁移保护。");
 
             var setup = new StackPanel();
-            setup.Children.Add(ui.Text("选择开发工作区与陈旧筛选条件（扫描阶段 100% 只读）", 17, ui.Ink, true));
+            setup.Children.Add(ui.Text("选择开发工作区与安全清理选项（扫描阶段 100% 只读）", 17, ui.Ink, true));
             var field = PathField(setup, "工作区根目录（如代码仓库合集目录）", artifactRoot,
                 "请选择要查找开发构建产物的工作区文件夹", editable: NativeIdle);
 
@@ -80,7 +82,7 @@ namespace DiskDesk
                 SelectedItem = ArtifactStaleChoices.FirstOrDefault(c => c.Days == artifactMinStaleDays) ?? ArtifactStaleChoices[2],
                 IsEnabled = NativeIdle,
                 MinHeight = 36,
-                MinWidth = 210
+                MinWidth = 220
             };
             AutomationProperties.SetName(staleCombo, "项目陈旧天数筛选");
             staleCombo.SelectionChanged += (sender, args) =>
@@ -94,9 +96,21 @@ namespace DiskDesk
                 artifactDryRun = null;
                 Render();
             };
-            var staleWrap = ui.WithLabel("陈旧项目筛选（依据项目根目录、特征文件、.git 及产物时间）", staleCombo);
+            var staleWrap = ui.WithLabel("陈旧项目筛选（依据真实源码扩展名与 .git 活跃度）", staleCombo);
             staleWrap.Margin = new Thickness(0, 10, 0, 0);
             setup.Children.Add(staleWrap);
+
+            var keepReleaseBox = new CheckBox
+            {
+                Content = "保留 Rust target/release 产物（仅清理 debug、incremental 等调试构建目录并按此扣减预估体积）",
+                IsChecked = artifactKeepRustRelease,
+                IsEnabled = NativeIdle,
+                Margin = new Thickness(0, 10, 0, 0)
+            };
+            AutomationProperties.SetName(keepReleaseBox, "保留 Rust target/release 产物");
+            keepReleaseBox.Checked += (sender, args) => OnKeepRustReleaseToggled(true);
+            keepReleaseBox.Unchecked += (sender, args) => OnKeepRustReleaseToggled(false);
+            setup.Children.Add(keepReleaseBox);
 
             var startBtn = ui.Button("扫描构建产物", StartArtifactScan, primary: true,
                 available: NativeIdle && !String.IsNullOrWhiteSpace(artifactRoot));
@@ -140,6 +154,24 @@ namespace DiskDesk
             if (artifactScan != null) results.Children.Add(BuildArtifactResultsCard(artifactScan, preview));
         }
 
+        private void OnKeepRustReleaseToggled(bool nextValue)
+        {
+            if (artifactKeepRustRelease == nextValue) return;
+            artifactKeepRustRelease = nextValue;
+            if (artifactScan != null)
+            {
+                artifactScan.ApplyKeepRustRelease(nextValue);
+                ClearHiddenArtifactSelections();
+            }
+            if (artifactDryRun != null)
+            {
+                artifactDryRun = null;
+                artifactStatusDanger = false;
+                artifactStatus = "Rust release 保留设置已更改，请重新预演以核对预计释放空间。";
+            }
+            Render();
+        }
+
         private List<BuildArtifactEntry> StaleFilteredArtifacts()
         {
             if (artifactScan == null) return new List<BuildArtifactEntry>();
@@ -149,7 +181,7 @@ namespace DiskDesk
                 .ToList();
         }
 
-        private List<BuildArtifactEntry> VisibleFilteredArtifacts()
+        private List<BuildArtifactEntry> FilteredFlatArtifacts()
         {
             var staleMatches = StaleFilteredArtifacts();
             if (String.Equals(artifactCategoryFilter, BuildArtifactCleaner.AllCategories, StringComparison.Ordinal))
@@ -159,10 +191,26 @@ namespace DiskDesk
                 .ToList();
         }
 
+        private List<BuildArtifactProjectGroup> FilteredProjectGroups()
+        {
+            return BuildArtifactCleaner.GroupByProject(FilteredFlatArtifacts());
+        }
+
+        private HashSet<BuildArtifactEntry> CurrentVisibleArtifactSet()
+        {
+            if (artifactScan == null) return new HashSet<BuildArtifactEntry>();
+            if (artifactGroupView)
+            {
+                var groups = FilteredProjectGroups();
+                return new HashSet<BuildArtifactEntry>(groups.Take(artifactVisibleCount).SelectMany(g => g.Artifacts));
+            }
+            return new HashSet<BuildArtifactEntry>(FilteredFlatArtifacts().Take(artifactVisibleCount));
+        }
+
         private void ClearHiddenArtifactSelections()
         {
             if (artifactScan == null) return;
-            var allowed = new HashSet<BuildArtifactEntry>(VisibleFilteredArtifacts());
+            var allowed = CurrentVisibleArtifactSet();
             foreach (var item in artifactScan.Items)
             {
                 if (!allowed.Contains(item)) item.Selected = false;
@@ -185,29 +233,59 @@ namespace DiskDesk
         {
             var panel = new StackPanel();
             panel.Children.Add(ui.Text("可清理开发构建产物（按占用体积降序）", 17, ui.Ink, true));
-            ui.LabelIn(panel, "工作区 " + scan.Root + "  ·  共检出 " + scan.Items.Count.ToString("N0") +
-                " 项产物（合计 " + Units.Size(scan.TotalBytes) + "）  ·  已扫描目录 " + scan.ScannedDirectories.ToString("N0") + " 个",
+            ui.LabelIn(panel, "工作区 " + scan.Root + "  ·  共检出 " + scan.Projects.Count + " 个项目 / " +
+                scan.Items.Count.ToString("N0") + " 项产物（可清理合计 " + Units.Size(scan.TotalBytes) + "）  ·  扫描目录 " +
+                scan.ScannedDirectories.ToString("N0") + " 个",
                 13, ui.Ink, new Thickness(0, 5, 0, 0));
             ui.LabelIn(panel, "已安全跳过重解析点/云占位 " + scan.SkippedLinksOrCloud.ToString("N0") +
-                " 处 · 跳过 .git/受保护目录 " + scan.SkippedProtected.ToString("N0") +
+                " 处 · 跳过 .git/.env/.ssh 及受保护目录 " + scan.SkippedProtected.ToString("N0") +
                 " 处 · 无法读取 " + scan.SkippedErrors.ToString("N0") + " 处。",
                 12, ui.Muted, new Thickness(0, 4, 0, 0));
 
             if (scan.Items.Count == 0)
             {
-                ui.LabelIn(panel, "当前工作区内未检出带合法项目特征文件的构建或依赖产物。", 14, ui.Muted, new Thickness(0, 12, 0, 0));
+                ui.LabelIn(panel, "当前工作区内未检出带合法项目特征文件及锚点校验的构建或依赖产物。", 14, ui.Muted, new Thickness(0, 12, 0, 0));
                 return ui.Card(panel);
             }
 
             var staleList = StaleFilteredArtifacts();
             if (staleList.Count == 0)
             {
-                ui.LabelIn(panel, "按当前陈旧天数条件筛选后没有命中项目；可切换上方“项目陈旧天数筛选”查看全部项目。",
+                ui.LabelIn(panel, "按当前陈旧天数条件筛选后没有命中项目；可切换上方“陈旧项目筛选”查看全部项目。",
                     14, ui.Muted, new Thickness(0, 12, 0, 0));
                 return ui.Card(panel);
             }
 
-            var pillsRow = new WrapPanel { Margin = new Thickness(0, 10, 0, 2) };
+            var viewSwitchRow = new WrapPanel { Margin = new Thickness(0, 10, 0, 2) };
+            var groupedBtn = ui.Button("项目聚合视图", () =>
+            {
+                if (artifactGroupView) return;
+                artifactGroupView = true;
+                artifactVisibleCount = 50;
+                ClearHiddenArtifactSelections();
+                artifactDryRun = null;
+                Render();
+            }, primary: artifactGroupView, available: NativeIdle);
+            groupedBtn.Padding = new Thickness(12, 5, 12, 5);
+            groupedBtn.MinHeight = 32;
+            groupedBtn.Margin = new Thickness(0, 0, 8, 6);
+            var flatBtn = ui.Button("按体积列表", () =>
+            {
+                if (!artifactGroupView) return;
+                artifactGroupView = false;
+                artifactVisibleCount = 50;
+                ClearHiddenArtifactSelections();
+                artifactDryRun = null;
+                Render();
+            }, primary: !artifactGroupView, available: NativeIdle);
+            flatBtn.Padding = new Thickness(12, 5, 12, 5);
+            flatBtn.MinHeight = 32;
+            flatBtn.Margin = new Thickness(0, 0, 8, 6);
+            viewSwitchRow.Children.Add(groupedBtn);
+            viewSwitchRow.Children.Add(flatBtn);
+            panel.Children.Add(viewSwitchRow);
+
+            var pillsRow = new WrapPanel { Margin = new Thickness(0, 4, 0, 2) };
             var allSelected = String.Equals(artifactCategoryFilter, BuildArtifactCleaner.AllCategories, StringComparison.Ordinal);
             var allPillBtn = ui.Button("全部 (" + staleList.Count + " · " + Units.Size(staleList.Sum(x => x.Bytes)) + ")", () =>
             {
@@ -247,9 +325,13 @@ namespace DiskDesk
             }
             panel.Children.Add(pillsRow);
 
-            var filtered = VisibleFilteredArtifacts();
-            int shownCount = Math.Min(artifactVisibleCount, filtered.Count);
-            var visibleSlice = filtered.Take(shownCount).ToList();
+            var filteredFlat = FilteredFlatArtifacts();
+            var filteredGroups = FilteredProjectGroups();
+            int totalUnits = artifactGroupView ? filteredGroups.Count : filteredFlat.Count;
+            int shownCount = Math.Min(artifactVisibleCount, totalUnits);
+            var visibleArtifacts = artifactGroupView
+                ? filteredGroups.Take(shownCount).SelectMany(g => g.Artifacts).ToList()
+                : filteredFlat.Take(shownCount).ToList();
 
             var selectedSummary = ui.Text("", 13, ui.BlueInk, true);
             selectedSummary.Margin = new Thickness(0, 6, 0, 0);
@@ -258,15 +340,15 @@ namespace DiskDesk
             var dryRunBtn = ui.Button("仅预演 (DryRun)", RunArtifactDryRun, available: false);
             var deleteBtn = ui.Button("确认删除所选产物", ExecuteArtifactCleanup, "DangerAction", available: false);
             var toolbar = ui.Actions();
-            toolbar.Children.Add(ui.Button("全选可见项 (" + shownCount + ")", () =>
+            toolbar.Children.Add(ui.Button("全选可见项 (" + visibleArtifacts.Count + ")", () =>
             {
-                var visibleSet = new HashSet<BuildArtifactEntry>(visibleSlice);
+                var visibleSet = new HashSet<BuildArtifactEntry>(visibleArtifacts);
                 foreach (var item in scan.Items)
                     item.Selected = visibleSet.Contains(item);
                 InvalidateArtifactPreview(preview);
                 artifactOutcome = null;
                 Render();
-            }, available: NativeIdle && shownCount > 0));
+            }, available: NativeIdle && visibleArtifacts.Count > 0));
             toolbar.Children.Add(ui.Button("清空勾选", () =>
             {
                 foreach (var item in scan.Items)
@@ -283,27 +365,42 @@ namespace DiskDesk
                 if (artifactDryRun != null && !artifactDryRun.MatchesSelection(scan))
                     InvalidateArtifactPreview(preview);
                 var selectedItems = scan.Items.Where(item => item.Selected).ToList();
-                long selectedBytes = selectedItems.Sum(item => item.Bytes);
-                selectedSummary.Text = "当前筛选命中 " + filtered.Count + " 项（已展示前 " + shownCount + " 项） · 已勾选 " +
-                    selectedItems.Count + " 项 · 预计释放 " + Units.Size(selectedBytes);
+                long selectedBytes = selectedItems.Sum(item => item.EffectiveBytes(artifactKeepRustRelease));
+                selectedSummary.Text = (artifactGroupView
+                    ? "项目视图命中 " + filteredGroups.Count + " 个项目（已展示前 " + shownCount + " 个项目 / " + visibleArtifacts.Count + " 项产物）"
+                    : "列表视图命中 " + filteredFlat.Count + " 项（已展示前 " + shownCount + " 项）") +
+                    " · 已勾选 " + selectedItems.Count + " 项 · 预计释放 " + Units.Size(selectedBytes);
                 bool ready = NativeIdle && selectedItems.Count > 0;
                 dryRunBtn.IsEnabled = ready;
                 deleteBtn.IsEnabled = ready;
             };
 
             var refUtc = scan.CompletedAtUtc == default(DateTime) ? DateTime.UtcNow : scan.CompletedAtUtc;
-            for (int i = 0; i < visibleSlice.Count; i++)
+            if (artifactGroupView)
             {
-                panel.Children.Add(BuildArtifactRow(visibleSlice[i], refUtc, refreshSummary));
+                var groupSlice = filteredGroups.Take(shownCount).ToList();
+                for (int i = 0; i < groupSlice.Count; i++)
+                {
+                    panel.Children.Add(BuildArtifactProjectCard(groupSlice[i], refUtc, preview, refreshSummary));
+                }
             }
-            if (filtered.Count > shownCount)
+            else
             {
-                int remaining = filtered.Count - shownCount;
+                for (int i = 0; i < visibleArtifacts.Count; i++)
+                {
+                    panel.Children.Add(BuildArtifactRow(visibleArtifacts[i], refUtc, refreshSummary));
+                }
+            }
+
+            if (totalUnits > shownCount)
+            {
+                int remaining = totalUnits - shownCount;
                 int batch = Math.Min(50, remaining);
-                ui.LabelIn(panel, "当前已展示占用最大的前 " + shownCount + " 项（共 " + filtered.Count + " 项，剩余 " + remaining + " 项未展开；“全选可见项”仅勾选上方已展示条目）。",
+                ui.LabelIn(panel, "当前已展示前 " + shownCount + " " + (artifactGroupView ? "个项目" : "项") +
+                    "（共 " + totalUnits + "，剩余 " + remaining + " 未展开；“全选可见项”仅勾选上方已展示条目）。",
                     12, ui.Muted, new Thickness(0, 10, 0, 4));
                 var moreActions = ui.Actions();
-                moreActions.Children.Add(ui.Button("显示更多 +" + batch + " 项", () =>
+                moreActions.Children.Add(ui.Button("显示更多 +" + batch + (artifactGroupView ? " 个项目" : " 项"), () =>
                 {
                     artifactVisibleCount += 50;
                     Render();
@@ -315,25 +412,84 @@ namespace DiskDesk
             return ui.Card(panel);
         }
 
-        private Border BuildArtifactRow(BuildArtifactEntry entry, DateTime refUtc, Action onSelectionChanged)
+        private Border BuildArtifactProjectCard(BuildArtifactProjectGroup group, DateTime refUtc, Border preview, Action onSelectionChanged)
         {
             var box = new Border
             {
                 Background = ui.Brush("NavigationSurface"),
                 BorderBrush = ui.Line,
                 BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(13, 10, 13, 10),
+                Margin = new Thickness(0, 10, 0, 0)
+            };
+            var stack = new StackPanel();
+
+            var header = new DockPanel();
+            var right = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+            right.Children.Add(ui.Text(group.TotalSize + " · " + group.Artifacts.Count + " 项产物", 13, ui.BlueInk, true));
+            bool allPicked = group.Artifacts.All(a => a.Selected);
+            var groupSelectBtn = ui.Button(allPicked ? "取消本项目" : "全选本项目", () =>
+            {
+                bool targetState = !allPicked;
+                foreach (var a in group.Artifacts) a.Selected = targetState;
+                InvalidateArtifactPreview(preview);
+                artifactOutcome = null;
+                Render();
+            }, available: NativeIdle);
+            groupSelectBtn.Padding = new Thickness(9, 3, 9, 3);
+            groupSelectBtn.MinHeight = 26;
+            groupSelectBtn.Margin = new Thickness(8, 0, 0, 0);
+            right.Children.Add(groupSelectBtn);
+
+            var openBtn = ui.Button("打开项目", () => OpenFolderPath(group.ProjectRoot));
+            openBtn.Padding = new Thickness(9, 3, 9, 3);
+            openBtn.MinHeight = 26;
+            openBtn.Margin = new Thickness(6, 0, 0, 0);
+            right.Children.Add(openBtn);
+
+            DockPanel.SetDock(right, Dock.Right);
+            header.Children.Add(right);
+
+            var titleStack = new StackPanel();
+            titleStack.Children.Add(ui.Text(group.ProjectName, 14, ui.Ink, true));
+            int staleDays = BuildArtifactCleaner.StaleDays(group.Artifacts[0], refUtc);
+            ui.LabelIn(titleStack, "最近源码/Git 活跃：" + group.LastActiveText + "（约 " + staleDays + " 天前） · " + group.ProjectRoot,
+                11, ui.Muted, new Thickness(0, 2, 0, 0));
+            header.Children.Add(titleStack);
+            stack.Children.Add(header);
+
+            foreach (var entry in group.Artifacts)
+            {
+                stack.Children.Add(BuildArtifactRow(entry, refUtc, onSelectionChanged, insideProjectCard: true));
+            }
+
+            box.Child = stack;
+            return box;
+        }
+
+        private Border BuildArtifactRow(BuildArtifactEntry entry, DateTime refUtc, Action onSelectionChanged, bool insideProjectCard = false)
+        {
+            var box = new Border
+            {
+                Background = insideProjectCard ? ui.White : ui.Brush("NavigationSurface"),
+                BorderBrush = ui.Line,
+                BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(12, 9, 12, 9),
-                Margin = new Thickness(0, 8, 0, 0)
+                Padding = new Thickness(11, 8, 11, 8),
+                Margin = new Thickness(0, insideProjectCard ? 6 : 8, 0, 0)
             };
             var row = new DockPanel();
             var right = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
             right.Children.Add(ui.Text(entry.Size + " · " + entry.FileCount.ToString("N0") + " 文件", 13, ui.BlueInk, true));
-            var openBtn = ui.Button("打开项目", () => OpenFolderPath(entry.ProjectDir));
-            openBtn.Padding = new Thickness(9, 3, 9, 3);
-            openBtn.MinHeight = 26;
-            openBtn.Margin = new Thickness(10, 0, 0, 0);
-            right.Children.Add(openBtn);
+            if (!insideProjectCard)
+            {
+                var openBtn = ui.Button("打开项目", () => OpenFolderPath(entry.ProjectRoot ?? entry.ProjectDir));
+                openBtn.Padding = new Thickness(9, 3, 9, 3);
+                openBtn.MinHeight = 26;
+                openBtn.Margin = new Thickness(10, 0, 0, 0);
+                right.Children.Add(openBtn);
+            }
             DockPanel.SetDock(right, Dock.Right);
             row.Children.Add(right);
 
@@ -365,14 +521,23 @@ namespace DiskDesk
             pill.Margin = new Thickness(0, 0, 8, 0);
             pill.VerticalAlignment = VerticalAlignment.Center;
             topLine.Children.Add(pill);
-            var title = ui.Text(item.Title, 13, ui.Ink, true);
+            var titleText = insideProjectCard ? (item.RelativeArtifactPath ?? item.Name) : item.Title;
+            var title = ui.Text(titleText, 13, ui.Ink, true);
             title.VerticalAlignment = VerticalAlignment.Center;
             topLine.Children.Add(title);
+            if (artifactKeepRustRelease && item.HasRustRelease)
+            {
+                var relPill = ui.Pill("保留 release (" + item.RustReleaseSize + ")", "BadgeSuccess");
+                relPill.Margin = new Thickness(8, 0, 0, 0);
+                relPill.VerticalAlignment = VerticalAlignment.Center;
+                topLine.Children.Add(relPill);
+            }
             info.Children.Add(topLine);
 
             int staleDays = BuildArtifactCleaner.StaleDays(item, refUtc);
-            ui.LabelIn(info, "特征：" + item.MarkerFile + "  ·  最近活跃：" + item.LastActiveText +
-                "（约 " + staleDays + " 天前）", 12, ui.Muted, new Thickness(0, 4, 0, 0));
+            ui.LabelIn(info, "特征：" + item.MarkerFile +
+                (insideProjectCard ? "" : "  ·  最近活跃：" + item.LastActiveText + "（约 " + staleDays + " 天前）"),
+                12, ui.Muted, new Thickness(0, 4, 0, 0));
             ui.LabelIn(info, item.Path, 11, ui.Muted, new Thickness(0, 2, 0, 0));
             row.Children.Add(info);
 
@@ -389,7 +554,7 @@ namespace DiskDesk
                 14, ui.Ink, new Thickness(0, 8, 0, 0), true);
             if (dry.Details.Count > 0)
             {
-                ui.LabelIn(body, "以下产物未通过复核，实际执行时会跳过：", 12, ui.Muted, new Thickness(0, 6, 0, 4));
+                ui.LabelIn(body, "说明或跳过明细：", 12, ui.Muted, new Thickness(0, 6, 0, 4));
                 body.Children.Add(ui.List(dry.Details, 140));
             }
             return ui.Card(body);
@@ -404,8 +569,11 @@ namespace DiskDesk
                 " 个文件 / " + outcome.DeletedDirectories.ToString("N0") + " 个子目录，释放逻辑空间 " +
                 Units.Size(outcome.DeletedBytes) + "）· 跳过产物项 " + outcome.SkippedItems +
                 " 项 / 跳过受保护或被占用文件 " + outcome.SkippedFiles + " 个" +
+                (outcome.PreservedRustReleaseCount > 0 ? " · 已保留 Rust release " + outcome.PreservedRustReleaseCount + " 处" : "") +
                 (outcome.NotProcessed > 0 ? " · 未处理 " + outcome.NotProcessed + " 项" : ""),
                 14, ui.Ink, new Thickness(0, 8, 0, 0), true);
+            if (!String.IsNullOrEmpty(outcome.AuditWarning))
+                ui.LabelIn(body, outcome.AuditWarning, 12, ui.Brush("BadgeWarningText"), new Thickness(0, 6, 0, 0), true);
             if (outcome.FreeBefore.HasValue && outcome.FreeAfter.HasValue)
             {
                 long delta = outcome.FreeAfter.Value - outcome.FreeBefore.Value;
@@ -424,6 +592,7 @@ namespace DiskDesk
         {
             if (!NativeIdle || String.IsNullOrWhiteSpace(artifactRoot)) return;
             var target = artifactRoot;
+            bool keepRelease = artifactKeepRustRelease;
             var operation = new CancellationTokenSource();
             artifactOperation = operation;
             artifactScan = null;
@@ -432,7 +601,7 @@ namespace DiskDesk
             artifactVisibleCount = 50;
             artifactCategoryFilter = BuildArtifactCleaner.AllCategories;
             artifactStatusDanger = false;
-            artifactStatus = "正在核验目录安全性并扫描构建产物…";
+            artifactStatus = "正在核验目录安全性并向上溯源扫描构建产物…";
             Render();
 
             var progress = new Progress<string>(line =>
@@ -451,13 +620,15 @@ namespace DiskDesk
             try
             {
                 var scanned = await Task.Run(() =>
-                    BuildArtifactCleaner.Scan(target, operation.Token, ((IProgress<string>)progress).Report, protection: migrationProtection),
+                    BuildArtifactCleaner.Scan(target, operation.Token, ((IProgress<string>)progress).Report,
+                        protection: migrationProtection, keepRustRelease: keepRelease),
                     operation.Token);
                 operation.Token.ThrowIfCancellationRequested();
                 if (artifactOperation != operation) return;
                 artifactScan = scanned;
                 artifactStatusDanger = false;
-                artifactStatus = "扫描完成 · 共检出 " + scanned.Items.Count + " 项构建产物（合计 " + Units.Size(scanned.TotalBytes) + "）。";
+                artifactStatus = "扫描完成 · 共检出 " + scanned.Projects.Count + " 个项目 / " + scanned.Items.Count +
+                    " 项构建产物（可清理合计 " + Units.Size(scanned.TotalBytes) + "）。";
             }
             catch (OperationCanceledException)
             {
@@ -490,7 +661,7 @@ namespace DiskDesk
             try
             {
                 var selected = artifactScan.Items.Where(item => item.Selected).ToList();
-                plan = BuildArtifactCleaner.Prepare(artifactScan, selected);
+                plan = BuildArtifactCleaner.Prepare(artifactScan, selected, artifactKeepRustRelease);
             }
             catch (Exception error)
             {
@@ -545,7 +716,7 @@ namespace DiskDesk
             try
             {
                 var selected = artifactScan.Items.Where(item => item.Selected).ToList();
-                plan = BuildArtifactCleaner.Prepare(artifactScan, selected);
+                plan = BuildArtifactCleaner.Prepare(artifactScan, selected, artifactKeepRustRelease);
             }
             catch (Exception error)
             {
@@ -558,7 +729,8 @@ namespace DiskDesk
             var summary = "工作区目录：" + artifactScan.Root +
                 "\n即将清理：" + plan.Items.Count + " 项开发构建/依赖产物" +
                 "\n预计释放：" + Units.Size(plan.Bytes) +
-                "\n\n安全约束：项目源码文件与 .git 目录不会被触碰；内部重解析点/联接点（如 npm/pnpm link）与多硬链接文件将自动跳过；删除前将再次核对迁移保护记录。";
+                (plan.KeepRustRelease ? "\nRust 保护：已开启保留 target\\release 发布产物" : "") +
+                "\n\n安全约束：项目源码、.git、.env 与 .ssh 目录及文件不会被触碰；内部重解析点/联接点（如 npm/pnpm link）与多硬链接文件将自动跳过；每清理一项前都会再次核对迁移保护记录。";
             if (!ui.ConfirmCommand("确认删除所选构建产物", "将永久移除所选产物目录（不经过回收站），后续可通过包管理器或重新编译恢复。", summary, "确认安全删除"))
                 return;
 
@@ -586,7 +758,8 @@ namespace DiskDesk
 
             try
             {
-                var outcome = await Task.Run(() => BuildArtifactCleaner.Execute(plan, operation.Token, ((IProgress<string>)progress).Report));
+                var outcome = await Task.Run(() =>
+                    BuildArtifactCleaner.Execute(plan, operation.Token, ((IProgress<string>)progress).Report, auditLog));
                 if (artifactOperation != operation) return;
                 artifactOutcome = outcome;
                 RemoveDeletedArtifactsFromScan(outcome);
@@ -594,6 +767,7 @@ namespace DiskDesk
                 artifactStatus = outcome.Cancelled
                     ? "已停止清理：已删除 " + outcome.DeletedItems + " 项产物（" + outcome.DeletedFiles + " 个文件），未处理 " + outcome.NotProcessed + " 项。"
                     : "构建产物清理完成：已清理 " + outcome.DeletedItems + " 项（" + outcome.DeletedFiles + " 个文件），释放 " + Units.Size(outcome.DeletedBytes) + "。";
+                if (page == "清理审计") LoadCleanupAudit(render: false);
             }
             catch (OperationCanceledException)
             {
@@ -625,7 +799,20 @@ namespace DiskDesk
             if (artifactScan == null) return;
             var removed = new HashSet<string>(outcome != null ? (IEnumerable<string>)outcome.DeletedItemPaths : new string[0],
                 StringComparer.OrdinalIgnoreCase);
+            var preserved = new HashSet<string>(outcome != null ? (IEnumerable<string>)outcome.PreservedItemPaths : new string[0],
+                StringComparer.OrdinalIgnoreCase);
             artifactScan.Items.RemoveAll(item => removed.Contains(item.Path) || !System.IO.Directory.Exists(item.Path));
+            foreach (var item in artifactScan.Items)
+            {
+                if (preserved.Contains(item.Path))
+                {
+                    item.TotalBytesRaw = item.RustReleaseBytes;
+                    item.TotalFileCountRaw = item.RustReleaseFileCount;
+                    item.ApplyKeepRustRelease(artifactKeepRustRelease);
+                    item.Selected = false;
+                }
+            }
+            artifactScan.ApplyKeepRustRelease(artifactKeepRustRelease);
         }
     }
 }

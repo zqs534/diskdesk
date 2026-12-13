@@ -155,6 +155,7 @@ namespace DiskDesk
         public int NotProcessed;
         public bool Cancelled;
         public long DeletedBytes;
+        public string AuditWarning;
         public readonly List<string> Details = new List<string>();
     }
 
@@ -247,6 +248,11 @@ namespace DiskDesk
 
                 VisitDirectory(folder, result, token, (entry, entryPath) =>
                 {
+                    if (IsHardcodedSensitiveName(entry.Name))
+                    {
+                        result.SkippedProtected++;
+                        return;
+                    }
                     if (entry.IsDirectory)
                     {
                         if (guarded.Contains(entryPath) || ProtectedReason(entryPath, activeEnv) != null)
@@ -465,8 +471,8 @@ namespace DiskDesk
             {
                 if (!knownEntries.Contains(item))
                     throw new InvalidOperationException("所选文件不属于当前查重扫描结果，请重新扫描。");
-                if (guarded.Contains(item.Path))
-                    throw new IOException("所选文件位于受保护的迁移或回滚目录，禁止删除：" + item.Path);
+                if (guarded.Contains(item.Path) || SensitiveSegmentReason(item.Path) != null)
+                    throw new IOException("所选文件位于受保护的迁移或安全禁区目录，禁止删除：" + item.Path);
                 if (!item.CanDelete)
                     throw new InvalidOperationException("所选文件存在多处硬链接，禁止删除：" + item.Path);
                 if (!selectedSet.Add(item))
@@ -495,7 +501,7 @@ namespace DiskDesk
             return new DuplicateDryRunResult(plan, eligible, bytes, details);
         }
 
-        public static DuplicateDeleteOutcome Execute(DuplicatePlan plan, CancellationToken token, Action<string> progress = null)
+        public static DuplicateDeleteOutcome Execute(DuplicatePlan plan, CancellationToken token, Action<string> progress = null, CleanupAuditLog auditLog = null)
         {
             if (plan == null) throw new ArgumentNullException("plan");
             ReadVerifiedProtection(plan.Scan.Protection);
@@ -523,6 +529,20 @@ namespace DiskDesk
                 outcome.NotProcessed = plan.Files.Count - outcome.Deleted - outcome.Skipped;
             }
             outcome.FreeAfter = ReadFreeSpace(plan.Scan.DriveRoot);
+            if (auditLog != null)
+            {
+                outcome.AuditWarning = auditLog.TryAppend(new CleanupAuditEntry
+                {
+                    Module = "重复文件去重",
+                    Target = plan.Scan.Root,
+                    DeletedCount = outcome.Deleted,
+                    SkippedCount = outcome.Skipped,
+                    NotProcessedCount = outcome.NotProcessed,
+                    FreedBytes = outcome.DeletedBytes,
+                    Cancelled = outcome.Cancelled,
+                    Details = outcome.Details
+                });
+            }
             return outcome;
         }
 
@@ -547,9 +567,9 @@ namespace DiskDesk
                     foreach (var file in batch)
                     {
                         token.ThrowIfCancellationRequested();
-                        if (guarded.Contains(file.Path))
+                        if (guarded.Contains(file.Path) || SensitiveSegmentReason(file.Path) != null)
                         {
-                            record(file, "迁移或回滚目录受保护");
+                            record(file, "迁移、回滚或安全禁区受保护");
                             continue;
                         }
                         if (keeper == null)
@@ -591,8 +611,35 @@ namespace DiskDesk
             }
         }
 
+        internal static bool IsHardcodedSensitiveName(string name)
+        {
+            if (String.IsNullOrWhiteSpace(name)) return false;
+            var trimmed = name.Trim();
+            return String.Equals(trimmed, ".ssh", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(trimmed, ".env", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith(".env.", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static string SensitiveSegmentReason(string normalizedPath)
+        {
+            if (String.IsNullOrWhiteSpace(normalizedPath)) return null;
+            var parts = normalizedPath.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                var part = parts[i];
+                if (String.Equals(part, ".ssh", StringComparison.OrdinalIgnoreCase))
+                    return "SSH 密钥安全禁区 (.ssh)";
+                if (String.Equals(part, ".env", StringComparison.OrdinalIgnoreCase) ||
+                    part.StartsWith(".env.", StringComparison.OrdinalIgnoreCase))
+                    return "环境变量凭证文件 (.env)";
+            }
+            return null;
+        }
+
         internal static string ProtectedReason(string normalizedPath, DuplicatePathEnvironment env)
         {
+            var sensitive = SensitiveSegmentReason(normalizedPath);
+            if (sensitive != null) return sensitive;
             var drive = Path.GetPathRoot(normalizedPath);
             if (!String.IsNullOrEmpty(drive))
             {

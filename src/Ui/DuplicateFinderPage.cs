@@ -346,6 +346,8 @@ namespace DiskDesk
             ui.LabelIn(body, "实际删除 " + outcome.Deleted + " 个重复副本，释放逻辑空间 " + Units.Size(outcome.DeletedBytes) +
                 " · 跳过 " + outcome.Skipped + " 个" + (outcome.NotProcessed > 0 ? " · 未处理 " + outcome.NotProcessed + " 个" : ""),
                 14, ui.Ink, new Thickness(0, 8, 0, 0), true);
+            if (!String.IsNullOrEmpty(outcome.AuditWarning))
+                ui.LabelIn(body, outcome.AuditWarning, 12, ui.Brush("BadgeWarningText"), new Thickness(0, 6, 0, 0), true);
             if (outcome.FreeBefore.HasValue && outcome.FreeAfter.HasValue)
             {
                 long delta = outcome.FreeAfter.Value - outcome.FreeBefore.Value;
@@ -526,7 +528,7 @@ namespace DiskDesk
 
             try
             {
-                var outcome = await Task.Run(() => DuplicateFinder.Execute(plan, operation.Token, ((IProgress<string>)progress).Report));
+                var outcome = await Task.Run(() => DuplicateFinder.Execute(plan, operation.Token, ((IProgress<string>)progress).Report, auditLog));
                 if (duplicateOperation != operation) return;
                 duplicateOutcome = outcome;
                 RemoveDeletedEntriesFromScan(plan, outcome);

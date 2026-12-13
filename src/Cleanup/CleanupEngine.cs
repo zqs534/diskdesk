@@ -116,6 +116,7 @@ namespace DiskDesk
         public int NotProcessed;
         public bool Cancelled;
         public long DeletedBytes;
+        public string AuditWarning;
         public readonly List<string> Details = new List<string>();
     }
 
@@ -150,9 +151,11 @@ namespace DiskDesk
         private readonly string localCaches;
         private readonly string roamingCaches;
         private readonly Func<string, bool> browserRunning;
+        private readonly CleanupAuditLog auditLog;
 
         public CleanupEngine(DiskScanner scanner, string drive, IEnumerable<CleanupSource> sources, bool includeRecycle,
-            string localCaches = null, Func<string, bool> browserRunning = null, string roamingCaches = null, Func<DirectoryProtection> protection = null)
+            string localCaches = null, Func<string, bool> browserRunning = null, string roamingCaches = null,
+            Func<DirectoryProtection> protection = null, CleanupAuditLog auditLog = null)
         {
             this.scanner = scanner;
             this.protection = protection ?? (() => new DirectoryProtection());
@@ -161,10 +164,11 @@ namespace DiskDesk
             this.localCaches = localCaches;
             this.roamingCaches = roamingCaches;
             this.browserRunning = browserRunning ?? ChromiumCache.IsBrowserRunning;
+            this.auditLog = auditLog;
             if (includeRecycle) recycle = new CleanupSource("recycle", DiskLayout.DriveName(drive) + "回收站", Path.Combine(drive, "$Recycle.Bin"));
         }
 
-        public static CleanupEngine ForDrive(DiskScanner scanner, string drive, Func<DirectoryProtection> protection = null)
+        public static CleanupEngine ForDrive(DiskScanner scanner, string drive, Func<DirectoryProtection> protection = null, CleanupAuditLog auditLog = null)
         {
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (!String.IsNullOrWhiteSpace(local) && !String.Equals(Path.GetPathRoot(local), drive, StringComparison.OrdinalIgnoreCase))
@@ -172,7 +176,7 @@ namespace DiskDesk
             var roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             if (!String.IsNullOrWhiteSpace(roaming) && !String.Equals(Path.GetPathRoot(roaming), drive, StringComparison.OrdinalIgnoreCase))
                 roaming = null;
-            return new CleanupEngine(scanner, drive, DirectoryProtection.StandardSources(local), true, local, null, roaming, protection);
+            return new CleanupEngine(scanner, drive, DirectoryProtection.StandardSources(local), true, local, null, roaming, protection, auditLog);
         }
 
         private DirectoryProtection ReadVerifiedProtection()
@@ -413,6 +417,20 @@ namespace DiskDesk
                 result.NotProcessed = files.Count - result.Deleted - result.Skipped;
             }
             finally { result.FreeAfter = FreeSpace(); }
+            if (auditLog != null)
+            {
+                result.AuditWarning = auditLog.TryAppend(new CleanupAuditEntry
+                {
+                    Module = "常规安全清理",
+                    Target = drive,
+                    DeletedCount = result.Deleted,
+                    SkippedCount = result.Skipped,
+                    NotProcessedCount = result.NotProcessed,
+                    FreedBytes = result.DeletedBytes,
+                    Cancelled = result.Cancelled,
+                    Details = result.Details
+                });
+            }
             return result;
         }
 

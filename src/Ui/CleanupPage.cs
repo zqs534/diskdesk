@@ -321,6 +321,8 @@ namespace DiskDesk
             counts.Children.Add(ui.Text("已删除文件的逻辑大小  " + Units.Size(result.DeletedBytes), 13, ui.Muted));
             ui.LabelIn(counts, "已跳过  " + result.Skipped.ToString("N0") + " 个", 14, ui.Ink, new Thickness(0, 8, 0, 0));
             if (result.NotProcessed > 0) counts.Children.Add(ui.Text("停止后未处理  " + result.NotProcessed.ToString("N0") + " 个", 13, ui.Muted));
+            if (!String.IsNullOrEmpty(result.AuditWarning))
+                ui.LabelIn(counts, result.AuditWarning, 12, ui.Brush("BadgeWarningText"), new Thickness(0, 8, 0, 0), true);
             Pair(ui.Card(metric), ui.Card(counts));
             if (result.Details.Count != 0)
             {
