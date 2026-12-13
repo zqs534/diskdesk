@@ -76,14 +76,26 @@
 - **选择与预演**。查重会排除带有 NTFS 附加数据流或无法确认流信息的文件。智能预选仅作用于已展开的组。多处硬链接的文件禁止勾选，预计可释放空间只计入可删除的副本。更改勾选后，旧预演结果立即失效。
 - **保留副本保护**。预演和实际删除时，程序都会核验至少一份未勾选副本的身份和 SHA-256，并在处理整组期间锁定该副本。无法锁定并核验时跳过整组。程序在独占句柄上再次核对待删文件的身份和内容，支持中途取消并返回已删除统计。
 
+### 10. 开发构建产物安全清理（安全版图形化 npkill）
+- **六大生态父目录特征文件强校验**：面向个人工作区目录扫描常见构建与依赖产物，缺对应父目录特征文件一律不匹配，不误伤普通业务目录：
+  - **Node.js 依赖**：`node_modules`（父目录须存在 `package.json`）；
+  - **前端构建产物**：`dist`、`.next`、`.nuxt`（父目录须存在 `package.json`）；
+  - **Rust / Maven 构建**：`target`（父目录须存在 `Cargo.toml` 或 `pom.xml`）；
+  - **.NET 构建**：`bin`、`obj`（父目录须存在 `*.csproj`、`*.fsproj`、`*.vbproj` 或 `*.sln`）；
+  - **Gradle 构建**：`build`、`.gradle`（父目录须存在 `build.gradle`、`build.gradle.kts`、`settings.gradle` 或 `settings.gradle.kts`）；
+  - **Python 环境与缓存**：`.venv`、`venv`（父目录须存在 `pyproject.toml`、`requirements.txt`、`setup.py` 或 `Pipfile`）、`__pycache__`（父目录须存在 `*.py` 或上述 Python 特征文件）。
+- **嵌套产物折叠与项目活跃度筛选**：命中某个产物目录（如 `project/node_modules`）即作为整体统计体积与文件数，不把其内部嵌套 `node_modules` 重复列为独立条目；综合项目根目录顶层普通文件、特征文件、`.git/HEAD`、`.git/index` 及产物目录的最新修改时间判定项目活跃度，支持按全部 / >7 天 / >30 天（默认）/ >90 天未活跃筛选，避免误清活跃开发项目。
+- **绝不穿透联接点与 .git / 源码保护**：禁止扫描盘符根目录、系统/AppData 敏感目录与 `.git` 目录；扫描与清理均不穿透任何重解析点/目录联接（如 `pnpm` / `npm link` 产生的内部联接点）与云占位符；“全选可见项”仅勾选当前展开批次，坚持“所见即所删”；句柄级自底向上安全删除自动跳过多硬链接（`Links > 1`）与被占用文件，支持 DryRun 只读演练、执行期切页/关窗保护与中途取消。
+
 ---
 
 ## 核心安全边界与刻意不做的事
 
 ### 源码级强制安全边界
-1. **Win32 句柄级防 TOCTOU 删除与重复文件防护**（[CleanupEngine.cs](src/Cleanup/CleanupEngine.cs)、[DuplicateFinder.cs](src/Cleanup/DuplicateFinder.cs)、[CopyObject.cs](src/Migration/CopyObject.cs)、[RecycleItems.cs](src/Cleanup/RecycleItems.cs)）
+1. **Win32 句柄级防 TOCTOU 删除、Fail-Closed 迁移保护与重复文件/构建产物防护**（[CleanupEngine.cs](src/Cleanup/CleanupEngine.cs)、[DuplicateFinder.cs](src/Cleanup/DuplicateFinder.cs)、[BuildArtifactCleaner.cs](src/Cleanup/BuildArtifactCleaner.cs)、[DirectoryProtection.cs](src/Migration/DirectoryProtection.cs)、[CopyObject.cs](src/Migration/CopyObject.cs)、[RecycleItems.cs](src/Cleanup/RecycleItems.cs)）
    - 预览阶段以 `FILE_FLAG_OPEN_REPARSE_POINT` 采集卷序列号、128 位 `FileIdInfo`、逻辑/时间戳元数据及 `GetFinalPathNameByHandleW` 规范路径，强制要求硬链接数为 `1`。
-   - 重复文件查重阶段通过 `FileIdInfo` 折叠硬链接避免误删唯一实体，并在阶段 3 采样与全量 SHA-256 哈希时全程通过 `OpenVerifiedReadStream` 持有已校验 `SafeFileHandle`；去重执行强制每组至少保留 1 份未勾选副本，并在独占句柄上再次复核 SHA-256。
+   - **Fail-Closed 迁移保护**：当 `data\win32-migrations\` 或 `data\dev-cache-migrations\` 下的迁移保护记录文件被独占锁定、JSON 损坏或含非法字段时，`DirectoryProtection.Read` 返回不可核实状态，清理引擎、重复文件与构建产物清理在扫描/预览、准备、DryRun 及逐项执行前均强制阻断危险删除操作，防止误删已迁移软件或缓存目录。
+   - 重复文件查重通过 `FileIdInfo` 折叠硬链接避免误删唯一实体，并在采样与全量 SHA-256 哈希时全程持有已校验 `SafeFileHandle`，执行时锁定至少 1 份未勾选保留副本；构建产物清理自底向上句柄级删除时跳过嵌套联接点、`Links > 1` 文件与 `.git` 目录。
    - 删除时以独占模式（`dwShareMode = 0`）重开句柄并在同句柄上复核上述身份与缓存魔数，无变化后才调用 `SetFileInformationByHandle`（`FileDispositionInfo` / `FileDispositionInfoEx`）删除。
 2. **严格跳过符号链接、重解析点与云盘占位符**（[DiskScanner.cs](src/Scan/DiskScanner.cs)、[SpaceDiagnostics.cs](src/Scan/SpaceDiagnostics.cs)、[PortableCopy.cs](src/Migration/PortableCopy.cs)）
    - 扫描、诊断与复制均检测 `ReparsePoint (0x400)` 与云盘脱机/占位属性（`0x1000 | 0x40000 | 0x400000`），避免目录穿越或触发 OneDrive 等云文件远程回拉。
@@ -109,6 +121,7 @@
 - `docs/screenshots/diagnostics-folders.png` — 「空间大户」只读诊断与 Windows 已知用户文件夹原生迁移引导
 - `docs/screenshots/cleanup-dry-run.png` — 清理预览分类（含 Electron / GPU 缓存）、逐文件勾选与 DryRun 只读演练结果
 - `docs/screenshots/duplicate-finder.png` — 个人目录重复文件三阶段查重、智能预选与安全去重演练
+- `docs/screenshots/build-artifacts.png` — 开发构建产物识别、陈旧筛选与无穿透安全清理
 - `docs/screenshots/disk-health.png` — 磁盘 SMART 健康只读检测卡片与受限环境降级提示
 - `docs/screenshots/migration-devcache.png` — Win32 可逆迁移与开发缓存环境变量迁移 / 回滚历史
 - `docs/screenshots/snapshots-partitions.png` — 环境快照目录增量追踪与物理磁盘分区布局
@@ -190,16 +203,16 @@ foreach ($mode in 'Win32PreviewFixture', 'Win32ExecutionFixture', 'Win32BackupCl
 ├── DiskDesk.csproj              # 轻量 IDE 项目文件（仅用于代码补全与跳转，不用于发布构建）
 ├── src/
 │   ├── Core/                    # 入口与平台基础（Program.cs、AssemblyInfo.cs、app.manifest、ExplorerLaunch.cs、WindowsPowerShell.cs）
-│   ├── Scan/                    # 只读扫描、诊断与健康（DiskScanner.cs、LargeFileClassifier.cs、DiskHealthMonitor.cs、DiskLayout.cs、Snapshot.cs、SpaceDiagnostics.cs、DiagnosticReportExporter.cs）
-│   ├── Cleanup/                 # 句柄级安全清理与查重（CleanupEngine.cs、DuplicateFinder.cs、ChromiumCache.cs、GpuShaderCache.cs、RecycleItems.cs）
-│   ├── Migration/               # Store / Win32 / 绿色 / 开发缓存迁移（StoreMigration.cs、Win32*.cs、DevCacheMigration.cs、MigrationJunction.cs、PortableCopy.cs、CopyObject.cs）
+│   ├── Scan/                    # 只读扫描、诊断与健康（DiskScanner.cs、LargeFileClassifier.cs、DiskHealthMonitor.cs、NvmeHealth.cs、DiskLayout.cs、Snapshot.cs、SpaceDiagnostics.cs、DiagnosticReportExporter.cs）
+│   ├── Cleanup/                 # 句柄级安全清理、查重与构建产物清理（CleanupEngine.cs、DuplicateFinder.cs、BuildArtifactCleaner.cs、ChromiumCache.cs、GpuShaderCache.cs、RecycleItems.cs）
+│   ├── Migration/               # Store / Win32 / 绿色 / 开发缓存迁移与 Fail-Closed 保护（StoreMigration.cs、Win32*.cs、DevCacheMigration.cs、DirectoryProtection.cs、MigrationJunction.cs、PortableCopy.cs、CopyObject.cs）
 │   ├── Partition/               # 分区命令、白名单参数与预览规划（PartitionCommands.cs、PartitionInput.cs、PartitionResize.cs、TransferPlan.cs）
-│   └── Ui/                      # WPF 界面与页面拆分（Window.xaml、Workspace.cs、UiComponents.cs、ToolsPages.cs、DiskHealthPage.cs、DuplicateFinderPage.cs 及各业务 *Page.cs）
+│   └── Ui/                      # WPF 界面与页面拆分（Window.xaml、Workspace.cs、UiComponents.cs、ToolsPages.cs、DiskHealthPage.cs、DuplicateFinderPage.cs、BuildArtifactsPage.cs 及各业务 *Page.cs）
 ├── tests/
 │   ├── FixtureChecks.ps1        # 无头离线夹具测试入口（CI 运行项）
 │   ├── ReadOnlyChecks.cs        # 扫描、目录树、大文件分类、磁盘健康、空间大户、已知用户目录、快照增量与脱敏报告导出校验
-│   ├── ExpansionChecks.cs       # 分区规划/模拟命令、Store、Win32 与开发缓存迁移全流程及 TOCTOU/白名单/补偿校验
-│   ├── CleanupChecks.cs         # 防 TOCTOU 删除、Chromium/Electron 缓存、GPU 着色器缓存与重复文件安全去重校验
+│   ├── ExpansionChecks.cs       # 分区规划/模拟命令、Store、Win32 与开发缓存迁移全流程及 Fail-Closed/TOCTOU/白名单/补偿校验
+│   ├── CleanupChecks.cs         # 防 TOCTOU 删除、Chromium/Electron/GPU 缓存、重复文件去重与构建产物安全清理校验
 │   ├── LiveChecks.ps1           # 基于 UIAutomation 的 WPF 桌面自动化测试
 │   ├── CleanupUiHost.cs         # 专供 Fixture UI 测试使用的隔离宿主入口
 │   └── RecycleChecks.cs         # Windows Shell 回收站集成测试

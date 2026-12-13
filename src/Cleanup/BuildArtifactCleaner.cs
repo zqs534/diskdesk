@@ -430,6 +430,7 @@ namespace DiskDesk
                 try
                 {
                     token.ThrowIfCancellationRequested();
+                    guarded = DuplicateFinder.ReadVerifiedProtection(plan.Scan.Protection);
                     var item = plan.Items[i];
                     var block = ValidateEntryStillSafe(item, guarded, plan.Scan.Env);
                     if (block != null)

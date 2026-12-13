@@ -557,6 +557,23 @@ internal static class CleanupChecks
                     "Mid-execution cancellation must report DeletedItems=1, Cancelled=true, NotProcessed=1.");
             }
 
+            // 6. Mid-batch Fail-Closed re-check halts before deleting the next artifact if protection becomes unverifiable.
+            var midPlan = BuildArtifactCleaner.Prepare(scan, new[] { venvEntry, gitGradleEntry });
+            bool midBatchBlocked = false;
+            try
+            {
+                BuildArtifactCleaner.Execute(midPlan, CancellationToken.None, msg =>
+                {
+                    policy = DirectoryProtection.Unverifiable("模拟批量清理期间迁移记录被占用");
+                });
+            }
+            catch (IOException)
+            {
+                midBatchBlocked = true;
+            }
+            Require(midBatchBlocked && !Directory.Exists(venvDir) && File.Exists(gradleJar),
+                "Mid-batch protection failure must throw IOException and preserve subsequent artifact directories.");
+
             Console.WriteLine("PASS: build artifact cleaner enforces Fail-Closed guards, marker checks, freshness, junction/hardlink isolation, DryRun, cancellation, and safe deletion.");
         }
         finally

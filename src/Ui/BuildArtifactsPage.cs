@@ -94,7 +94,7 @@ namespace DiskDesk
                 artifactDryRun = null;
                 Render();
             };
-            var staleWrap = ui.WithLabel("陈旧项目筛选（依据源码、特征文件及 .git 活跃度）", staleCombo);
+            var staleWrap = ui.WithLabel("陈旧项目筛选（依据项目根目录、特征文件、.git 及产物时间）", staleCombo);
             staleWrap.Margin = new Thickness(0, 10, 0, 0);
             setup.Children.Add(staleWrap);
 
