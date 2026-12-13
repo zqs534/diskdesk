@@ -340,7 +340,7 @@ namespace DiskDesk
                 receipt.ReceiptPath = receiptPath;
 
                 // Check while the copy is still staged, so a conflict uses the verified staging cleanup.
-                PortableCopy.Execute(plan.CopyPlan, token, progress, () => RequireUnchanged(plan));
+                var parkCopy = PortableCopy.ExecuteWithRecovery(plan.CopyPlan, token, progress, () => RequireUnchanged(plan));
                 CopyObject? written = null;
                 try
                 {
@@ -351,8 +351,28 @@ namespace DiskDesk
                 }
                 catch (Exception error)
                 {
-                    if (written.HasValue && !MatchesCurrentEnv(receipt)) RemoveCreatedFile(receiptPath, written.Value);
-                    throw new IOException(error.Message + "。已保留发布后的副本，请核对环境变量和目录后再重试：" + plan.Destination, error);
+                    var location = plan.Destination;
+                    string recoveryNote = "请核对环境变量和目标目录后再重试";
+                    try
+                    {
+                        // A store may throw after committing. Never move a live cache or lose its receipt.
+                        if (!MatchesCurrentEnv(receipt))
+                        {
+                            if (written.HasValue) RemoveCreatedFile(receiptPath, written.Value);
+                            if (parkCopy != null && MatchesExpectedEnv(plan))
+                            {
+                                var pending = Path.Combine(plan.TargetParent, ".DiskDesk-" + id + "-pending");
+                                parkCopy(pending);
+                                location = pending;
+                                recoveryNote = "原目标位置已空出，可重新预览并重试";
+                            }
+                        }
+                    }
+                    catch (Exception recoveryError)
+                    {
+                        recoveryNote = "未能安全隔离副本，请人工核对：" + recoveryError.Message;
+                    }
+                    throw new IOException(error.Message + "。副本保留在 " + location + "。" + recoveryNote + "。", error);
                 }
                 return receipt;
             }
@@ -377,8 +397,13 @@ namespace DiskDesk
                     }
                     else
                     {
-                        if (File.Exists(RestoredMarkerPath(file)) && !receipt.Restored)
+                        var marker = RestoredMarkerPath(file);
+                        if (File.Exists(marker))
+                        {
                             receipt.Status = "Restored";
+                            if (String.IsNullOrEmpty(receipt.RestoredAtUtc))
+                                receipt.RestoredAtUtc = ReadRestoredTime(marker);
+                        }
                         receipt.Superseded = !receipt.Restored && !MatchesCurrentEnv(receipt);
                     }
                     list.Add(receipt);
@@ -642,6 +667,29 @@ namespace DiskDesk
         private static string RestoredMarkerPath(string receiptPath)
         {
             return receiptPath + ".restored";
+        }
+
+        private static string ReadRestoredTime(string marker)
+        {
+            // The marker still blocks repeated rollback if its timestamp is missing or unreadable.
+            try
+            {
+                using (var stream = new FileStream(marker, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    CopyObject.ReadStream(stream, marker);
+                    if (stream.Length > 128) return null;
+                    using (var reader = new StreamReader(stream, Encoding.UTF8))
+                    {
+                        var text = reader.ReadToEnd().Trim();
+                        DateTime timestamp;
+                        return DateTime.TryParseExact(text, "o", System.Globalization.CultureInfo.InvariantCulture,
+                            System.Globalization.DateTimeStyles.RoundtripKind, out timestamp) &&
+                            timestamp.Kind == DateTimeKind.Utc ? text : null;
+                    }
+                }
+            }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
         }
 
         private FileStream LockReceipts()

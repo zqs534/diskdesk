@@ -535,6 +535,29 @@ namespace DiskDesk
             return new FileStream(handle, FileAccess.Read, 65536, false);
         }
 
+        // Only readers may share this handle. Keep it open through the entire group's deletions.
+        public static SafeFileHandle PinVerifiedKeeper(string path, FileIdentity expected, byte[] digest, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (digest == null || digest.Length != 32) return null;
+            var handle = CreateFile(NativePath(path), ReadAttributes | ReadData, (uint)FileShare.Read,
+                IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero);
+            bool pinned = false;
+            try
+            {
+                FileIdentity current;
+                uint links;
+                if (!InspectWithLinks(handle, path, false, out current, out links) || !current.Matches(expected) ||
+                    !VerifyHandleSha256(handle, digest, token)) return null;
+                pinned = true;
+                return handle;
+            }
+            finally
+            {
+                if (!pinned) handle.Dispose();
+            }
+        }
+
         public static string VerifyUnchanged(string path, FileIdentity expected, byte[] expectedSha256, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
@@ -563,6 +586,7 @@ namespace DiskDesk
                     return "路径或文件自预览后已变化";
                 if (expectedSha256 != null && !VerifyHandleSha256(handle, expectedSha256, token))
                     return "文件内容已变化或读取失败";
+                token.ThrowIfCancellationRequested();
                 byte delete = 1;
                 if (!SetFileInformationByHandle(handle, 4, ref delete, 1))
                     return Reason(Marshal.GetLastWin32Error());

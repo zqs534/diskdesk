@@ -105,8 +105,9 @@ namespace DiskDesk
             content.Children.Add(ui.Card(setup));
 
             if (duplicateOutcome != null) content.Children.Add(DuplicateOutcomeCard(duplicateOutcome));
-            if (duplicateDryRun != null) content.Children.Add(DuplicateDryRunCard(duplicateDryRun));
-            if (duplicateScan != null) content.Children.Add(DuplicateResultsCard(duplicateScan));
+            var preview = duplicateDryRun == null ? null : DuplicateDryRunCard(duplicateDryRun);
+            if (preview != null) content.Children.Add(preview);
+            if (duplicateScan != null) content.Children.Add(DuplicateResultsCard(duplicateScan, preview));
         }
 
         private void AddPresetFolderButton(WrapPanel row, string label, string basePath, string subFolder, TextBox field)
@@ -117,7 +118,17 @@ namespace DiskDesk
             row.Children.Add(ui.Button(label, () => { field.Text = candidate; }, available: NativeIdle));
         }
 
-        private Border DuplicateResultsCard(DuplicateScanResult scan)
+        private void InvalidateDuplicatePreview(Border preview)
+        {
+            if (duplicateDryRun == null) return;
+            duplicateDryRun = null;
+            if (preview != null) preview.Visibility = Visibility.Collapsed;
+            duplicateStatus = "勾选已更改，请重新预演以核对当前选择。";
+            duplicateProgressView.Text = duplicateStatus;
+            duplicateProgressView.Visibility = Visibility.Visible;
+        }
+
+        private Border DuplicateResultsCard(DuplicateScanResult scan, Border preview)
         {
             var panel = new StackPanel();
             panel.Children.Add(ui.Text("查重结果（按可释放空间降序）", 17, ui.Ink, true));
@@ -153,21 +164,21 @@ namespace DiskDesk
             toolbar.Children.Add(ui.Button("智能预选（留最早）", () =>
             {
                 DuplicateFinder.ApplySmartSelection(scan, true, shownCount);
-                duplicateDryRun = null;
+                InvalidateDuplicatePreview(preview);
                 duplicateOutcome = null;
                 Render();
             }, available: NativeIdle));
             toolbar.Children.Add(ui.Button("智能预选（留最短路径）", () =>
             {
                 DuplicateFinder.ApplySmartSelection(scan, false, shownCount);
-                duplicateDryRun = null;
+                InvalidateDuplicatePreview(preview);
                 duplicateOutcome = null;
                 Render();
             }, available: NativeIdle));
             toolbar.Children.Add(ui.Button("清空勾选", () =>
             {
                 DuplicateFinder.ClearSelection(scan);
-                duplicateDryRun = null;
+                InvalidateDuplicatePreview(preview);
                 Render();
             }, available: NativeIdle));
             toolbar.Children.Add(dryRunBtn);
@@ -176,6 +187,8 @@ namespace DiskDesk
 
             Action refreshSelectionSummary = () =>
             {
+                if (duplicateDryRun != null && !duplicateDryRun.MatchesSelection(scan))
+                    InvalidateDuplicatePreview(preview);
                 int selectedCount = scan.SelectedCount;
                 int selectedGroups = scan.Groups.Count(g => g.SelectedCount > 0);
                 long selectedBytes = scan.SelectedBytes;
@@ -439,7 +452,7 @@ namespace DiskDesk
             var summary = "扫描目录：" + duplicateScan.Root +
                 "\n即将删除：" + affectedGroups + " 组共 " + plan.Files.Count + " 个勾选副本" +
                 "\n预计释放：" + Units.Size(plan.Bytes) +
-                "\n\n安全保证：每组均至少保留 1 份未勾选副本；删除前会在独占句柄上再次复核文件身份与 SHA-256，内容或路径变化将自动跳过。";
+                "\n\n每组须先锁定并核验至少一份未勾选副本，否则跳过整组。删除前会复核所选文件的身份和 SHA-256，内容或路径变化将自动跳过。";
             if (!ui.ConfirmCommand("确认永久删除所选重复副本", "文件将直接从磁盘移除（不经过回收站），请确认每组保留的文件符合预期。", summary, "确认安全删除"))
                 return;
 

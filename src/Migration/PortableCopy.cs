@@ -186,6 +186,13 @@ namespace DiskDesk
 
         public static void Execute(CopyPlan plan, CancellationToken token, Action<string> report, Action beforePublish = null)
         {
+            ExecuteWithRecovery(plan, token, report, beforePublish);
+        }
+
+        // Return a guarded rename for callers that need to commit configuration after publishing.
+        internal static Action<string> ExecuteWithRecovery(CopyPlan plan, CancellationToken token,
+            Action<string> report, Action beforePublish)
+        {
             token.ThrowIfCancellationRequested();
             if (plan.Block != null) throw new IOException(plan.Block);
             RequireDirectory(plan.Source);
@@ -234,6 +241,13 @@ namespace DiskDesk
                 // Re-check the published tree before reporting success. A late outside change is
                 // reported without attempting to delete or replace anything in the published directory.
                 VerifyStage(plan.Destination, root, staged, stableIds, !stableIds, CancellationToken.None);
+                if (!stableIds) return null;
+                return recoveryPath =>
+                {
+                    VerifyStage(plan.Destination, root, staged, true, false, CancellationToken.None);
+                    if (beforePublish != null) beforePublish();
+                    CopyObject.RenameOwnedDirectory(plan.Destination, recoveryPath, root.Created.Value.Key);
+                };
             }
             catch (Exception error)
             {

@@ -444,6 +444,15 @@ internal static class CleanupChecks
                 // Mutate dupBigC to simulate TOCTOU modification after scan.
                 File.WriteAllBytes(dupBigC, bigPayload2);
                 var dry = DuplicateFinder.DryRun(plan, CancellationToken.None);
+                Require(dry.MatchesSelection(scan), "Unchanged selection should retain the preview.");
+                var selectedEntry = bigGroup.Entries.First(e => e.Selected);
+                var keptEntry = bigGroup.Entries.First(e => !e.Selected);
+                selectedEntry.Selected = false;
+                Require(!dry.MatchesSelection(scan), "Unchecking must invalidate the preview.");
+                keptEntry.Selected = true;
+                Require(!dry.MatchesSelection(scan), "Swapping equal-size entries must invalidate the preview.");
+                keptEntry.Selected = false;
+                selectedEntry.Selected = true;
                 Require(dry.Selected == 3 && dry.Eligible == 2 && dry.Skipped == 1 &&
                     new[] { dupBigA, dupBigB, dupBigC, smallDupA, smallDupB }.All(File.Exists),
                     "DryRun must flag tampered duplicate without deleting any file and keep plan usable.");
@@ -485,9 +494,15 @@ internal static class CleanupChecks
                 var insidePlain = Path.Combine(hardExtDir, "inside-plain.bin");
                 Require(CreateHardLink(insideLinked, outsideSeed, IntPtr.Zero), "Fixture must create hard link to outside seed.");
                 File.WriteAllBytes(insidePlain, linkPayload);
+                var secondSeed = Path.Combine(outside, "second-seed.bin");
+                File.WriteAllBytes(secondSeed, linkPayload);
+                Require(CreateHardLink(Path.Combine(hardExtDir, "second-linked.bin"), secondSeed, IntPtr.Zero),
+                    "Need two distinct protected physical files for the estimate.");
 
                 var scan2 = DuplicateFinder.Scan(docsDir, 512, CancellationToken.None, null, testEnv);
                 var linkedGroup = scan2.Groups.Single(g => g.FileBytes == linkPayload.Length);
+                Require(linkedGroup.Count == 3 && linkedGroup.ReclaimableBytes == linkPayload.Length,
+                    "Two protected physical files and one plain copy can reclaim only one copy.");
                 var protectedLinkedEntry = linkedGroup.Entries.Single(e => e.Path == insideLinked);
                 var plainLinkedGroupEntry = linkedGroup.Entries.Single(e => e.Path == insidePlain);
                 Require(!protectedLinkedEntry.CanDelete && plainLinkedGroupEntry.CanDelete,
@@ -496,6 +511,9 @@ internal static class CleanupChecks
                 try { DuplicateFinder.Prepare(scan2, new[] { protectedLinkedEntry }); }
                 catch (InvalidOperationException) { hardLinkedRejected = true; }
                 Require(hardLinkedRejected, "Prepare must explicitly reject selecting an entry with Links > 1 (CanDelete=false).");
+                var linkedPlan = DuplicateFinder.Prepare(scan2, new[] { plainLinkedGroupEntry });
+                Require(DuplicateFinder.Execute(linkedPlan, CancellationToken.None).Deleted == 1 &&
+                    File.Exists(insideLinked) && File.Exists(secondSeed), "Hard links may be verified keepers, never deletion targets.");
 
                 var cancelGroup = scan2.Groups.Single(g => g.FileBytes == cPayload.Length);
                 var cancelSelected = cancelGroup.Entries.Where(e => e.Path == cDel1 || e.Path == cDel2).ToList();
@@ -514,6 +532,7 @@ internal static class CleanupChecks
                         "Mid-execution cancellation must preserve partial Deleted count, DeletedBytes, Cancelled=true, and NotProcessed count.");
                 }
 
+                DuplicateKeeperChecks(docsDir, testEnv);
                 Console.WriteLine("PASS: duplicate finder enforces protected roots, 3-stage SHA-256, hardlink exclusion, >=1 kept invariant, DryRun, cancellation stats, and verified deletion.");
             }
             finally
@@ -526,6 +545,52 @@ internal static class CleanupChecks
         {
             if (Directory.Exists(junctionRoot)) Directory.Delete(junctionRoot);
         }
+    }
+
+    private static void DuplicateKeeperChecks(string root, DuplicatePathEnvironment env)
+    {
+        foreach (var mode in new[] { "missing", "changed", "replaced", "late", "locked", "fallback", "pinned" })
+        {
+            var dir = Directory.CreateDirectory(Path.Combine(root, "keeper-" + mode)).FullName;
+            var keep = Path.Combine(dir, "keep.bin");
+            var candidate = Path.Combine(dir, "candidate.bin");
+            var alternate = Path.Combine(dir, "alternate.bin");
+            var data = new byte[4096];
+            File.WriteAllBytes(keep, data);
+            File.WriteAllBytes(candidate, data);
+            if (mode == "fallback") File.WriteAllBytes(alternate, data);
+            var scan = DuplicateFinder.Scan(dir, 512, CancellationToken.None, null, env);
+            var entries = scan.Groups.Single().Entries;
+            var plan = DuplicateFinder.Prepare(scan, entries.Where(e => e.Path == candidate));
+            if (mode == "missing" || mode == "fallback") File.Delete(keep);
+            if (mode == "changed") File.WriteAllBytes(keep, Enumerable.Repeat((byte)1, data.Length).ToArray());
+            if (mode == "replaced")
+            {
+                File.Move(keep, keep + ".old");
+                File.WriteAllBytes(keep, data);
+            }
+            bool canDelete = mode == "fallback" || mode == "pinned";
+            using (var busy = mode == "locked" ? File.Open(keep, FileMode.Open, FileAccess.Write, FileShare.ReadWrite) : null)
+            {
+                var rehearsal = DuplicateFinder.DryRun(plan, CancellationToken.None);
+                Require(rehearsal.Eligible == (canDelete || mode == "late" ? 1 : 0) && File.Exists(candidate),
+                    "Dry run must verify an independent keeper: " + mode);
+                if (mode == "late") File.Delete(keep);
+                bool locked = false;
+                var result = DuplicateFinder.Execute(plan, CancellationToken.None, line =>
+                {
+                    if (mode != "pinned") return;
+                    try { File.WriteAllText(keep, "changed"); }
+                    catch (IOException) { locked = true; }
+                });
+                Require(result.Deleted == (canDelete ? 1 : 0) && result.Skipped == (canDelete ? 0 : 1) &&
+                    (canDelete ? !File.Exists(candidate) : File.ReadAllBytes(candidate).SequenceEqual(data)),
+                    "Deletion must preserve a verified copy: " + mode);
+                if (mode == "pinned")
+                    Require(locked && File.ReadAllBytes(keep).SequenceEqual(data), "Keeper must stay locked during deletion.");
+            }
+        }
+        Console.WriteLine("PASS: keeper loss, mutation, replacement, late loss, writer exclusion, fallback and pinning.");
     }
 
     private static string WriteSimpleCacheEntry(string directory, string name)

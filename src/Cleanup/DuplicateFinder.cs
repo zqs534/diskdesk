@@ -70,7 +70,10 @@ namespace DiskDesk
         public string ShortHash { get { return !String.IsNullOrEmpty(HashHex) && HashHex.Length > 12 ? HashHex.Substring(0, 12) : (HashHex ?? ""); } }
         public string FileSize { get { return Units.Size(FileBytes); } }
         public int Count { get { return Entries.Count; } }
-        public long ReclaimableBytes { get { return Entries.Count > 1 ? FileBytes * (Entries.Count - 1) : 0L; } }
+        public long ReclaimableBytes
+        {
+            get { return FileBytes * Math.Max(0, Math.Min(Entries.Count - 1, Entries.Count(e => e.CanDelete))); }
+        }
         public string ReclaimableSize { get { return Units.Size(ReclaimableBytes); } }
         public int SelectedCount { get { return Entries.Count(entry => entry.Selected); } }
         public int KeptCount { get { return Entries.Count(entry => !entry.Selected); } }
@@ -124,10 +127,18 @@ namespace DiskDesk
         public long EligibleBytes { get; private set; }
         public readonly IReadOnlyList<string> Details;
 
-        public DuplicateDryRunResult(int selected, int eligible, long eligibleBytes, List<string> details)
+        private readonly HashSet<DuplicateFileEntry> previewed;
+
+        public bool MatchesSelection(DuplicateScanResult scan)
+        {
+            return previewed.SetEquals(scan.Groups.SelectMany(g => g.Entries).Where(e => e.Selected));
+        }
+
+        public DuplicateDryRunResult(DuplicatePlan plan, int eligible, long eligibleBytes, List<string> details)
         {
             CompletedAt = DateTime.Now;
-            Selected = selected;
+            previewed = new HashSet<DuplicateFileEntry>(plan.Files);
+            Selected = previewed.Count;
             Eligible = eligible;
             EligibleBytes = eligibleBytes;
             Details = details.AsReadOnly();
@@ -444,53 +455,30 @@ namespace DiskDesk
         public static DuplicateDryRunResult DryRun(DuplicatePlan plan, CancellationToken token)
         {
             if (plan == null) throw new ArgumentNullException("plan");
-            token.ThrowIfCancellationRequested();
-
-            var selectedSet = new HashSet<DuplicateFileEntry>(plan.Files);
-            EnforceKeepOnePerGroup(plan.Scan, selectedSet);
-
             int eligible = 0;
             long bytes = 0;
             var details = new List<string>();
-            foreach (var file in plan.Files)
+            ProcessGroups(plan, token, false, null, (file, problem) =>
             {
-                token.ThrowIfCancellationRequested();
-                string problem = FileIdentity.VerifyUnchanged(file.Path, file.Identity, file.Sha256Bytes, token);
-                if (problem == null)
+                if (problem != null) details.Add(file.Path + "：" + problem);
+                else
                 {
                     eligible++;
                     bytes += file.Bytes;
                 }
-                else
-                {
-                    details.Add(file.Path + "：" + problem);
-                }
-            }
-            return new DuplicateDryRunResult(plan.Files.Count, eligible, bytes, details);
+            });
+            return new DuplicateDryRunResult(plan, eligible, bytes, details);
         }
 
         public static DuplicateDeleteOutcome Execute(DuplicatePlan plan, CancellationToken token, Action<string> progress = null)
         {
             if (plan == null) throw new ArgumentNullException("plan");
-
-            var selectedSet = new HashSet<DuplicateFileEntry>(plan.Files);
-            EnforceKeepOnePerGroup(plan.Scan, selectedSet);
             plan.Consume();
-
             var outcome = new DuplicateDeleteOutcome { FreeBefore = ReadFreeSpace(plan.Scan.DriveRoot) };
-            for (int i = 0; i < plan.Files.Count; i++)
+            try
             {
-                if (token.IsCancellationRequested)
+                ProcessGroups(plan, token, true, progress, (file, problem) =>
                 {
-                    outcome.Cancelled = true;
-                    outcome.NotProcessed = plan.Files.Count - i;
-                    break;
-                }
-                var file = plan.Files[i];
-                try
-                {
-                    if (progress != null) progress("正在安全删除重复副本  " + file.Path);
-                    string problem = FileIdentity.DeleteVerified(file.Path, file.Identity, file.Sha256Bytes, token);
                     if (problem == null)
                     {
                         outcome.Deleted++;
@@ -501,16 +489,61 @@ namespace DiskDesk
                         outcome.Skipped++;
                         outcome.Details.Add(file.Path + "：" + problem);
                     }
-                }
-                catch (OperationCanceledException)
-                {
-                    outcome.Cancelled = true;
-                    outcome.NotProcessed = plan.Files.Count - i;
-                    break;
-                }
+                });
+            }
+            catch (OperationCanceledException)
+            {
+                outcome.Cancelled = true;
+                outcome.NotProcessed = plan.Files.Count - outcome.Deleted - outcome.Skipped;
             }
             outcome.FreeAfter = ReadFreeSpace(plan.Scan.DriveRoot);
             return outcome;
+        }
+
+        private static void ProcessGroups(DuplicatePlan plan, CancellationToken token, bool delete,
+            Action<string> progress, Action<DuplicateFileEntry, string> record)
+        {
+            token.ThrowIfCancellationRequested();
+            var selected = new HashSet<DuplicateFileEntry>(plan.Files);
+            EnforceKeepOnePerGroup(plan.Scan, selected);
+            var groups = plan.Scan.Groups.ToDictionary(g => g.HashHex, StringComparer.Ordinal);
+            foreach (var batch in plan.Files.GroupBy(e => e.GroupHash, StringComparer.Ordinal))
+            {
+                token.ThrowIfCancellationRequested();
+                DuplicateGroup group;
+                var digest = batch.First().Sha256Bytes;
+                bool valid = digest != null && digest.Length == 32 && ToHex(digest) == batch.Key &&
+                    batch.All(e => e.Sha256Bytes != null && e.Sha256Bytes.SequenceEqual(digest));
+                using (var keeper = valid && groups.TryGetValue(batch.Key, out group)
+                    ? PinKeeper(group, selected, digest, token) : null)
+                {
+                    foreach (var file in batch)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (keeper == null)
+                        {
+                            record(file, "无法锁定并验证任何保留副本，已跳过整组");
+                            continue;
+                        }
+                        if (progress != null) progress("正在安全删除重复副本  " + file.Path);
+                        record(file, delete
+                            ? FileIdentity.DeleteVerified(file.Path, file.Identity, digest, token)
+                            : FileIdentity.VerifyUnchanged(file.Path, file.Identity, digest, token));
+                    }
+                }
+            }
+        }
+
+        private static IDisposable PinKeeper(DuplicateGroup group, HashSet<DuplicateFileEntry> selected,
+            byte[] digest, CancellationToken token)
+        {
+            foreach (var entry in group.Entries)
+            {
+                if (selected.Contains(entry)) continue;
+                var keeper = FileIdentity.PinVerifiedKeeper(entry.Path, entry.Identity, digest, token);
+                if (keeper != null) return keeper;
+            }
+            return null;
         }
 
         private static void EnforceKeepOnePerGroup(DuplicateScanResult scan, HashSet<DuplicateFileEntry> selectedSet)

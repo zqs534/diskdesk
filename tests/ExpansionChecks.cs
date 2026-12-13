@@ -650,6 +650,7 @@ function Set-Partition {
 
     private sealed class MemoryEnvironmentStore : IUserEnvironmentStore
     {
+        public Action<string, string> BeforeSet;
         public readonly System.Collections.Generic.Dictionary<string, string> Values =
             new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
@@ -661,6 +662,7 @@ function Set-Partition {
 
         public void Set(string name, string value)
         {
+            if (BeforeSet != null) BeforeSet(name, value);
             if (String.IsNullOrEmpty(value)) Values.Remove(name);
             else Values[name] = value;
         }
@@ -984,8 +986,73 @@ function Set-Partition {
         Require(recoveredReceipt.Restored && compEnv.Get("NUGET_PACKAGES") == prevNuget &&
             File.Exists(nugetReceipt.ReceiptPath + ".restored"),
             "Normal DevCacheMigration instance must cleanly complete Rollback() after prior compensated failure.");
+        var reloaded = new DevCacheMigration(compReceiptsDir, compEnv, paths).History().Single();
+        Require(!String.IsNullOrEmpty(recoveredReceipt.RestoredAtUtc) &&
+            reloaded.RestoredAtUtc == recoveredReceipt.RestoredAtUtc && !reloaded.CanRollback,
+            "Reloading history must retain the exact UTC rollback time from the committed marker.");
+        File.WriteAllText(nugetReceipt.ReceiptPath + ".restored", "invalid timestamp");
+        var damaged = recoveryMigrator.History().Single();
+        Require(damaged.Restored && !damaged.CanRollback && damaged.RestoredAtUtc == null,
+            "A damaged timestamp must not hide the record or permit repeat rollback.");
+
+        DevCachePublishFailureChecks(fixture, paths);
 
         Console.WriteLine("PASS: isolated dev-cache migration enforces overlap/space/reparse gates, copies+verifies, persists receipts, and rolls back env vars safely.");
+    }
+
+    private static void DevCachePublishFailureChecks(string fixture, DevCacheEnvironmentPaths paths)
+    {
+        foreach (var mode in new[] { "retry", "replaced", "foreign", "committed", "concurrent" })
+        {
+            var dir = Directory.CreateDirectory(Path.Combine(fixture, "publish-" + mode)).FullName;
+            var source = Directory.CreateDirectory(Path.Combine(dir, "source")).FullName;
+            var target = Directory.CreateDirectory(Path.Combine(dir, "target")).FullName;
+            File.WriteAllText(Path.Combine(source, "payload"), "original");
+            var env = new MemoryEnvironmentStore();
+            env.Set("PIP_CACHE_DIR", source);
+            var migration = new DevCacheMigration(Path.Combine(dir, "receipts"), env, paths);
+            var plan = migration.Prepare("pip", target, CancellationToken.None);
+            var manual = Path.Combine(dir, "manual");
+            env.BeforeSet = (name, destination) =>
+            {
+                if (mode == "replaced")
+                {
+                    Directory.Move(destination, destination + ".saved");
+                    Directory.CreateDirectory(destination);
+                }
+                if (mode == "replaced" || mode == "foreign")
+                    File.WriteAllText(Path.Combine(destination, "external"), "preserve");
+                if (mode == "committed") env.Values[name] = destination;
+                if (mode == "concurrent") env.Values[name] = manual;
+                throw new IOException("Simulated late write failure.");
+            };
+            var failure = ExpectAndReturn<IOException>(() => migration.Execute(plan, CancellationToken.None),
+                "A failed configuration commit must be reported.");
+            env.BeforeSet = null;
+            Require(File.ReadAllText(Path.Combine(source, "payload")) == "original", "Keep original cache.");
+            var pending = Directory.GetDirectories(target, ".DiskDesk-*-pending");
+            if (mode == "retry")
+            {
+                Require(!Directory.Exists(plan.Destination) && pending.Length == 1 && failure.Message.Contains(pending[0]) &&
+                    File.ReadAllText(Path.Combine(pending[0], "payload")) == "original" &&
+                    env.Get(plan.EnvVar) == source && migration.History().Count == 0, "Park only the verified unused copy.");
+                var retryPlan = migration.Prepare("pip", target, CancellationToken.None);
+                var result = migration.Execute(retryPlan, CancellationToken.None);
+                Require(result.Destination == plan.Destination && env.Get(plan.EnvVar) == result.Destination &&
+                    migration.History().Single().CanRollback && Directory.Exists(pending[0]), "Retry at the same path without losing the parked copy.");
+                continue;
+            }
+            Require(pending.Length == 0 && Directory.Exists(plan.Destination), "Do not move an uncertain or active target.");
+            if (mode == "committed")
+                Require(env.Get(plan.EnvVar) == plan.Destination && migration.History().Single().CanRollback,
+                    "Keep the live destination and its receipt if a setter throws after writing.");
+            else if (mode == "concurrent")
+                Require(env.Get(plan.EnvVar) == manual, "Do not overwrite a concurrent edit.");
+            else
+                Require(File.ReadAllText(Path.Combine(plan.Destination, "external")) == "preserve",
+                    "Do not alter a replacement directory or newly added files.");
+        }
+        Console.WriteLine("PASS: late cache publication failures, safe retry, changed targets, live destinations and rollback timestamps.");
     }
 
     private static void WriteForgedReceipt(string receiptsDir, string fileStem, string id, string toolId, string envVar, string destination)
