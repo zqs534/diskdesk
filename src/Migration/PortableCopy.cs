@@ -131,6 +131,14 @@ namespace DiskDesk
                 this.digest = digest;
             }
 
+            internal bool IsRevision(CopyObject stamp) { return identity.SameRevision(stamp); }
+
+            internal void WriteContent(BinaryWriter writer)
+            {
+                writer.Write(digest != null);
+                if (digest != null) writer.Write(digest);
+            }
+
             public bool Matches(ReadStamp other)
             {
                 if (digest == null) return other.digest == null && identity.SameObject(other.identity);
@@ -141,6 +149,23 @@ namespace DiskDesk
             {
                 if (digest == null) return other.digest == null;
                 return other.digest != null && digest.SequenceEqual(other.digest);
+            }
+        }
+
+        internal static string Fingerprint(Dictionary<string, ReadStamp> stamps)
+        {
+            using (var sha = SHA256.Create())
+            using (var sink = new CryptoStream(System.IO.Stream.Null, sha, CryptoStreamMode.Write))
+            using (var writer = new BinaryWriter(sink))
+            {
+                foreach (var item in stamps.OrderBy(p => p.Key, StringComparer.Ordinal))
+                {
+                    writer.Write(item.Key);
+                    item.Value.WriteContent(writer);
+                }
+                writer.Flush();
+                sink.FlushFinalBlock();
+                return Convert.ToBase64String(sha.Hash);
             }
         }
 
@@ -172,6 +197,8 @@ namespace DiskDesk
                 using (var stream = Stream(path))
                 {
                     var before = CopyObject.ReadStream(stream, path);
+                    if (!FileIdentity.SingleStream(stream.SafeFileHandle))
+                        throw new IOException("文件存在附加数据流或无法核实：" + path);
                     if (stream.Length != entry.Bytes || File.GetLastWriteTimeUtc(path) != entry.Changed)
                         throw new IOException("读取时文件已变化：" + entry.Relative);
                     var digest = Hash(stream, token, bytes);

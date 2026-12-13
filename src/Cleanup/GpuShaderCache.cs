@@ -8,7 +8,15 @@ namespace DiskDesk
     {
         public const string Category = "gpu-cache";
         public const string Title = "GPU 着色器缓存";
-        public const string Rule = "DirectX、NVIDIA、AMD、Intel 的用户态可再生着色器缓存（最后修改超过 7 天的普通文件，无需提权并跳过占用文件）。";
+        public const string Rule = "DirectX、NVIDIA、AMD、Intel 的用户态可再生着色器缓存（仅顶层 .bin、.nv、.toc 文件，最后修改超过 7 天，无需提权并跳过占用文件）。";
+
+        internal static bool Allowed(string path)
+        {
+            var extension = Path.GetExtension(path);
+            return extension.Equals(".bin", StringComparison.OrdinalIgnoreCase) ||
+                extension.Equals(".nv", StringComparison.OrdinalIgnoreCase) ||
+                extension.Equals(".toc", StringComparison.OrdinalIgnoreCase);
+        }
 
         private sealed class ShaderSpec
         {

@@ -415,7 +415,7 @@ namespace DiskDesk
             return list.OrderByDescending(item => item.MigratedAtUtc ?? "", StringComparer.Ordinal).ToArray();
         }
 
-        public DevCacheMigrationReceipt Rollback(string receiptId)
+        public DevCacheMigrationReceipt Rollback(string receiptId, DevCacheMigrationReceipt confirmed)
         {
             if (String.IsNullOrWhiteSpace(receiptId)) throw new ArgumentNullException("receiptId");
             using (LockReceipts())
@@ -437,6 +437,11 @@ namespace DiskDesk
                 DevCacheSpec matchedSpec;
                 if (receipt == null || !TryMatchWhitelistedSpec(receipt, path, out matchedSpec))
                     throw new InvalidOperationException("迁移回执未通过白名单或结构校验，拒绝回滚。");
+                if (confirmed == null || !confirmed.CanRollback || receipt.Id != confirmed.Id || receipt.ToolId != confirmed.ToolId ||
+                    receipt.EnvVar != confirmed.EnvVar || receipt.Source != confirmed.Source ||
+                    receipt.Destination != confirmed.Destination || receipt.HadPreviousValue != confirmed.HadPreviousValue ||
+                    receipt.PreviousValue != confirmed.PreviousValue)
+                    throw new InvalidOperationException("迁移记录与确认内容不一致，请刷新后重新确认。");
                 receipt.ReceiptPath = path;
 
                 var marker = RestoredMarkerPath(path);

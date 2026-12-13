@@ -38,7 +38,16 @@ try {
         if ($LASTEXITCODE) { throw "Test compilation failed (exit $LASTEXITCODE)." }
         if ($entry -eq 'ReadOnlyChecks') { & $checkExe $fixture }
         elseif ($entry -eq 'ExpansionChecks') { & $checkExe $testRoot (Join-Path $fixture 'Link') }
-        else { & $checkExe $testRoot }
+        else {
+            $streams = New-Item -ItemType Directory -Path (Join-Path $testRoot 'stream-check')
+            foreach ($name in 'plain.bin','annotated.bin') {
+                [IO.File]::WriteAllBytes((Join-Path $streams.FullName $name), [byte[]]::new(4096))
+            }
+            $annotated = Join-Path $streams.FullName 'annotated.bin'
+            Set-Content -LiteralPath $annotated -Stream FixtureNote -Value 'unique'
+            & $checkExe $testRoot
+            if ((Get-Content -LiteralPath $annotated -Stream FixtureNote) -ne 'unique') { throw 'Lost named stream' }
+        }
         if ($LASTEXITCODE) { throw "Fixture tests failed (exit $LASTEXITCODE)." }
     }
 } finally {

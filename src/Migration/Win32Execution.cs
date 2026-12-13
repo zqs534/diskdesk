@@ -17,6 +17,9 @@ namespace DiskDesk
     {
         [DataMember] public Guid Id { get; private set; }
         [DataMember] public string AppKey { get; private set; }
+        [DataMember] internal string Fingerprint { get; private set; }
+        [DataMember] internal string Version { get; private set; }
+        [DataMember] internal string Publisher { get; private set; }
         [DataMember] public string Name { get; private set; }
         [DataMember] public string Source { get; private set; }
         [DataMember] public string Destination { get; private set; }
@@ -37,6 +40,9 @@ namespace DiskDesk
             Id = id;
             AppKey = plan.AppKey;
             Name = plan.AppName;
+            Fingerprint = plan.Fingerprint;
+            Version = plan.Version;
+            Publisher = plan.Publisher;
             Source = plan.Source;
             Destination = plan.Destination;
             SourceKey = plan.SourceKey;
@@ -92,7 +98,33 @@ namespace DiskDesk
                 RequirePrivateDirectory(Path.GetDirectoryName(plan.Destination));
                 requireClosed(plan.Source);
                 plan.Verify(apps(token), token);
-                PortableCopy.Execute(plan.CopyLayout, token, progress);
+                var park = PortableCopy.ExecuteWithRecovery(plan.CopyLayout, token, progress, null);
+                try
+                {
+                    return SwitchInstallation(plan, apps, token, progress);
+                }
+                catch (OperationCanceledException error)
+                {
+                    var pending = Path.Combine(Path.GetDirectoryName(plan.Destination), ".DiskDesk-" + Guid.NewGuid().ToString("N") + "-pending");
+                    try
+                    {
+                        plan.CheckRoots();
+                        plan.VerifyTree(plan.Source, true, CancellationToken.None);
+                        if (park == null) throw new IOException("无法核实目标身份。");
+                        park(pending);
+                    }
+                    catch (Exception failure)
+                    {
+                        throw new IOException("已取消，目标副本需人工核对：" + plan.Destination + " · " + failure.Message, error);
+                    }
+                    throw new OperationCanceledException("已取消，可重新预览并重试。副本保留在 " + pending, error);
+                }
+            }
+        }
+
+        private Win32MigrationReceipt SwitchInstallation(Win32MigrationPlan plan,
+            Func<CancellationToken, IReadOnlyList<InstalledApp>> apps, CancellationToken token, Action<string> progress)
+        {
                 var destinationKey = CopyObject.ReadPath(plan.Destination, true).Key;
                 RequirePrivateDirectory(plan.Destination);
                 plan.VerifyTree(plan.Destination, false, token);
@@ -147,7 +179,6 @@ namespace DiskDesk
                     if (error is OperationCanceledException) throw;
                     throw new IOException("迁移失败，原安装路径已恢复。目标副本保留在 " + receipt.Destination + "。 " + error.Message, error);
                 }
-            }
         }
 
         public IReadOnlyList<Win32MigrationReceipt> List()
@@ -191,14 +222,21 @@ namespace DiskDesk
             foreach (var item in records)
             {
                 token.ThrowIfCancellationRequested();
-                try { item.Status = InspectHistory(item, installed); }
+                try { item.Status = InspectHistory(item, installed, token); }
                 catch (IOException) { item.Status = "无法核实"; }
                 catch (UnauthorizedAccessException) { item.Status = "无权核实"; }
             }
             return records;
         }
 
-        private string InspectHistory(Win32MigrationReceipt item, IReadOnlyList<InstalledApp> installed)
+        private static void VerifyContent(Win32MigrationReceipt item, string folder, CancellationToken token)
+        {
+            if (String.IsNullOrEmpty(item.Fingerprint) ||
+                PortableCopy.Fingerprint(PortableCopy.ReadTreeStamps(folder, token)) != item.Fingerprint)
+                throw new IOException("目录内容与迁移时不一致或缺少原始指纹，已停止操作：" + folder);
+        }
+
+        private string InspectHistory(Win32MigrationReceipt item, IReadOnlyList<InstalledApp> installed, CancellationToken token)
         {
             var path = RecordPath(item.Id);
             if (Exists(path + ".restored")) return "已回滚";
@@ -215,11 +253,17 @@ namespace DiskDesk
                 return "副本缺失";
             }
             if (backup && item.CleanupStarted) return "副本冲突";
+            if (String.IsNullOrEmpty(item.Fingerprint)) return "旧记录缺少内容指纹，请手动核对";
             try { CheckRegistration(item, installed); }
             catch (IOException) { return "登记已变化"; }
             RequirePrivateDirectory(Path.GetDirectoryName(item.Source));
             var folder = backup ? item.Backup : item.CleaningBackup;
             if (CopyObject.ReadPath(folder, true).Key != item.SourceKey) return "副本已变化";
+            if (backup)
+            {
+                try { VerifyContent(item, folder, token); }
+                catch (IOException) { return "副本内容异常"; }
+            }
             if (!Exists(item.Source))
             {
                 item.CanRollback = backup;
@@ -232,6 +276,7 @@ namespace DiskDesk
             {
                 if (!Exists(item.Destination)) return "目标目录缺失";
                 CheckDestination(item);
+                VerifyContent(item, item.Destination, token);
             }
             catch (IOException) { return "目标目录异常"; }
             catch (UnauthorizedAccessException) { return "目标目录无权访问"; }
@@ -263,6 +308,8 @@ namespace DiskDesk
                 requireClosed(saved.Source);
                 requireClosed(saved.Destination);
                 token.ThrowIfCancellationRequested();
+                if (Exists(saved.Backup)) VerifyContent(saved, saved.Backup, token);
+                token.ThrowIfCancellationRequested();
                 Restore(saved);
                 MarkOutcome(saved, ".restored");
                 CopyObject.RemoveOwnedJunction(saved.ParkedLink, saved.LinkKey, saved.Destination);
@@ -272,7 +319,10 @@ namespace DiskDesk
         private static void CheckRegistration(Win32MigrationReceipt receipt, IReadOnlyList<InstalledApp> installed)
         {
             var matches = installed.Where(app => String.Equals(app.Key, receipt.AppKey, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
-            if (matches.Length != 1 || !SamePath(Win32MigrationPlan.Normalize(matches[0].Location), receipt.Source))
+            Win32MigrationPlan.CheckSourceScope(installed, receipt.AppKey, receipt.Source);
+            if (matches.Length != 1 || String.IsNullOrEmpty(receipt.Fingerprint) ||
+                matches[0].Name != receipt.Name || matches[0].Version != receipt.Version ||
+                matches[0].Publisher != receipt.Publisher || !SamePath(Win32MigrationPlan.Normalize(matches[0].Location), receipt.Source))
                 throw new IOException("当前安装登记与迁移记录不一致。");
         }
 

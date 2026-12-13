@@ -337,7 +337,7 @@ namespace DiskDesk
             win32Status = pending;
             Render();
             try { win32Status = await action(operation.Token); }
-            catch (OperationCanceledException) { win32Status = "Win32 操作已取消。"; }
+            catch (OperationCanceledException error) { win32Status = "Win32 操作已取消。 " + error.Message; }
             catch (Exception error) { win32Status = "Win32 操作未完成 · " + error.Message; }
             if (applying)
             {

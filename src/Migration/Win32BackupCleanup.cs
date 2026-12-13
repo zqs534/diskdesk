@@ -73,7 +73,11 @@ namespace DiskDesk
                 var folder = CheckCleanupScope(saved, apps(token));
                 using (CopyObject.PinDirectory(saved.Source, saved.LinkKey, saved.Destination))
                 using (CopyObject.PinDirectory(saved.Destination, saved.DestinationKey))
-                    return new Win32BackupCleanupPlan(this, saved, folder, ReadBackup(folder, saved.SourceKey, token));
+                {
+                    var entries = ReadBackup(folder, saved.SourceKey, token);
+                    VerifyCopies(saved, folder, token);
+                    return new Win32BackupCleanupPlan(this, saved, folder, entries);
+                }
             }
         }
 
@@ -104,8 +108,10 @@ namespace DiskDesk
                     }))
                         throw new IOException("回滚副本在预览后发生变化，未删除任何文件。请重新预览。");
                     token.ThrowIfCancellationRequested();
+                    var live = VerifyCopies(saved, folder, token);
+                    token.ThrowIfCancellationRequested();
                     plan.Consume();
-                    return DeleteBackup(plan, saved, folder, token);
+                    return DeleteBackup(plan, saved, folder, token, live);
                 }
             }
         }
@@ -156,7 +162,19 @@ namespace DiskDesk
             return entries.OrderBy(entry => entry.Relative, StringComparer.OrdinalIgnoreCase).ToList();
         }
 
-        private Win32BackupCleanupResult DeleteBackup(Win32BackupCleanupPlan plan, Win32MigrationReceipt saved, string folder, CancellationToken token)
+        private static Dictionary<string, PortableCopy.ReadStamp> VerifyCopies(Win32MigrationReceipt saved, string folder, CancellationToken token)
+        {
+            var live = PortableCopy.ReadTreeStamps(saved.Destination, token);
+            var backup = PortableCopy.ReadTreeStamps(folder, token);
+            if (PortableCopy.Fingerprint(live) != saved.Fingerprint ||
+                (SamePath(folder, saved.Backup) && backup.Count != live.Count) ||
+                backup.Any(pair => !live.ContainsKey(pair.Key) || !pair.Value.SameContent(live[pair.Key])))
+                throw new IOException("目标或备份内容与迁移时不一致，已停止清理。");
+            return live;
+        }
+
+        private Win32BackupCleanupResult DeleteBackup(Win32BackupCleanupPlan plan, Win32MigrationReceipt saved, string folder,
+            CancellationToken token, Dictionary<string, PortableCopy.ReadStamp> live)
         {
             var result = new Win32BackupCleanupResult { RemainingFolder = folder };
             var before = ReadFreeSpace(folder);
@@ -179,8 +197,15 @@ namespace DiskDesk
                     {
                         token.ThrowIfCancellationRequested();
                         var path = Path.Combine(folder, entry.Relative);
-                        if (!CopyObject.RemoveBackupEntry(path, entry.Directory, entry.Stamp))
-                            throw new IOException("文件被占用、身份已变化或目录仍有内容，已停止清理：" + path);
+                        var counterpart = Path.Combine(saved.Destination, entry.Relative);
+                        using (var locked = entry.Directory ? null : File.Open(counterpart, FileMode.Open, FileAccess.Read, FileShare.Read))
+                        {
+                            PortableCopy.ReadStamp expected;
+                            if (!live.TryGetValue(entry.Relative, out expected) ||
+                                (locked != null && !expected.IsRevision(CopyObject.ReadStream(locked, counterpart))) ||
+                                !CopyObject.RemoveBackupEntry(path, entry.Directory, entry.Stamp))
+                                throw new IOException("文件被占用、身份已变化或目录仍有内容，已停止清理：" + path);
+                        }
                         if (entry.Directory) result.DeletedDirectories++;
                         else result.DeletedFiles++;
                     }

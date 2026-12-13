@@ -32,7 +32,7 @@
 - **Windows 应用错误报告**：`%LocalAppData%\Microsoft\Windows\WER\ReportArchive` 与 `ReportQueue` 中最后修改超过 7 天的普通文件。
 - **纯缓存（Chromium 浏览器）**：仅识别 Chrome 与 Edge（`Default` 及 `Profile <数字>` 配置目录）下 `Cache\Cache_Data` 顶层目录中符合文件名规则与魔数文件头的网页缓存文件（`index`、`data_0`–`data_3`、16 位十六进制 Simple Cache 条目），浏览器进程运行时拒绝清理。
 - **Electron 应用缓存**：覆盖 VS Code、Discord、Slack、Obsidian、飞书（含 `Feishu`、`Lark`、`LarkShell` 进程检测）漫游数据目录中的 `Cache\Cache_Data`、`Cache`、`Code Cache\js`、`Code Cache\wasm`、`GPUCache`，严格校验进程未运行与缓存魔数，不触碰设置、聊天记录或扩展目录。
-- **用户态 GPU 着色器缓存**：免提权识别 `%LocalAppData%` 下 DirectX（`D3DSCache`）、NVIDIA（`DXCache`、`GLCache`）、AMD（`DxCache`、`GLCache`）与 Intel（`ShaderCache`）中超过 7 天的普通缓存文件，自动跳过正被占用的文件。
+- **用户态 GPU 着色器缓存**：免提权识别 `%LocalAppData%` 下 DirectX（`D3DSCache`）、NVIDIA（`DXCache`、`GLCache`）、AMD（`DxCache`、`GLCache`）与 Intel（`ShaderCache`）顶层超过 7 天的 `.bin`、`.nv`、`.toc` 普通文件，自动跳过正被占用的文件。
 - **当前卷回收站**：通过 Windows Shell（`IShellItem` / `IFileOperation`）枚举当前用户 SID 下的 `$R*` 普通文件，不清理回收站中的文件夹。
 - **逐文件核对、只读预演与单次确认**：进入「清理预览」可逐文件勾选；点击「仅预演」在不删文件、不消耗计划的前提下复核对象身份与进程状态（「预演记录」保留最近 12 条）；实际清理前后实测卷可用空间净变化。
 
@@ -47,6 +47,8 @@
 - **Store 应用迁移**：调用 Windows `Appx` 模块读取可移除的 Store 签名主应用与已登记联机 `AppxVolume`；预览冻结应用与目标卷标识，执行前复核状态再调用 `Move-AppxPackage` 移动并核验位置。
 - **绿色软件复制**：先只读检查文件树、目标空间与 FAT32 单文件 4 GiB 上限；复制写入目标父目录下的 `.DiskDesk-<GUID>` 暂存目录，逐文件 `CopyFileExW` + SHA-256 校验通过后发布为目标目录，始终保留源目录。
 - **可逆 Win32 软件迁移、历史与两阶段备份清理**：
+  - 新迁移记录保存原目录的 SHA-256 内容指纹。回滚要求备份完整，永久清理还要求目标内容与迁移时一致。软件更新或生成新文件后可能无法自动清理。旧记录缺少指纹时保留历史和文件，需手动核对。
+  - 切换期间取消操作时，程序核对原安装路径和副本，确认安全后将副本保留在目标父目录的 `.DiskDesk-<id>-pending` 中，允许重新预览并重试。
   - 仅允许具有明确安装路径的 `CurrentUser`（`HKCU`）且位于 `%LocalAppData%` 内的软件执行实际迁移（其余软件与手工填写路径仅限只读预览校验）；双端强制本机固定 NTFS 卷并校验目录访问控制列表与进程关闭。
   - 复制并整树 SHA-256 校验后，在 `data\win32-migrations\<GUID>.json` 持久化回执，原目录重命名为 `.DiskDesk-<GUID>-backup` 回滚副本，并在原路径建立 NTFS 目录联接；支持一键回滚与两阶段副本清理（先确认可用并预览实际分配空间 `AllocationSize`，再二次确认将 `-backup` 重命名为 `-cleanup` 并逐项核对删除）。
 - **开发缓存「环境变量迁移」向导**：
@@ -70,7 +72,7 @@
 ### 9. 用户目录重复文件查找与安全去重
 - **敏感目录硬性拦截**：仅允许扫描普通个人数据目录（如下载、文档、照片、项目资料），在校验与遍历双端硬性拦截盘符根目录、重解析点/云占位符、`Windows`、`Program Files`、`Program Files (x86)`、`ProgramData`、`$Recycle.Bin`、`System Volume Information` 及用户 `AppData` 目录（含子目录）。
 - **三阶段查重管线**：按可配最小阈值（默认 1 MiB，可选 1 / 10 / 50 / 100 MiB）跳过 0 字节、非普通文件与重解析点/云占位符，按精确文件大小分组 → 读取 `FileIdInfo` 折叠同一物理文件的 NTFS 硬链接（绝不将硬链接误判为重复副本）→ 对超过 128 KiB 文件先经 `CreateFile(..., FILE_FLAG_OPEN_REPARSE_POINT)` 句柄做首尾 64 KiB 采样剪枝再流式计算全量 SHA-256（并前后复核文件身份），按可释放空间降序排列结果。
-- **选择与预演**。智能预选仅作用于已展开的组。多处硬链接的文件禁止勾选，预计可释放空间只计入可删除的副本。更改勾选后，旧预演结果立即失效。
+- **选择与预演**。查重会排除带有 NTFS 附加数据流或无法确认流信息的文件。智能预选仅作用于已展开的组。多处硬链接的文件禁止勾选，预计可释放空间只计入可删除的副本。更改勾选后，旧预演结果立即失效。
 - **保留副本保护**。预演和实际删除时，程序都会核验至少一份未勾选副本的身份和 SHA-256，并在处理整组期间锁定该副本。无法锁定并核验时跳过整组。程序在独占句柄上再次核对待删文件的身份和内容，支持中途取消并返回已删除统计。
 
 ---

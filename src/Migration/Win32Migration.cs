@@ -22,6 +22,9 @@ namespace DiskDesk
         public bool UsesManualPath { get { return String.IsNullOrWhiteSpace(registeredPath); } }
         internal string AppKey { get { return appKey; } }
         internal string AppName { get { return appName; } }
+        internal string Version { get { return version; } }
+        internal string Publisher { get { return publisher; } }
+        internal string Fingerprint { get { return PortableCopy.Fingerprint(entries); } }
         internal CopyPlan CopyLayout { get { return layout; } }
         internal string SourceKey { get { return sourceRoot.Key; } }
 
@@ -104,7 +107,7 @@ namespace DiskDesk
             return matching[0];
         }
 
-        private static void CheckSourceScope(IReadOnlyList<InstalledApp> apps, string key, string source)
+        internal static void CheckSourceScope(IReadOnlyList<InstalledApp> apps, string key, string source)
         {
             var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
             if (!String.IsNullOrEmpty(windows) && PortableCopy.Within(windows, source))

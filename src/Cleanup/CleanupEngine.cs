@@ -52,6 +52,8 @@ namespace DiskDesk
 
         public bool Contains(string file)
         {
+            if (Kind == CleanupSourceKind.GpuShaderCache)
+                return GpuShaderCache.Allowed(file) && String.Equals(System.IO.Path.GetDirectoryName(file), Path, StringComparison.OrdinalIgnoreCase);
             return IsCache ? String.Equals(System.IO.Path.GetDirectoryName(file), Path, StringComparison.OrdinalIgnoreCase)
                 : file.StartsWith(Path.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
         }
@@ -209,10 +211,10 @@ namespace DiskDesk
                 };
                 foreach (var source in GpuSources())
                 {
-                    var summary = scanner.MeasureCandidate(drive, source.Path, cutoff, token, constructCandidate: path =>
+                    var summary = scanner.MeasureCandidate(drive, source.Path, cutoff, token, topLevelOnly: true, constructCandidate: path =>
                     {
                         FileIdentity ignored;
-                        return FileIdentity.Read(path, out ignored, CacheFormat.None);
+                        return source.Contains(path) && FileIdentity.Read(path, out ignored, CacheFormat.None);
                     });
                     gpu.Count += summary.Count;
                     gpu.Bytes += summary.Bytes;
@@ -289,7 +291,7 @@ namespace DiskDesk
                         return;
                     }
                     if (seen.Add(path)) files.Add(new CleanupFile(source, System.IO.Path.GetFileName(path), path, identity, null));
-                }, topLevelOnly: source.IsCache, constructCandidate: source.IsCache
+                }, topLevelOnly: source.IsCache || source.Kind == CleanupSourceKind.GpuShaderCache, constructCandidate: source.IsCache
                     ? (Func<string, bool>)(path => ChromiumCache.Format(path) != CacheFormat.None) : null);
                 if (summary.Note != null) notes.Add(source.Name + "：" + summary.Note);
             }
@@ -511,7 +513,7 @@ namespace DiskDesk
             links = 0;
             using (var handle = CreateFile(NativePath(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
             {
-                if (!InspectWithLinks(handle, path, false, out identity, out links)) return false;
+                if (!InspectWithLinks(handle, path, false, out identity, out links) || !SingleStream(handle)) return false;
                 physicalKey = identity.PhysicalKey;
                 return true;
             }
@@ -627,9 +629,21 @@ namespace DiskDesk
                 && ChromiumCache.Verify(format, path, size, header);
         }
 
+        // FILE_STREAM_INFO: require exactly the unnamed data stream. Fail closed on unsupported volumes.
+        [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx")]
+        private static extern bool StreamInfo(SafeFileHandle handle, int kind, [Out] byte[] buffer, int size);
+
+        internal static bool SingleStream(SafeFileHandle handle)
+        {
+            var data = new byte[512];
+            return StreamInfo(handle, 7, data, data.Length) && BitConverter.ToInt32(data, 0) == 0 &&
+                BitConverter.ToInt32(data, 4) == 14 && Encoding.Unicode.GetString(data, 24, 14) == "::$DATA";
+        }
+
         private static bool VerifyHandleSha256(SafeFileHandle handle, byte[] expectedSha256, CancellationToken token)
         {
             if (expectedSha256 == null) return true;
+            if (!SingleStream(handle)) return false;
             var buffer = new byte[65536];
             using (var sha = SHA256.Create())
             {

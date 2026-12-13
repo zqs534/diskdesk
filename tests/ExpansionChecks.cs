@@ -125,9 +125,6 @@ internal static class ExpansionChecks
         var receipt = migration.Execute(plan, apps, CancellationToken.None, null);
         Require(File.GetAttributes(original).HasFlag(FileAttributes.ReparsePoint) && File.ReadAllText(payload) == "approved test data",
             "Cutover must preserve the opening path and use a junction.");
-        File.WriteAllText(Path.Combine(receipt.Destination, "app.dat"), "new test data");
-        Require(File.ReadAllText(payload) == "new test data" && File.ReadAllText(Path.Combine(receipt.Backup, "app.dat")) == "approved test data",
-            "The old path must use the destination while retaining the original for recovery.");
         var restarted = new Win32Migration(journal, fixture, path => { });
         var saved = restarted.List().Single();
         var active = restarted.History(apps, CancellationToken.None).Single();
@@ -135,6 +132,28 @@ internal static class ExpansionChecks
             active.Status == "已迁移" && active.CanRollback && active.CanClean, "Active history must identify both paths and actions.");
         var invalid = restarted.History(token => new InstalledApp[0], CancellationToken.None).Single();
         Require(!invalid.CanRollback && !invalid.CanClean, "Missing registration must disable history actions.");
+        var approval = restarted.PreviewBackupCleanup(saved, apps, true, CancellationToken.None);
+        var liveFile = Path.Combine(receipt.Destination, "app.dat");
+        var oldFile = Path.Combine(receipt.Backup, "app.dat");
+        File.Delete(liveFile);
+        Expect<IOException>(() => restarted.CleanBackup(approval, apps, true, CancellationToken.None), "Lost live file must protect backup.");
+        File.WriteAllText(liveFile, "new test data");
+        Expect<IOException>(() => restarted.CleanBackup(approval, apps, true, CancellationToken.None), "Changed live file must protect backup.");
+        var changedLive = restarted.History(apps, CancellationToken.None).Single();
+        Require(changedLive.CanRollback && !changedLive.CanClean && File.ReadAllText(payload) == "new test data" &&
+            File.ReadAllText(oldFile) == "approved test data", "A changed destination only permits recovery.");
+        File.Delete(oldFile);
+        Require(!restarted.History(apps, CancellationToken.None).Single().CanRollback, "Empty backup cannot roll back.");
+        Expect<IOException>(() => restarted.Rollback(saved, apps, CancellationToken.None), "Missing backup content.");
+        File.WriteAllText(oldFile, "modified test data");
+        Expect<IOException>(() => restarted.Rollback(saved, apps, CancellationToken.None), "Changed backup content.");
+        File.WriteAllText(oldFile, "approved test data");
+        app.Version = "2";
+        Expect<IOException>(() => restarted.Rollback(saved, apps, CancellationToken.None), "Changed version.");
+        app.Version = "1";
+        var otherApp = new InstalledApp { Key = "CurrentUser|other", Location = original };
+        Expect<IOException>(() => restarted.Rollback(saved, token => new[] { app, otherApp }, CancellationToken.None), "Shared registration.");
+        Require(File.ReadAllText(payload) == "new test data", "Blocked rollbacks must leave live path alone.");
         restarted.Rollback(saved, apps, CancellationToken.None);
         Require(!File.GetAttributes(original).HasFlag(FileAttributes.ReparsePoint) && File.ReadAllText(payload) == "approved test data" &&
             File.ReadAllText(Path.Combine(receipt.Destination, "app.dat")) == "new test data",
@@ -206,6 +225,12 @@ internal static class ExpansionChecks
         Require(!Directory.EnumerateFileSystemEntries(fixture, ".DiskDesk-*-link").Any() &&
             File.ReadAllText(payload) == "approved test data", "Late cancellation must restore the original and remove only its link.");
 
+        Require(!Directory.Exists(cancelledPlan.Destination) && Directory.GetDirectories(cancelledTarget, ".DiskDesk-*-pending").Length == 1,
+            "Late cancellation must park only the verified copy.");
+        var retryPlan = Win32MigrationPlan.Create(registration, app.Key, "", cancelledTarget, CancellationToken.None);
+        var retried = migration.Execute(retryPlan, apps, CancellationToken.None, null);
+        migration.Rollback(retried, apps, CancellationToken.None);
+        Console.WriteLine("PASS: live loss, backup integrity, registration drift and late cancellation retry.");
         var lostTarget = Directory.CreateDirectory(Path.Combine(fixture, "lost-target")).FullName;
         var lostPlan = Win32MigrationPlan.Create(registration, app.Key, "", lostTarget, CancellationToken.None);
         var lost = migration.Execute(lostPlan, apps, CancellationToken.None, null);
@@ -254,6 +279,7 @@ internal static class ExpansionChecks
         Expect<IOException>(() => migration.CleanBackup(staleCopy, apps, true, CancellationToken.None),
             "Even a same-size file edit with the original timestamp must invalidate the approval.");
         Require(File.ReadAllText(backupFile) == "modified test data", "A file edited since preview must be preserved.");
+        File.WriteAllText(backupFile, "approved test data");
         var junction = Path.Combine(toClean.Backup, "unexpected-link");
         MigrationJunction.Create(junction, toClean.Destination);
         Expect<IOException>(() => migration.PreviewBackupCleanup(toClean, apps, true, CancellationToken.None),
@@ -731,11 +757,11 @@ function Set-Partition {
         Require(history.Count == 1 && history[0].Id == pipReceipt.Id && !history[0].Restored,
             "History must list applied migration receipt.");
 
-        var rolledBack = migrator.Rollback(pipReceipt.Id);
+        var rolledBack = migrator.Rollback(pipReceipt.Id, pipReceipt);
         Require(rolledBack.Restored && env.Get("PIP_CACHE_DIR") == null && !env.Values.ContainsKey("PIP_CACHE_DIR") &&
             Directory.Exists(pipSource) && Directory.Exists(pipReceipt.Destination),
             "Rollback must clear previously unset env var and keep both source and copied destination folders.");
-        Expect<InvalidOperationException>(() => migrator.Rollback(pipReceipt.Id),
+        Expect<InvalidOperationException>(() => migrator.Rollback(pipReceipt.Id, pipReceipt),
             "Duplicate rollback of pip receipt must be rejected.");
 
         // 3. Rollback restoring an existing prior env value (GRADLE_USER_HOME).
@@ -753,6 +779,12 @@ function Set-Partition {
             "Execute must update GRADLE_USER_HOME to migrated copy.");
 
         var originalJson = File.ReadAllText(gradleReceipt.ReceiptPath);
+        var displayed = migrator.History().Single(item => item.Id == gradleReceipt.Id);
+        var replacedJson = originalJson.Replace("ExistingGradleHome", "AnotherGradleHome");
+        File.WriteAllText(gradleReceipt.ReceiptPath, replacedJson);
+        Expect<InvalidOperationException>(() => migrator.Rollback(displayed.Id, displayed), "Changed receipt after confirmation.");
+        Require(env.Get("GRADLE_USER_HOME") == displayed.Destination, "Changed receipt must not alter configuration.");
+        File.WriteAllText(gradleReceipt.ReceiptPath, originalJson);
         var oldField = "\"PreviousValue\":" + JsonStringOrNull(customGradlePrev);
         Require(originalJson.Contains(oldField), "Fixture must target the actual previous value.");
         foreach (var forged in new[] {
@@ -763,14 +795,14 @@ function Set-Partition {
             File.WriteAllText(gradleReceipt.ReceiptPath, forged);
             Require(migrator.History().Any(r => r.Id == gradleReceipt.Id && r.Invalid && !r.CanRollback),
                 "Invalid previous values must disable rollback.");
-            Expect<InvalidOperationException>(() => migrator.Rollback(gradleReceipt.Id), "Reject forged previous value.");
+            Expect<InvalidOperationException>(() => migrator.Rollback(gradleReceipt.Id, gradleReceipt), "Reject forged previous value.");
             Require(env.Get("GRADLE_USER_HOME") == gradleReceipt.Destination, "Never write a forged previous value.");
         }
         File.WriteAllText(gradleReceipt.ReceiptPath, originalJson);
-        var restoredGradle = migrator.Rollback(gradleReceipt.Id);
+        var restoredGradle = migrator.Rollback(gradleReceipt.Id, gradleReceipt);
         Require(restoredGradle.Restored && env.Get("GRADLE_USER_HOME") == customGradlePrev,
             "Rollback must restore the prior user env var value verbatim.");
-        Expect<InvalidOperationException>(() => migrator.Rollback(gradleReceipt.Id),
+        Expect<InvalidOperationException>(() => migrator.Rollback(gradleReceipt.Id, gradleReceipt),
             "Duplicate rollback of gradle receipt must be rejected.");
 
         // 4. Secondary migration and manual env override must block stale receipts from overwriting current env value.
@@ -790,7 +822,7 @@ function Set-Partition {
         Require(latestCargo.CanRollback && !latestCargo.Superseded &&
             !olderCargo.CanRollback && olderCargo.Superseded && olderCargo.StatusLabel.Contains("已被后续配置覆盖"),
             "Older receipt must be marked superseded when a second migration updates CARGO_HOME.");
-        Expect<InvalidOperationException>(() => migrator.Rollback(cargoReceipt1.Id),
+        Expect<InvalidOperationException>(() => migrator.Rollback(cargoReceipt1.Id, cargoReceipt1),
             "Rolling back a superseded receipt must be rejected.");
         Require(env.Get("CARGO_HOME") == cargoReceipt2.Destination,
             "Rejected superseded rollback must leave current CARGO_HOME untouched.");
@@ -800,15 +832,15 @@ function Set-Partition {
         Require(manualHistory.Single(r => r.Id == cargoReceipt2.Id).Superseded &&
             !manualHistory.Single(r => r.Id == cargoReceipt2.Id).CanRollback,
             "Manually changing env var must mark active receipt as superseded.");
-        Expect<InvalidOperationException>(() => migrator.Rollback(cargoReceipt2.Id),
+        Expect<InvalidOperationException>(() => migrator.Rollback(cargoReceipt2.Id, cargoReceipt2),
             "Rollback must reject when env var was manually changed to another path.");
 
         // Restore CARGO_HOME back to cargoReceipt2.Destination, roll back receipt2, then receipt1 becomes current and can roll back.
         env.Set("CARGO_HOME", cargoReceipt2.Destination);
-        migrator.Rollback(cargoReceipt2.Id);
+        migrator.Rollback(cargoReceipt2.Id, cargoReceipt2);
         Require(env.Get("CARGO_HOME") == cargoReceipt1.Destination,
             "Rolling back latest cargo migration must restore stage1 destination.");
-        migrator.Rollback(cargoReceipt1.Id);
+        migrator.Rollback(cargoReceipt1.Id, cargoReceipt1);
         Require(env.Get("CARGO_HOME") == null,
             "Once latest cargo migration rolled back, prior receipt becomes active and can roll back cleanly.");
 
@@ -917,7 +949,7 @@ function Set-Partition {
 
         foreach (var badId in new[] { idNonWhitelist, idMismatchPair, idNullTool, idNullEnv, idGuidMismatch, idRelativeDest, idUncDest, idDriveRootDest, idTraversalMid, idTraversalEnd, idGuidFormatFile, idMalformed })
         {
-            Expect<InvalidOperationException>(() => tamperMigrator.Rollback(badId),
+            Expect<InvalidOperationException>(() => tamperMigrator.Rollback(badId, null),
                 "Rollback must reject tampered or invalid receipt " + badId);
         }
         Require(tamperEnv.Get("PATH") == forgedDest &&
@@ -945,7 +977,7 @@ function Set-Partition {
             "Execute must update NUGET_PACKAGES before compensation test.");
 
         var commitEx = ExpectAndReturn<IOException>(
-            () => failingMigrator.Rollback(nugetReceipt.Id),
+            () => failingMigrator.Rollback(nugetReceipt.Id, nugetReceipt),
             "Marker commit failure must propagate IOException.");
         Require(commitEx.Message.Contains("补偿恢复") &&
             commitEx.Message.Contains(nugetReceipt.EnvVar) &&
@@ -971,7 +1003,7 @@ function Set-Partition {
             replacedTemp = tmp;
             throw new IOException("simulated commit failure");
         });
-        Expect<IOException>(() => concurrentRollback.Rollback(nugetReceipt.Id), "Report concurrent marker failure.");
+        Expect<IOException>(() => concurrentRollback.Rollback(nugetReceipt.Id, nugetReceipt), "Report concurrent marker failure.");
         Require(compEnv.Get("NUGET_PACKAGES") == manual && File.ReadAllText(replacedTemp) == "foreign",
             "Compensation must preserve external env changes and replaced temp files.");
         compEnv.Set("NUGET_PACKAGES", nugetReceipt.Destination);
@@ -980,7 +1012,7 @@ function Set-Partition {
         Directory.CreateDirectory(nugetReceipt.ReceiptPath + ".tmp");
         var initialReceipt = File.ReadAllText(nugetReceipt.ReceiptPath);
         var recoveryMigrator = new DevCacheMigration(compReceiptsDir, compEnv, paths);
-        var recoveredReceipt = recoveryMigrator.Rollback(nugetReceipt.Id);
+        var recoveredReceipt = recoveryMigrator.Rollback(nugetReceipt.Id, nugetReceipt);
         Require(File.ReadAllText(reservedTemp) == "reserved" && initialReceipt == File.ReadAllText(nugetReceipt.ReceiptPath)
             && recoveryMigrator.History()[0].Restored, "Committed marker suffices without overwriting existing files.");
         Require(recoveredReceipt.Restored && compEnv.Get("NUGET_PACKAGES") == prevNuget &&

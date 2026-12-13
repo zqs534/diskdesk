@@ -356,7 +356,7 @@ namespace DiskDesk
                 return;
             try
             {
-                var updated = devCacheMigration.Rollback(receipt.Id);
+                var updated = devCacheMigration.Rollback(receipt.Id, receipt);
                 selectedDevCacheReceiptId = updated.Id;
                 devCacheStatus = "已回滚 " + updated.EnvVar + " 至 " + updated.PreviousDisplay + "。请新开终端或重启 IDE 以使恢复生效。";
                 RefreshDevCacheAfterChange();

@@ -23,6 +23,10 @@ internal static class CleanupChecks
     public static void Main(string[] args)
     {
         var root = args[0];
+        var streams = DuplicateFinder.Scan(Path.Combine(root, "stream-check"), 512, CancellationToken.None,
+            null, new DuplicatePathEnvironment { BlockGenericUsersAppData = false });
+        Require(streams.ScannedFiles == 2 && streams.Groups.Count == 0, "Named streams must prevent duplicate deletion.");
+        Console.WriteLine("PASS: duplicate scan excludes files with independent named streams.");
         var picked = new CleanupSource("test1", "Selected", Path.Combine(root, "Selected"));
         var ignored = new CleanupSource("test2", "Unselected", Path.Combine(root, "Unselected"));
         Directory.CreateDirectory(picked.Path);
@@ -244,6 +248,8 @@ internal static class CleanupChecks
             Directory.CreateDirectory(dir);
 
         var oldD3d = OldFile(d3d, "old.bin", 512);
+        var textFile = OldFile(d3d, "report.txt", 512);
+        var nestedFile = OldFile(Directory.CreateDirectory(Path.Combine(d3d, "other")).FullName, "nested.bin", 512);
         var lockedD3d = OldFile(d3d, "locked.bin", 256);
         var youngD3d = Path.Combine(d3d, "young.bin");
         File.WriteAllBytes(youngD3d, new byte[128]);
@@ -283,7 +289,7 @@ internal static class CleanupChecks
             }
             Require(outcome.Deleted == 1 && outcome.Skipped == 2 && !File.Exists(oldD3d),
                 "GPU cleanup must delete only approved unchanged unlocked shader cache files.");
-            Require(new[] { lockedD3d, youngD3d, oldNv, tamperedAmd, hardLink, outsideShader }.All(File.Exists),
+            Require(new[] { textFile, nestedFile, lockedD3d, youngD3d, oldNv, tamperedAmd, hardLink, outsideShader }.All(File.Exists),
                 "Locked, fresh, unchecked, tampered, hard-linked, and junction-outside files must remain.");
             Console.WriteLine("PASS: GPU shader caches enforce 7-day cutoff, DryRun, lock/tamper skipping, and link protection.");
         }
