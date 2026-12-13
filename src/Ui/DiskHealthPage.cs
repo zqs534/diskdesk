@@ -31,7 +31,7 @@ namespace DiskDesk
                 }));
             }
             Heading("磁盘健康（SMART）",
-                "仅通过 Windows 内置 WMI 接口只读获取磁盘健康状态、温度、通电时长、磨损度与读写错误；受权限、USB 外置盒或虚拟化限制无法读取时自动降级说明。",
+                "通过 Windows 存储接口和 WMI 只读检测。支持的 NVMe 磁盘还会读取 SMART 健康日志。未提供的指标显示为未知。",
                 actions);
 
             if (!String.IsNullOrEmpty(healthStatus)) AddNote(healthStatus);
@@ -79,7 +79,12 @@ namespace DiskDesk
             top.Children.Add(titleRow);
             body.Children.Add(top);
 
-            ui.LabelIn(body, "接口：" + disk.BusType + "  ·  介质：" + disk.MediaType + "  ·  SMART 预测失败：" + disk.PredictFailureDisplay,
+            var windowsStatus = disk.PhysicalHealthStatus == 0 ? "正常" : disk.PhysicalHealthStatus == 1 ? "警告" :
+                disk.PhysicalHealthStatus == 2 ? "异常" : "未知";
+            var healthSignal = disk.NvmeWarning.HasValue
+                ? "NVMe 关键警告：" + (disk.NvmeWarning.Value == 0 ? "无" : "0x" + disk.NvmeWarning.Value.ToString("X2"))
+                : "SMART 故障预测：" + disk.PredictFailureDisplay;
+            ui.LabelIn(body, "Windows 存储状态：" + windowsStatus + "  ·  接口：" + disk.BusType + "  ·  介质：" + disk.MediaType + "  ·  " + healthSignal,
                 12, ui.Muted, new Thickness(0, 6, 0, 8));
 
             var metrics = new Grid();
@@ -89,7 +94,7 @@ namespace DiskDesk
             metrics.ColumnDefinitions.Add(new ColumnDefinition());
             AddHealthMetric(metrics, 0, "当前温度", disk.TemperatureDisplay);
             AddHealthMetric(metrics, 1, "通电时长", disk.PowerOnDisplay);
-            AddHealthMetric(metrics, 2, "磨损度", disk.WearDisplay);
+            AddHealthMetric(metrics, 2, disk.NvmeWarning.HasValue ? "寿命已用（估计）" : "磨损度", disk.WearDisplay);
             AddHealthMetric(metrics, 3, "读写错误", disk.ErrorsDisplay);
             body.Children.Add(metrics);
 

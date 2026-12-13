@@ -863,6 +863,32 @@ internal static class ReadOnlyChecks
 
     private static void DiskHealthMonitorChecks()
     {
+        var page = new byte[560];
+        page[0] = page[4] = 48;
+        page[8] = 3;
+        page[12] = page[16] = 2;
+        page[24] = 40;
+        page[29] = 2;
+        var nv = new DiskHealthInfo();
+        Require(!NvmeHealth.Parse(page, page.Length, nv), "Reject an empty SMART page.");
+        page[49] = 52;
+        page[50] = 1;
+        page[53] = 1;
+        Buffer.BlockCopy(BitConverter.GetBytes(1851L), 0, page, 176, 8);
+        Require(!NvmeHealth.Parse(page, 559, nv), "Reject truncated health log.");
+        page[24] = 41;
+        Require(!NvmeHealth.Parse(page, 560, nv), "Reject out-of-range offset.");
+        page[24] = 40;
+        Require(NvmeHealth.Parse(page, 560, nv) && nv.TemperatureCelsius == 35 &&
+            nv.WearPercent == 1 && nv.PowerOnHours == 1851 && nv.NvmeWarning == 0, "Decode NVMe health log.");
+        page[48] = 4;
+        page[184] = 1;
+        var critical = new DiskHealthInfo { TemperatureCelsius = 42 };
+        Require(NvmeHealth.Parse(page, 560, critical) && critical.TemperatureCelsius == 42 &&
+            !critical.PowerOnHours.HasValue, "Preserve WMI data and reject overflowing hour counts.");
+        DiskHealthMonitor.Evaluate(critical);
+        Require(critical.Level == DiskHealthLevel.Critical, "NVMe critical warning must take precedence.");
+        Console.WriteLine("PASS: NVMe SMART data, length, offset, overflow and critical warnings.");
         var mockReport = new DiskHealthReport
         {
             CheckedAt = new DateTime(2026, 12, 13, 16, 15, 0),

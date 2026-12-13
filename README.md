@@ -66,7 +66,8 @@
 - **默认开启路径脱敏**：内置 HTML 字符防注入转义与用户名替换，默认将路径中的当前用户名片段（兼容 `C:\Users\<name>\` 及大小写变体）替换为 `<USER>`；面对自定义 `UserProfile`（如 `D:\Profiles\<name>\Desktop`）保留原盘符与父目录前缀，仅替换用户名段（输出 `D:\Profiles\<USER>\Desktop`）。
 
 ### 8. 磁盘健康只读检测（SMART / WMI）
-- 仅通过 Windows 内置 `System.Management`（WMI）只读查询 `\\.\root\Microsoft\Windows\Storage` 下 `MSFT_PhysicalDisk`、`MSFT_StorageReliabilityCounter` 并辅以 `Win32_DiskDrive` 与 `\\.\root\WMI` `MSStorageDriver_FailurePredictStatus`，展示磁盘编号/型号、接口（NVMe/SATA/USB 等）、介质（SSD/HDD/未知）、容量、综合健康徽章（健康 / 警告 / 异常 / 未知）、SMART 预测失败标志、温度、通电时长、磨损度与读写错误计数，支持取消检测与重新检测。
+- 通过 Windows WMI 获取磁盘型号、容量、接口、存储状态和设备支持的可靠性指标。单个设备无法提供关联数据时，仍展示已获取的基础信息。
+- 对能通过唯一标识、容量和总线类型匹配到设备号的 NVMe 磁盘，使用 Windows 存储属性查询只读获取 SMART 健康日志，补充温度、通电小时数、预计寿命已用比例及关键警告。无需安装额外驱动或修改系统权限。指标可用性取决于设备和驱动。
 - **受限环境优雅降级**：在 `asInvoker` 普通权限、USB 外置桥接芯片、RAID 或虚拟机环境中若无法获取有效可靠性指标（或控制器仅返回全 null 空计数器），状态明确归为「未知」并附带 `DegradedReason` 降级原因与备份建议，**绝不误报“健康”**。
 
 ### 9. 用户目录重复文件查找与安全去重

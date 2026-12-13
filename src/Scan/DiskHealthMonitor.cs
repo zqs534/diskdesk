@@ -26,6 +26,7 @@ namespace DiskDesk
         public int? PhysicalHealthStatus { get; set; }
         public bool HasSeriousOperationalError { get; set; }
         public bool? PredictFailure { get; set; }
+        public byte? NvmeWarning { get; set; }
         public int? TemperatureCelsius { get; set; }
         public long? PowerOnHours { get; set; }
         public int? WearPercent { get; set; }
@@ -135,12 +136,14 @@ namespace DiskDesk
             var pnpByIndex = ReadDiskPnpIds(token);
             string wmiSmartNote;
             var predictMap = ReadWmiPredictFailures(token, out wmiSmartNote);
+            var numbers = ReadDiskNumbers(token);
 
             try
             {
                 var scope = new ManagementScope(StorageNamespace);
                 using (var searcher = new ManagementObjectSearcher(scope,
-                    new ObjectQuery("SELECT DeviceId,FriendlyName,Model,Size,BusType,MediaType,HealthStatus,OperationalStatus FROM MSFT_PhysicalDisk")))
+                    // Projected rows can lack the WMI instance path required by GetRelated.
+                    new ObjectQuery("SELECT * FROM MSFT_PhysicalDisk")))
                 using (var rows = searcher.Get())
                 {
                     foreach (ManagementBaseObject row in rows)
@@ -148,7 +151,7 @@ namespace DiskDesk
                         using (row)
                         {
                             token.ThrowIfCancellationRequested();
-                            var disk = BuildDiskInfo(row, pnpByIndex, predictMap, wmiSmartNote);
+                            var disk = BuildDiskInfo(row, numbers, pnpByIndex, predictMap, wmiSmartNote);
                             report.Disks.Add(disk);
                         }
                     }
@@ -169,7 +172,8 @@ namespace DiskDesk
 
             if (report.Disks.Count == 0 && String.IsNullOrEmpty(report.Notice))
                 report.Notice = "当前环境未返回可用物理磁盘健康记录（可能处于受限虚拟机环境）。";
-            else if (!String.IsNullOrEmpty(wmiSmartNote) && String.IsNullOrEmpty(report.Notice))
+            else if (!String.IsNullOrEmpty(wmiSmartNote) && String.IsNullOrEmpty(report.Notice) &&
+                report.Disks.Any(d => !d.HasReliabilityCounter))
                 report.Notice = wmiSmartNote;
 
             report.Disks.Sort((a, b) =>
@@ -183,7 +187,42 @@ namespace DiskDesk
             return report;
         }
 
-        private static DiskHealthInfo BuildDiskInfo(ManagementBaseObject row,
+        private static Dictionary<string, int> ReadDiskNumbers(CancellationToken token)
+        {
+            var result = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                using (var query = new ManagementObjectSearcher(StorageNamespace, "SELECT * FROM MSFT_Disk"))
+                using (var rows = query.Get())
+                foreach (ManagementBaseObject row in rows)
+                using (row)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var key = Identity(row);
+                    int? number = NullableInt(row, "Number");
+                    if (key != null && number.HasValue && number.Value >= 0)
+                        result[key] = result.ContainsKey(key) ? -1 : number.Value;
+                }
+                return result;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (ManagementException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (COMException) { }
+            catch (InvalidOperationException) { }
+            result.Clear();
+            return result;
+        }
+
+        private static string Identity(ManagementBaseObject row)
+        {
+            var id = SafeText(row, "UniqueId");
+            var size = SafeLong(row, "Size");
+            if (id.Length == 0 || size <= 0) return null;
+            return NullableInt(row, "BusType") + "|" + size + "|" + id;
+        }
+
+        private static DiskHealthInfo BuildDiskInfo(ManagementBaseObject row, Dictionary<string, int> numbers,
             Dictionary<string, string> pnpByIndex, Dictionary<string, bool> predictMap, string wmiSmartNote)
         {
             var deviceId = SafeText(row, "DeviceId");
@@ -204,7 +243,10 @@ namespace DiskDesk
 
             string pnpId;
             bool predict;
-            if (!String.IsNullOrEmpty(deviceId) && pnpByIndex.TryGetValue(deviceId, out pnpId) &&
+            int number = -1;
+            var key = Identity(row);
+            bool mapped = key != null && numbers.TryGetValue(key, out number) && number >= 0;
+            if (mapped && pnpByIndex.TryGetValue(number.ToString(CultureInfo.InvariantCulture), out pnpId) &&
                 TryMatchPredictFailure(pnpId, predictMap, out predict))
             {
                 info.PredictFailure = predict;
@@ -216,6 +258,8 @@ namespace DiskDesk
             {
                 try
                 {
+                    if (diskObj.Path == null || !diskObj.Path.IsInstance)
+                        throw new InvalidOperationException();
                     using (var counters = diskObj.GetRelated("MSFT_StorageReliabilityCounter"))
                     {
                         foreach (ManagementBaseObject counter in counters)
@@ -237,7 +281,11 @@ namespace DiskDesk
                         }
                     }
                     if (!info.HasReliabilityCounter)
-                        counterError = "设备或驱动未返回存储可靠性计数器（常见于 USB 外置盒、RAID 或虚拟磁盘）。";
+                        counterError = "Windows 未返回详细可靠性指标，可能受当前权限、驱动或设备支持限制。";
+                }
+                catch (InvalidOperationException)
+                {
+                    counterError = "Windows 未提供可用于关联查询的磁盘实例，已保留基础信息。";
                 }
                 catch (ManagementException ex)
                 {
@@ -253,6 +301,7 @@ namespace DiskDesk
                 }
             }
 
+            if (mapped && info.BusType == "NVMe") NvmeHealth.Read(number, info);
             if (!info.HasReliabilityCounter && !info.PredictFailure.HasValue)
             {
                 if (!String.IsNullOrEmpty(counterError))
@@ -484,6 +533,8 @@ namespace DiskDesk
             info.RiskReasons.Clear();
 
             var criticalReasons = new List<string>();
+            if (info.NvmeWarning.GetValueOrDefault() != 0)
+                criticalReasons.Add("NVMe 关键警告标志 0x" + info.NvmeWarning.Value.ToString("X2"));
             if (info.PredictFailure == true)
                 criticalReasons.Add("SMART 预测故障标志（PredictFailure）为异常");
             if (info.PhysicalHealthStatus == 2)
