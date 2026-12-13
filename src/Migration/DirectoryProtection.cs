@@ -1,0 +1,73 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+
+namespace DiskDesk
+{
+    // A snapshot is rebuilt at scan, rehearsal and execution boundaries.
+    internal sealed class DirectoryProtection
+    {
+        private readonly HashSet<string> roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        internal DirectoryProtection(IEnumerable<string> paths = null)
+        {
+            if (paths == null) return;
+            foreach (var path in paths)
+                if (!String.IsNullOrWhiteSpace(path)) roots.Add(Path.GetFullPath(path).TrimEnd('\\'));
+        }
+
+        internal static DirectoryProtection Read(Win32Migration win32, DevCacheMigration caches, string data)
+        {
+            var paths = new List<string> { data };
+            foreach (var item in win32.ReadReceipts(false))
+                paths.AddRange(new[] { item.Source, item.Destination, item.Backup, item.CleaningBackup, item.ParkedLink });
+            foreach (var item in caches.History())
+                if (!item.Invalid) paths.AddRange(new[] { item.Source, item.Destination });
+            return new DirectoryProtection(paths);
+        }
+
+        internal bool Contains(string path)
+        {
+            // Also cover unfinished copies and backups without a readable receipt.
+            if (path.IndexOf(@"\.DiskDesk-", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (roots.Count == 0) return false;
+            for (var p = path; !String.IsNullOrEmpty(p); p = Path.GetDirectoryName(p))
+                if (roots.Contains(p)) return true;
+            return false;
+        }
+
+        internal static IEnumerable<CleanupSource> StandardSources(string local)
+        {
+            if (String.IsNullOrWhiteSpace(local)) yield break;
+            yield return new CleanupSource("temp", "用户临时文件", Path.Combine(local, "Temp"));
+            var wer = Path.Combine(local, "Microsoft", "Windows", "WER");
+            yield return new CleanupSource("archive", "已归档的应用错误报告", Path.Combine(wer, "ReportArchive"));
+            yield return new CleanupSource("queue", "待处理的应用错误报告", Path.Combine(wer, "ReportQueue"));
+        }
+
+        internal static string MigrationBlock(string local, params string[] paths)
+        {
+            if (String.IsNullOrWhiteSpace(local)) return "无法核实缓存目录范围。";
+            var unsafeRoots = StandardSources(local).Concat(GpuShaderCache.Sources(Path.GetPathRoot(local), local))
+                .Select(source => source.Path).ToList();
+            unsafeRoots.Add(Path.Combine(local, @"Google\Chrome\User Data"));
+            unsafeRoots.Add(Path.Combine(local, @"Microsoft\Edge\User Data"));
+            if (String.Equals(local, Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                StringComparison.OrdinalIgnoreCase))
+            {
+                unsafeRoots.Add(Path.GetTempPath().TrimEnd('\\'));
+                var roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                if (!String.IsNullOrWhiteSpace(roaming))
+                    unsafeRoots.AddRange(ChromiumCache.ElectronSources(Path.GetPathRoot(roaming), roaming,
+                        CancellationToken.None, includeMissing: true).Select(source => source.Path));
+            }
+            foreach (var path in paths)
+                if (path.IndexOf(@"\.DiskDesk-", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    unsafeRoots.Any(root => PortableCopy.Within(root, path) || PortableCopy.Within(path, root)))
+                    return "迁移路径与临时文件、缓存或迁移工作目录重叠：" + path;
+            return null;
+        }
+    }
+}

@@ -121,6 +121,17 @@ internal static class ExpansionChecks
         var journal = Path.Combine(fixture, "journal");
         Func<CancellationToken, System.Collections.Generic.IReadOnlyList<InstalledApp>> apps = token => registration;
         var migration = new Win32Migration(journal, fixture, path => { });
+        var temp = Directory.CreateDirectory(Path.Combine(fixture, "Temp")).FullName;
+        var unsafePlan = Win32MigrationPlan.Create(registration, app.Key, "", temp, CancellationToken.None);
+        Expect<IOException>(() => migration.Execute(unsafePlan, apps, CancellationToken.None, null),
+            "Temporary cleanup directories must not receive an installation.");
+        Require(!Directory.Exists(unsafePlan.Destination) &&
+            DirectoryProtection.MigrationBlock(fixture, Path.Combine(temp, "source"), target) != null,
+            "Block both source and target in cleanup areas.");
+        var conflict = new InstalledApp { Key = "CurrentUser|other-target", Name = "Other", Location = target };
+        Expect<IOException>(() => Win32MigrationPlan.Create(new[] { app, conflict }, app.Key, "", target, CancellationToken.None),
+            "Reject a destination inside another registered application.");
+        File.SetLastWriteTimeUtc(payload, DateTime.UtcNow.AddDays(-12));
         var plan = Win32MigrationPlan.Create(registration, app.Key, "", target, CancellationToken.None);
         var receipt = migration.Execute(plan, apps, CancellationToken.None, null);
         Require(File.GetAttributes(original).HasFlag(FileAttributes.ReparsePoint) && File.ReadAllText(payload) == "approved test data",
@@ -133,6 +144,30 @@ internal static class ExpansionChecks
         var invalid = restarted.History(token => new InstalledApp[0], CancellationToken.None).Single();
         Require(!invalid.CanRollback && !invalid.CanClean, "Missing registration must disable history actions.");
         var approval = restarted.PreviewBackupCleanup(saved, apps, true, CancellationToken.None);
+        foreach (var path in new[] { saved.Backup, saved.CleaningBackup, saved.Destination, Path.Combine(saved.Destination, "child") })
+        {
+            conflict.Location = path;
+            Expect<IOException>(() => restarted.CleanBackup(approval, token => new[] { app, conflict }, true, CancellationToken.None),
+                "A late overlapping registration must stop backup cleanup.");
+            Expect<IOException>(() => restarted.Rollback(saved, token => new[] { app, conflict }, CancellationToken.None),
+                "A late overlapping registration must stop rollback.");
+        }
+        var fakeCaches = new DevCacheMigration(Path.Combine(fixture, "empty-cache-records"), new MemoryEnvironmentStore());
+        bool loadRecords = false;
+        Func<DirectoryProtection> policy = () => loadRecords
+            ? DirectoryProtection.Read(restarted, fakeCaches, journal) : new DirectoryProtection();
+        var cleanupEngine = new CleanupEngine(new DiskScanner(), Path.GetPathRoot(fixture),
+            new[] { new CleanupSource("temp", "Mock cleanup", fixture) }, false, protection: policy);
+        var candidates = cleanupEngine.Prepare(new[] { "temp" }, CancellationToken.None);
+        Require(candidates.Files.Count == 1 && candidates.Files.Single().Path == Path.Combine(saved.Destination, "app.dat"),
+            "Without records, reserved backup names must still be protected.");
+        loadRecords = true;
+        Require(cleanupEngine.Prepare(new[] { "temp" }, CancellationToken.None).Files.Count == 0 &&
+            cleanupEngine.DryRun(candidates, candidates.Files, CancellationToken.None).Eligible == 0 &&
+            cleanupEngine.Execute(candidates, CancellationToken.None, null, candidates.Files).Deleted == 0 &&
+            File.Exists(payload) && File.Exists(Path.Combine(saved.Backup, "app.dat")),
+            "Re-read records after preview and preserve both copies.");
+        Console.WriteLine("PASS: migration and cleanup share directory exclusions and reject conflicting registrations.");
         var liveFile = Path.Combine(receipt.Destination, "app.dat");
         var oldFile = Path.Combine(receipt.Backup, "app.dat");
         File.Delete(liveFile);

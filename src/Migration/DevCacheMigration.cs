@@ -286,6 +286,8 @@ namespace DiskDesk
                     return BlockedPlan(spec, source, "", "", hadPreviousValue, previousValue, "请选择目标目录。");
                 normalizedParent = PortableCopy.LocalPath(targetParent);
                 destination = Path.Combine(normalizedParent, spec.DefaultFolderName);
+                var conflict = DirectoryProtection.MigrationBlock(paths.LocalAppData, source, destination);
+                if (conflict != null) return BlockedPlan(spec, source, normalizedParent, destination, hadPreviousValue, previousValue, conflict);
 
                 var targetRoot = Path.GetPathRoot(normalizedParent);
                 var drive = new DriveInfo(targetRoot);
@@ -322,6 +324,8 @@ namespace DiskDesk
 
             using (LockReceipts())
             {
+                var conflict = DirectoryProtection.MigrationBlock(paths.LocalAppData, plan.Source, plan.Destination);
+                if (conflict != null) throw new IOException(conflict);
                 var targetRoot = Path.GetPathRoot(plan.TargetParent);
                 var drive = new DriveInfo(targetRoot);
                 if (!drive.IsReady || drive.DriveType != DriveType.Fixed)

@@ -43,6 +43,7 @@ namespace DiskDesk
         private bool closed;
 
         private readonly UiComponents ui;
+        private readonly Func<DirectoryProtection> migrationProtection;
 
         public Workspace(Window window, string snapshots, DiskScanner scanner, Func<string, CleanupEngine> cleanupForDrive = null,
             Func<CancellationToken, IReadOnlyList<InstalledApp>> readWin32Apps = null, Win32Migration win32Migration = null,
@@ -53,13 +54,14 @@ namespace DiskDesk
             ui = new UiComponents(window);
             this.scanner = scanner;
             this.inspectSpace = inspectSpace ?? SpaceDiagnostics.Inspect;
-            this.cleanupForDrive = cleanupForDrive ?? (root => CleanupEngine.ForDrive(scanner, root));
-            cleanupEngine = this.cleanupForDrive(scanDrive);
             this.readWin32Apps = readWin32Apps ?? (token => Inventory.ReadApps(token));
             var localApps = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             var snapshotDir = System.IO.Path.GetDirectoryName(snapshots);
             this.win32Migration = win32Migration ?? new Win32Migration(System.IO.Path.Combine(snapshotDir, "win32-migrations"), localApps);
             this.devCacheMigration = devCacheMigration ?? new DevCacheMigration(System.IO.Path.Combine(snapshotDir, "dev-cache-migrations"));
+            migrationProtection = () => DirectoryProtection.Read(this.win32Migration, this.devCacheMigration, snapshotDir);
+            this.cleanupForDrive = cleanupForDrive ?? (root => CleanupEngine.ForDrive(scanner, root, migrationProtection));
+            cleanupEngine = this.cleanupForDrive(scanDrive);
             this.diskHealthProvider = diskHealthProvider ?? new WmiDiskHealthProvider();
             store = new SnapshotStore(snapshots);
             content = (StackPanel)window.FindName("Content");

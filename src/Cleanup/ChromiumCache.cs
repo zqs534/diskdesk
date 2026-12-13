@@ -59,14 +59,15 @@ namespace DiskDesk
                 yield return path;
         }
 
-        public static IEnumerable<CleanupSource> ElectronSources(string drive, string roaming, CancellationToken token)
+        public static IEnumerable<CleanupSource> ElectronSources(string drive, string roaming, CancellationToken token,
+            bool includeMissing = false)
         {
             if (String.IsNullOrWhiteSpace(roaming)) yield break;
             foreach (var app in ElectronApps)
             {
                 token.ThrowIfCancellationRequested();
                 var appRoot = Path.Combine(roaming, app.Folder);
-                if (!DirectoryExistsOnDrive(drive, appRoot)) continue;
+                if (!includeMissing && !DirectoryExistsOnDrive(drive, appRoot)) continue;
                 foreach (var sub in ElectronCacheSubfolders)
                 {
                     token.ThrowIfCancellationRequested();

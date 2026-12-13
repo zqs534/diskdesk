@@ -53,6 +53,19 @@ namespace DiskDesk
             var field = PathField(setup, "个人数据目录（如下载、文档、照片或项目资料）", duplicateRoot,
                 "请选择要查找重复文件的个人文件夹", editable: NativeIdle);
 
+            var results = new StackPanel();
+            Action invalidate = () =>
+            {
+                if (duplicateScan == null && duplicateDryRun == null && duplicateOutcome == null) return;
+                duplicateScan = null;
+                duplicateDryRun = null;
+                duplicateOutcome = null;
+                duplicateVisibleGroups = 50;
+                results.Children.Clear();
+                duplicateStatus = "查重范围已更改，请重新扫描。";
+                duplicateProgressView.Text = duplicateStatus;
+                duplicateProgressView.Visibility = Visibility.Visible;
+            };
             var threshold = new ComboBox
             {
                 ItemsSource = DuplicateThresholds,
@@ -65,7 +78,9 @@ namespace DiskDesk
             threshold.SelectionChanged += (sender, args) =>
             {
                 var chosen = threshold.SelectedItem as ThresholdChoice;
-                if (chosen != null) duplicateMinBytes = chosen.Bytes;
+                if (chosen == null || chosen.Bytes == duplicateMinBytes) return;
+                duplicateMinBytes = chosen.Bytes;
+                invalidate();
             };
             var thresholdWrap = ui.WithLabel("最小文件阈值", threshold);
             thresholdWrap.Margin = new Thickness(0, 10, 0, 0);
@@ -76,6 +91,7 @@ namespace DiskDesk
             field.TextChanged += (sender, args) =>
             {
                 duplicateRoot = field.Text.Trim();
+                invalidate();
                 startBtn.IsEnabled = NativeIdle && !String.IsNullOrWhiteSpace(duplicateRoot);
             };
 
@@ -104,10 +120,11 @@ namespace DiskDesk
             setup.Children.Add(status);
             content.Children.Add(ui.Card(setup));
 
-            if (duplicateOutcome != null) content.Children.Add(DuplicateOutcomeCard(duplicateOutcome));
+            content.Children.Add(results);
+            if (duplicateOutcome != null) results.Children.Add(DuplicateOutcomeCard(duplicateOutcome));
             var preview = duplicateDryRun == null ? null : DuplicateDryRunCard(duplicateDryRun);
-            if (preview != null) content.Children.Add(preview);
-            if (duplicateScan != null) content.Children.Add(DuplicateResultsCard(duplicateScan, preview));
+            if (preview != null) results.Children.Add(preview);
+            if (duplicateScan != null) results.Children.Add(DuplicateResultsCard(duplicateScan, preview));
         }
 
         private void AddPresetFolderButton(WrapPanel row, string label, string basePath, string subFolder, TextBox field)
@@ -365,7 +382,7 @@ namespace DiskDesk
 
             try
             {
-                var scanned = await Task.Run(() => DuplicateFinder.Scan(target, threshold, operation.Token, ((IProgress<string>)progress).Report), operation.Token);
+                var scanned = await Task.Run(() => DuplicateFinder.Scan(target, threshold, operation.Token, ((IProgress<string>)progress).Report, protection: migrationProtection), operation.Token);
                 operation.Token.ThrowIfCancellationRequested();
                 if (duplicateOperation != operation) return;
                 duplicateScan = scanned;

@@ -27,6 +27,27 @@ internal static class CleanupChecks
             null, new DuplicatePathEnvironment { BlockGenericUsersAppData = false });
         Require(streams.ScannedFiles == 2 && streams.Groups.Count == 0, "Named streams must prevent duplicate deletion.");
         Console.WriteLine("PASS: duplicate scan excludes files with independent named streams.");
+        var guardedEngine = new CleanupEngine(new DiskScanner(), Path.GetPathRoot(root),
+            new[] { new CleanupSource("temp", "Mock", Path.Combine(root, "D3DSCache")) }, false, root, name => false);
+        Require(guardedEngine.Prepare(new[] { "temp", GpuShaderCache.Category }, CancellationToken.None).Files.Count == 0,
+            "Both GPU and ordinary cleanup must preserve files with named streams.");
+        Require(!guardedEngine.Preview(CancellationToken.None).Items.Any(x => x.Id == "temp" || x.Id == GpuShaderCache.Category),
+            "Files with additional streams must not inflate the cleanup preview.");
+        var guardedDir = Directory.CreateDirectory(Path.Combine(root, "guarded-duplicates")).FullName;
+        var active = Directory.CreateDirectory(Path.Combine(guardedDir, "live")).FullName;
+        var protectedFile = OldFile(active, "app.dat", 4096);
+        OldFile(guardedDir, "other.dat", 4096);
+        var policy = new DirectoryProtection();
+        var env = new DuplicatePathEnvironment { BlockGenericUsersAppData = false };
+        var scan = DuplicateFinder.Scan(guardedDir, 512, CancellationToken.None, null, env, () => policy);
+        var candidate = scan.Groups.Single().Entries.Single(e => e.Path == protectedFile);
+        var removal = DuplicateFinder.Prepare(scan, new[] { candidate });
+        policy = new DirectoryProtection(new[] { active });
+        Require(DuplicateFinder.DryRun(removal, CancellationToken.None).Eligible == 0 &&
+            DuplicateFinder.Execute(removal, CancellationToken.None).Deleted == 0 && File.Exists(protectedFile) &&
+            DuplicateFinder.Scan(guardedDir, 512, CancellationToken.None, null, env, () => policy).Groups.Count == 0,
+            "Duplicate cleanup must skip newly protected directories.");
+        Console.WriteLine("PASS: named stream cleanup exclusions and migration-aware duplicate scanning and deletion.");
         var picked = new CleanupSource("test1", "Selected", Path.Combine(root, "Selected"));
         var ignored = new CleanupSource("test2", "Unselected", Path.Combine(root, "Unselected"));
         Directory.CreateDirectory(picked.Path);

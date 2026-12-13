@@ -79,7 +79,7 @@ namespace DiskDesk
                 return "实际迁移仅支持具有明确安装路径的当前用户软件。";
             if (!InSourceScope(plan.Source))
                 return "实际迁移需要软件位于当前用户的本地应用数据目录中。";
-            return null;
+            return DirectoryProtection.MigrationBlock(sourceScope, plan.Source, plan.Destination);
         }
 
         public Win32MigrationReceipt Execute(Win32MigrationPlan plan, Func<CancellationToken, IReadOnlyList<InstalledApp>> apps,
@@ -139,7 +139,11 @@ namespace DiskDesk
                 MigrationJunction.Create(parked, plan.Destination);
                 var linkKey = CopyObject.ReadJunctionKey(parked, plan.Destination);
                 var receipt = new Win32MigrationReceipt(id, plan, destinationKey, linkKey);
-                try { Save(receipt); }
+                try
+                {
+                    CheckRegistration(receipt, apps(token));
+                    Save(receipt);
+                }
                 catch
                 {
                     CopyObject.RemoveOwnedJunction(parked, linkKey, plan.Destination);
@@ -186,7 +190,7 @@ namespace DiskDesk
             return ReadReceipts(true);
         }
 
-        private IReadOnlyList<Win32MigrationReceipt> ReadReceipts(bool backupsOnly)
+        internal IReadOnlyList<Win32MigrationReceipt> ReadReceipts(bool backupsOnly)
         {
             if (!Directory.Exists(journal)) return new Win32MigrationReceipt[0];
             CopyObject.ReadPath(journal, true);
@@ -320,6 +324,8 @@ namespace DiskDesk
         {
             var matches = installed.Where(app => String.Equals(app.Key, receipt.AppKey, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
             Win32MigrationPlan.CheckSourceScope(installed, receipt.AppKey, receipt.Source);
+            Win32MigrationPlan.CheckConflicts(installed, receipt.AppKey, receipt.Destination,
+                receipt.Backup, receipt.CleaningBackup, receipt.ParkedLink);
             if (matches.Length != 1 || String.IsNullOrEmpty(receipt.Fingerprint) ||
                 matches[0].Name != receipt.Name || matches[0].Version != receipt.Version ||
                 matches[0].Publisher != receipt.Publisher || !SamePath(Win32MigrationPlan.Normalize(matches[0].Location), receipt.Source))

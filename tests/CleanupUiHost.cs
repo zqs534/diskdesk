@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Linq;
+using System.Windows.Controls;
 using System.Threading;
 using System.Windows;
 using System.Windows.Markup;
@@ -28,7 +30,7 @@ internal static class CleanupUiHost
             };
             int diagnosticRuns = 0;
             var nextDriveStarted = new ManualResetEventSlim();
-            new Workspace(window, Path.Combine(root, "data", "snapshots"), scanner,
+            var workspace = new Workspace(window, Path.Combine(root, "data", "snapshots"), scanner,
                 drive => new CleanupEngine(scanner, drive, sources, false, Path.Combine(root, "FakeLocalAppData"), name => false), token =>
             {
                 token.ThrowIfCancellationRequested();
@@ -56,7 +58,52 @@ internal static class CleanupUiHost
                 });
                 return result;
             });
+            if (args.Length == 2 && args[1] == "--duplicate-scope")
+            {
+                workspace.CheckDuplicateScope(root);
+                return;
+            }
             app.Run(window);
+        }
+    }
+}
+
+namespace DiskDesk
+{
+    internal sealed partial class Workspace
+    {
+        private static System.Collections.Generic.IEnumerable<T> FixtureControls<T>(DependencyObject parent) where T : DependencyObject
+        {
+            foreach (var child in LogicalTreeHelper.GetChildren(parent).OfType<DependencyObject>())
+            {
+                if (child is T) yield return (T)child;
+                foreach (var nested in FixtureControls<T>(child)) yield return nested;
+            }
+        }
+
+        internal void CheckDuplicateScope(string root)
+        {
+            var dir = Directory.CreateDirectory(Path.Combine(root, Guid.NewGuid().ToString("N"))).FullName;
+            foreach (var name in new[] { "a.bin", "b.bin" })
+                File.WriteAllBytes(Path.Combine(dir, name), new byte[1048576]);
+            page = "重复文件";
+            foreach (bool changePath in new[] { true, false })
+            {
+                duplicateRoot = dir;
+                duplicateScan = DuplicateFinder.Scan(dir, duplicateMinBytes, CancellationToken.None, null,
+                    new DuplicatePathEnvironment { BlockGenericUsersAppData = false });
+                DuplicateFinder.ApplySmartSelection(duplicateScan, true);
+                var selected = duplicateScan.Groups.Single().Entries.Where(e => e.Selected);
+                duplicateDryRun = DuplicateFinder.DryRun(DuplicateFinder.Prepare(duplicateScan, selected), CancellationToken.None);
+                Render();
+                Func<bool> canDelete = () => FixtureControls<Button>(content)
+                    .Any(b => Object.Equals(b.Content, "确认删除所选副本") && b.IsEnabled);
+                if (!canDelete()) throw new Exception("Fixture did not start with an enabled delete button.");
+                if (changePath) FixtureControls<TextBox>(content).Single(x => x.Text == dir).Text = root;
+                else FixtureControls<ComboBox>(content).First().SelectedIndex = 2;
+                if (duplicateScan != null || duplicateDryRun != null || canDelete())
+                    throw new Exception("Stale duplicate selection after changing scan scope.");
+            }
         }
     }
 }

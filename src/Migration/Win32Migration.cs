@@ -55,7 +55,9 @@ namespace DiskDesk
                 throw new IOException("已登记安装目录，请使用该目录生成预览。");
             var source = PortableCopy.LocalPath(registered ?? manualSource);
             CheckSourceScope(apps, app.Key, source);
-            return new Win32MigrationPlan(app, PortableCopy.Prepare(source, target, token), token);
+            var layout = PortableCopy.Prepare(source, target, token);
+            CheckConflicts(apps, key, layout.Destination);
+            return new Win32MigrationPlan(app, layout, token);
         }
 
         public void Verify(IReadOnlyList<InstalledApp> apps, CancellationToken token)
@@ -78,6 +80,7 @@ namespace DiskDesk
                 !SamePath(app.Location ?? "", registeredPath))
                 throw new IOException("安装登记已变化，请重新读取软件并生成预览。");
             CheckSourceScope(apps, appKey, Source);
+            CheckConflicts(apps, appKey, Destination);
         }
 
         internal void VerifyTree(string root, bool sameFiles, CancellationToken token)
@@ -121,10 +124,15 @@ namespace DiskDesk
                 Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolder.ApplicationData };
             if (roots.Any(folder => SamePath(Environment.GetFolderPath(folder), source)) || SamePath(Path.GetTempPath().TrimEnd('\\'), source))
                 throw new IOException("请选择单个软件的目录。系统、用户或临时文件根目录不适用。");
+            CheckConflicts(apps, key, source);
+        }
+
+        internal static void CheckConflicts(IReadOnlyList<InstalledApp> apps, string key, params string[] folders)
+        {
             foreach (var other in apps.Where(app => !SamePath(app.Key, key)))
             {
                 var path = Normalize(other.Location);
-                if (path != null && path.Length > 3 && (PortableCopy.Within(path, source) || PortableCopy.Within(source, path)))
+                if (path != null && path.Length > 3 && folders.Any(folder => PortableCopy.Within(path, folder) || PortableCopy.Within(folder, path)))
                     throw new IOException("目录范围与另一项安装登记重叠：" + other.Name);
             }
         }

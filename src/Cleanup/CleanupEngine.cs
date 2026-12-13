@@ -143,6 +143,7 @@ namespace DiskDesk
     internal sealed class CleanupEngine
     {
         private readonly DiskScanner scanner;
+        private readonly Func<DirectoryProtection> protection;
         private readonly string drive;
         private readonly CleanupSource[] sources;
         private readonly CleanupSource recycle;
@@ -151,9 +152,10 @@ namespace DiskDesk
         private readonly Func<string, bool> browserRunning;
 
         public CleanupEngine(DiskScanner scanner, string drive, IEnumerable<CleanupSource> sources, bool includeRecycle,
-            string localCaches = null, Func<string, bool> browserRunning = null, string roamingCaches = null)
+            string localCaches = null, Func<string, bool> browserRunning = null, string roamingCaches = null, Func<DirectoryProtection> protection = null)
         {
             this.scanner = scanner;
+            this.protection = protection ?? (() => new DirectoryProtection());
             this.drive = drive;
             this.sources = sources.ToArray();
             this.localCaches = localCaches;
@@ -162,7 +164,7 @@ namespace DiskDesk
             if (includeRecycle) recycle = new CleanupSource("recycle", DiskLayout.DriveName(drive) + "回收站", Path.Combine(drive, "$Recycle.Bin"));
         }
 
-        public static CleanupEngine ForDrive(DiskScanner scanner, string drive)
+        public static CleanupEngine ForDrive(DiskScanner scanner, string drive, Func<DirectoryProtection> protection = null)
         {
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (!String.IsNullOrWhiteSpace(local) && !String.Equals(Path.GetPathRoot(local), drive, StringComparison.OrdinalIgnoreCase))
@@ -170,24 +172,21 @@ namespace DiskDesk
             var roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             if (!String.IsNullOrWhiteSpace(roaming) && !String.Equals(Path.GetPathRoot(roaming), drive, StringComparison.OrdinalIgnoreCase))
                 roaming = null;
-            var folders = new List<CleanupSource>();
-            if (!String.IsNullOrWhiteSpace(local))
-            {
-                folders.Add(new CleanupSource("temp", "用户临时文件", Path.Combine(local, "Temp")));
-                var wer = Path.Combine(local, "Microsoft", "Windows", "WER");
-                folders.Add(new CleanupSource("archive", "已归档的应用错误报告", Path.Combine(wer, "ReportArchive")));
-                folders.Add(new CleanupSource("queue", "待处理的应用错误报告", Path.Combine(wer, "ReportQueue")));
-            }
-            return new CleanupEngine(scanner, drive, folders, true, local, null, roaming);
+            return new CleanupEngine(scanner, drive, DirectoryProtection.StandardSources(local), true, local, null, roaming, protection);
         }
 
         public CleanupPreview Preview(CancellationToken token)
         {
+            var protectedPaths = protection();
             var preview = new CleanupPreview();
             var cutoff = DateTime.UtcNow.AddDays(-7);
             foreach (var source in sources)
             {
-                var summary = scanner.MeasureCandidate(drive, source.Path, cutoff, token);
+                var summary = scanner.MeasureCandidate(drive, source.Path, cutoff, token, constructCandidate: path =>
+                {
+                    FileIdentity ignored;
+                    return !protectedPaths.Contains(path) && FileIdentity.Read(path, out ignored);
+                });
                 if (summary.Note != null) preview.Notes.Add(source.Name + "：" + summary.Note);
                 if (summary.Count != 0)
                     preview.Items.Add(new CleanupItem
@@ -202,7 +201,7 @@ namespace DiskDesk
                 {
                     Id = ChromiumCache.Category, Name = ChromiumCache.Title, Category = "浏览器缓存", Rule = ChromiumCache.Rule
                 };
-                MeasureVerifiedCacheGroup(CacheSources(token), group, preview.Notes, token);
+                MeasureVerifiedCacheGroup(CacheSources(token), group, preview.Notes, token, protectedPaths);
                 preview.Items.Add(group);
 
                 var gpu = new CleanupItem
@@ -214,7 +213,7 @@ namespace DiskDesk
                     var summary = scanner.MeasureCandidate(drive, source.Path, cutoff, token, topLevelOnly: true, constructCandidate: path =>
                     {
                         FileIdentity ignored;
-                        return source.Contains(path) && FileIdentity.Read(path, out ignored, CacheFormat.None);
+                        return !protectedPaths.Contains(path) && source.Contains(path) && FileIdentity.Read(path, out ignored, CacheFormat.None);
                     });
                     gpu.Count += summary.Count;
                     gpu.Bytes += summary.Bytes;
@@ -229,7 +228,7 @@ namespace DiskDesk
                     Id = ChromiumCache.ElectronCategory, Name = ChromiumCache.ElectronTitle,
                     Category = "应用缓存", Rule = ChromiumCache.ElectronRule
                 };
-                MeasureVerifiedCacheGroup(ElectronCacheSources(token), electron, preview.Notes, token);
+                MeasureVerifiedCacheGroup(ElectronCacheSources(token), electron, preview.Notes, token, protectedPaths);
                 if (electron.Count != 0) preview.Items.Add(electron);
             }
             token.ThrowIfCancellationRequested();
@@ -247,7 +246,7 @@ namespace DiskDesk
             return preview;
         }
 
-        private void MeasureVerifiedCacheGroup(IEnumerable<CleanupSource> cacheSources, CleanupItem group, List<string> notes, CancellationToken token)
+        private void MeasureVerifiedCacheGroup(IEnumerable<CleanupSource> cacheSources, CleanupItem group, List<string> notes, CancellationToken token, DirectoryProtection protectedPaths)
         {
             foreach (var source in cacheSources)
             {
@@ -256,7 +255,7 @@ namespace DiskDesk
                     {
                         var format = ChromiumCache.Format(path);
                         FileIdentity ignored;
-                        return format != CacheFormat.None && FileIdentity.Read(path, out ignored, format);
+                        return !protectedPaths.Contains(path) && format != CacheFormat.None && FileIdentity.Read(path, out ignored, format);
                     });
                 group.Count += summary.Count;
                 group.Bytes += summary.Bytes;
@@ -266,6 +265,7 @@ namespace DiskDesk
 
         public CleanupPlan Prepare(IEnumerable<string> selected, CancellationToken token)
         {
+            var protectedPaths = protection();
             var wanted = new HashSet<string>(selected, StringComparer.Ordinal);
             var files = new List<CleanupFile>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -284,7 +284,7 @@ namespace DiskDesk
                 {
                     var format = source.IsCache ? ChromiumCache.Format(path) : CacheFormat.None;
                     FileIdentity identity;
-                    if (!source.Contains(path) || (source.IsCache && format == CacheFormat.None)
+                    if (protectedPaths.Contains(path) || !source.Contains(path) || (source.IsCache && format == CacheFormat.None)
                         || !FileIdentity.Read(path, out identity, format) || identity.Write > deadlineFileTime)
                     {
                         excluded++;
@@ -324,6 +324,7 @@ namespace DiskDesk
             var files = ApprovedFiles(plan, approved);
             token.ThrowIfCancellationRequested();
             var caches = CurrentCaches(files, token);
+            var protectedPaths = protection();
             var details = new List<string>();
             int eligible = 0;
             long bytes = 0;
@@ -331,7 +332,7 @@ namespace DiskDesk
             {
                 token.ThrowIfCancellationRequested();
                 CacheFormat format;
-                var reason = CheckScope(file, caches, out format);
+                var reason = CheckScope(file, caches, protectedPaths, out format);
                 FileIdentity current;
                 if (reason == null && (!FileIdentity.Read(file.Path, out current, format) || !current.Matches(file.Identity)))
                     reason = "文件已变化或无法完成只读核对";
@@ -355,6 +356,7 @@ namespace DiskDesk
             try
             {
                 var caches = CurrentCaches(files, token);
+                var protectedPaths = protection();
                 for (int i = 0; i < files.Count; i++)
                 {
                     if (token.IsCancellationRequested)
@@ -367,7 +369,7 @@ namespace DiskDesk
                     string message;
                     try
                     {
-                        message = DeleteApproved(file, caches);
+                        message = DeleteApproved(file, caches, protectedPaths);
                     }
                     catch (COMException error) { message = "Windows 回收站操作失败（0x" + error.ErrorCode.ToString("X8") + "）"; }
                     catch (IOException error) { message = error.Message; }
@@ -395,17 +397,18 @@ namespace DiskDesk
             return result;
         }
 
-        private string DeleteApproved(CleanupFile file, List<CleanupSource> caches)
+        private string DeleteApproved(CleanupFile file, List<CleanupSource> caches, DirectoryProtection protectedPaths)
         {
             CacheFormat format;
-            var reason = CheckScope(file, caches, out format);
+            var reason = CheckScope(file, caches, protectedPaths, out format);
             if (reason != null) return reason;
             return file.RecycleId != null ? RecycleItems.Delete(file) : FileIdentity.Delete(file, format);
         }
 
-        private string CheckScope(CleanupFile file, List<CleanupSource> caches, out CacheFormat format)
+        private string CheckScope(CleanupFile file, List<CleanupSource> caches, DirectoryProtection protectedPaths, out CacheFormat format)
         {
             format = CacheFormat.None;
+            if (protectedPaths.Contains(file.Path)) return "迁移或回滚目录受保护";
             if (!String.Equals(Path.GetPathRoot(file.Path), drive, StringComparison.OrdinalIgnoreCase) || !file.Source.Contains(file.Path))
                 return "文件已超出本次清理范围";
             if (file.RecycleId != null)
@@ -504,7 +507,7 @@ namespace DiskDesk
         {
             uint access = ReadAttributes | (format == CacheFormat.None ? 0 : ReadData);
             using (var handle = CreateFile(NativePath(path), access, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
-                return Inspect(handle, path, out identity) && IsCacheFile(handle, format, path, identity.Bytes);
+                return Inspect(handle, path, out identity) && SingleStream(handle) && IsCacheFile(handle, format, path, identity.Bytes);
         }
 
         public static bool TryReadPhysical(string path, out string physicalKey, out uint links, out FileIdentity identity)
@@ -605,6 +608,7 @@ namespace DiskDesk
                 if (handle.IsInvalid) return Reason(Marshal.GetLastWin32Error());
                 if (!Inspect(handle, file.Path, out current) || !current.Matches(file.Identity))
                     return "路径或文件自预览后已变化";
+                if (!SingleStream(handle)) return "存在附加数据流或无法确认文件流";
                 if (!IsCacheFile(handle, format, file.Path, current.Bytes))
                     return "文件头已变化或无法确认是缓存";
                 byte delete = 1;

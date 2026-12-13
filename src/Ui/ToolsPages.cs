@@ -165,6 +165,8 @@ namespace DiskDesk
             try
             {
                 var prepared = await Task.Run(() => PortableCopy.Prepare(source, parent, operation.Token));
+                var conflict = DirectoryProtection.MigrationBlock(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), prepared.Destination);
+                if (conflict != null) throw new System.IO.IOException(conflict);
                 operation.Token.ThrowIfCancellationRequested();
                 migrationPlan = prepared;
                 migrationStatus = "";
@@ -197,6 +199,8 @@ namespace DiskDesk
             bool failed = false;
             try
             {
+                var conflict = DirectoryProtection.MigrationBlock(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), plan.Destination);
+                if (conflict != null) throw new System.IO.IOException(conflict);
                 await Task.Run(() => PortableCopy.Execute(plan, operation.Token, ((IProgress<string>)progress).Report));
                 migratedFolder = plan.Destination;
                 migrationStatus = "";

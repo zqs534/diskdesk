@@ -81,6 +81,7 @@ namespace DiskDesk
 
     internal sealed class DuplicateScanResult
     {
+        internal Func<DirectoryProtection> Protection;
         public string Root { get; set; }
         public string DriveRoot { get; set; }
         public long MinBytes { get; set; }
@@ -199,14 +200,17 @@ namespace DiskDesk
         }
 
         public static DuplicateScanResult Scan(string folderPath, long minBytes, CancellationToken token,
-            Action<string> progress = null, DuplicatePathEnvironment env = null)
+            Action<string> progress = null, DuplicatePathEnvironment env = null, Func<DirectoryProtection> protection = null)
         {
             token.ThrowIfCancellationRequested();
             if (minBytes <= 0) throw new ArgumentOutOfRangeException("minBytes", "最小文件阈值必须大于 0 字节。");
             var activeEnv = env ?? DuplicatePathEnvironment.FromSystem();
             var root = ValidateScanRoot(folderPath, activeEnv);
+            var guarded = protection == null ? new DirectoryProtection() : protection();
+            if (guarded.Contains(root)) throw new IOException("迁移或回滚目录禁止查重。");
             var result = new DuplicateScanResult
             {
+                Protection = protection,
                 Root = root,
                 DriveRoot = Path.GetPathRoot(root),
                 MinBytes = minBytes
@@ -227,7 +231,7 @@ namespace DiskDesk
                 {
                     if (entry.IsDirectory)
                     {
-                        if (ProtectedReason(entryPath, activeEnv) != null)
+                        if (guarded.Contains(entryPath) || ProtectedReason(entryPath, activeEnv) != null)
                             result.SkippedProtected++;
                         else
                             folders.Push(entryPath);
@@ -505,6 +509,7 @@ namespace DiskDesk
         {
             token.ThrowIfCancellationRequested();
             var selected = new HashSet<DuplicateFileEntry>(plan.Files);
+            var guarded = plan.Scan.Protection == null ? new DirectoryProtection() : plan.Scan.Protection();
             EnforceKeepOnePerGroup(plan.Scan, selected);
             var groups = plan.Scan.Groups.ToDictionary(g => g.HashHex, StringComparer.Ordinal);
             foreach (var batch in plan.Files.GroupBy(e => e.GroupHash, StringComparer.Ordinal))
@@ -520,6 +525,11 @@ namespace DiskDesk
                     foreach (var file in batch)
                     {
                         token.ThrowIfCancellationRequested();
+                        if (guarded.Contains(file.Path))
+                        {
+                            record(file, "迁移或回滚目录受保护");
+                            continue;
+                        }
                         if (keeper == null)
                         {
                             record(file, "无法锁定并验证任何保留副本，已跳过整组");

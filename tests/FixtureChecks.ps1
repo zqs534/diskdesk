@@ -45,7 +45,13 @@ try {
             }
             $annotated = Join-Path $streams.FullName 'annotated.bin'
             Set-Content -LiteralPath $annotated -Stream FixtureNote -Value 'unique'
+            $gpuDir = New-Item -ItemType Directory -Path (Join-Path $testRoot 'D3DSCache')
+            $gpu = Join-Path $gpuDir.FullName 'note.bin'
+            [IO.File]::WriteAllBytes($gpu, [byte[]]::new(128))
+            Set-Content -LiteralPath $gpu -Stream FixtureNote -Value 'unique'
+            [IO.File]::SetLastWriteTimeUtc($gpu, [DateTime]::UtcNow.AddDays(-12))
             & $checkExe $testRoot
+            if ((Get-Content -LiteralPath $gpu -Stream FixtureNote) -ne 'unique') { throw 'Lost GPU named stream' }
             if ((Get-Content -LiteralPath $annotated -Stream FixtureNote) -ne 'unique') { throw 'Lost named stream' }
         }
         if ($LASTEXITCODE) { throw "Fixture tests failed (exit $LASTEXITCODE)." }
