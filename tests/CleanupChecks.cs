@@ -418,7 +418,12 @@ internal static class CleanupChecks
                     !scan.Groups.Any(g => g.Entries.Any(e => e.Path == sameEdgeDiffMiddle || e.Path == hardOrig || e.Path == hardClone || e.Path == dupOutside)),
                     "Groups must sort by reclaimable bytes descending, exclude middle-differing/hardlink/junction files, and find all 3+2 copies.");
 
-                // 3. Selecting all files in any group must be blocked by Prepare().
+                // 3. Visible-group limit for ApplySmartSelection & selecting all files in any group blocked by Prepare().
+                DuplicateFinder.ApplySmartSelection(scan, true, 1);
+                Require(scan.Groups[0].Entries.Any(e => e.Selected) &&
+                    scan.Groups[1].Entries.All(e => !e.Selected),
+                    "ApplySmartSelection with maxGroups=1 must only select inside visible groups and clear hidden groups.");
+
                 var bigGroup = scan.Groups[0];
                 bool allSelectedBlocked = false;
                 try { DuplicateFinder.Prepare(scan, bigGroup.Entries); }
@@ -456,7 +461,60 @@ internal static class CleanupChecks
                 try { DuplicateFinder.Execute(plan, CancellationToken.None); }
                 catch (InvalidOperationException) { reusedBlocked = true; }
                 Require(reusedBlocked, "DuplicatePlan must be strictly single-use.");
-                Console.WriteLine("PASS: duplicate finder enforces protected roots, 3-stage SHA-256, hardlink exclusion, >=1 kept invariant, DryRun, and verified deletion.");
+
+                // 6. Mid-delete cancellation returns deleted stats + Cancelled=true + NotProcessed, and hardlinked entries (CanDelete=false) are rejected by Prepare.
+                var cancelDir = Directory.CreateDirectory(Path.Combine(docsDir, "CancelGroup")).FullName;
+                var cPayload = new byte[1024];
+                for (int i = 0; i < cPayload.Length; i++) cPayload[i] = (byte)(255 - (i % 64));
+                var cKeep = Path.Combine(cancelDir, "keep.dat");
+                var cDel1 = Path.Combine(cancelDir, "del1.dat");
+                var cDel2 = Path.Combine(cancelDir, "del2.dat");
+                File.WriteAllBytes(cKeep, cPayload);
+                File.WriteAllBytes(cDel1, cPayload);
+                File.WriteAllBytes(cDel2, cPayload);
+                File.SetLastWriteTimeUtc(cKeep, DateTime.UtcNow.AddDays(-3));
+                File.SetLastWriteTimeUtc(cDel1, DateTime.UtcNow.AddDays(-2));
+                File.SetLastWriteTimeUtc(cDel2, DateTime.UtcNow.AddDays(-1));
+
+                var hardExtDir = Directory.CreateDirectory(Path.Combine(docsDir, "LinkedAndCopy")).FullName;
+                var linkPayload = new byte[768];
+                for (int i = 0; i < linkPayload.Length; i++) linkPayload[i] = 0x33;
+                var outsideSeed = Path.Combine(outside, "ext-seed.bin");
+                File.WriteAllBytes(outsideSeed, linkPayload);
+                var insideLinked = Path.Combine(hardExtDir, "inside-linked.bin");
+                var insidePlain = Path.Combine(hardExtDir, "inside-plain.bin");
+                Require(CreateHardLink(insideLinked, outsideSeed, IntPtr.Zero), "Fixture must create hard link to outside seed.");
+                File.WriteAllBytes(insidePlain, linkPayload);
+
+                var scan2 = DuplicateFinder.Scan(docsDir, 512, CancellationToken.None, null, testEnv);
+                var linkedGroup = scan2.Groups.Single(g => g.FileBytes == linkPayload.Length);
+                var protectedLinkedEntry = linkedGroup.Entries.Single(e => e.Path == insideLinked);
+                var plainLinkedGroupEntry = linkedGroup.Entries.Single(e => e.Path == insidePlain);
+                Require(!protectedLinkedEntry.CanDelete && plainLinkedGroupEntry.CanDelete,
+                    "Hard-linked entry (Links > 1) must be marked CanDelete=false while plain duplicate remains CanDelete=true.");
+                bool hardLinkedRejected = false;
+                try { DuplicateFinder.Prepare(scan2, new[] { protectedLinkedEntry }); }
+                catch (InvalidOperationException) { hardLinkedRejected = true; }
+                Require(hardLinkedRejected, "Prepare must explicitly reject selecting an entry with Links > 1 (CanDelete=false).");
+
+                var cancelGroup = scan2.Groups.Single(g => g.FileBytes == cPayload.Length);
+                var cancelSelected = cancelGroup.Entries.Where(e => e.Path == cDel1 || e.Path == cDel2).ToList();
+                var cancelPlan = DuplicateFinder.Prepare(scan2, cancelSelected);
+                using (var cts = new CancellationTokenSource())
+                {
+                    int stepCount = 0;
+                    var cancelOutcome = DuplicateFinder.Execute(cancelPlan, cts.Token, msg =>
+                    {
+                        stepCount++;
+                        if (stepCount == 2) cts.Cancel();
+                    });
+                    Require(cancelOutcome.Cancelled && cancelOutcome.Deleted == 1 && cancelOutcome.NotProcessed == 1 &&
+                        cancelOutcome.DeletedBytes == cPayload.Length &&
+                        File.Exists(cKeep) && !File.Exists(cDel1) && File.Exists(cDel2),
+                        "Mid-execution cancellation must preserve partial Deleted count, DeletedBytes, Cancelled=true, and NotProcessed count.");
+                }
+
+                Console.WriteLine("PASS: duplicate finder enforces protected roots, 3-stage SHA-256, hardlink exclusion, >=1 kept invariant, DryRun, cancellation stats, and verified deletion.");
             }
             finally
             {

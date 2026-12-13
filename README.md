@@ -16,7 +16,7 @@
   - **快速扫描**（仅限系统盘）：聚焦当前用户目录、`Program Files`、`Program Files (x86)` 与 `ProgramData`。
   - **深度扫描**（支持所有可访问固定卷）：遍历卷内全部可读取目录，实时显示扫描进度并支持随时取消。
 - **「目录占用」轻量目录树下钻**：在单次 `FindFirstFileExW` 遍历过程中顺带聚合各级目录的自身与递归体积及文件数（叶节点零空列表分配，跳过且不将无权限子目录残留为 `0 B` 假节点），按体积降序展示当前层级子目录，支持面包屑导航、返回上级、在资源管理器打开当前/选中目录，以及按“当前目录 / 扫描根”切换占比基准。
-- **Top 100 大文件与跳过项透明展示**：按逻辑大小排序展示 Top 100 大文件（支持在资源管理器定位）；所有因权限受限、读取失败或重解析点/云占位符被跳过的路径均会在「跳过项」中统计并展示明细（列表展示前 250 条）。
+- **Top 100 大文件分类筛选与跳过项透明展示**：按逻辑大小排序展示 Top 100 大文件，并基于 `LargeFileClassifier` 按扩展名（忽略大小写）自动归类为 7 大类别（视频与媒体、镜像与压缩包、虚拟磁盘与容器、安装包与程序、日志与临时/备份、数据库与模型、其他文件），顶部提供分类占比汇总条与可点击筛选胶囊，表格新增「类别」列，支持双击、右键及按钮在资源管理器定位；所有因权限受限、读取失败或重解析点/云占位符被跳过的路径均会在「跳过项」中统计并展示明细（列表展示前 250 条）。
 
 ### 2. 「空间大户」只读诊断与已知用户文件夹迁移引导
 100% 只读统计与建议展示，**绝不**对识别结果执行自动删除、移动或注册表修改：
@@ -60,16 +60,26 @@
 - **单分区压缩与扩展 / 新建 NTFS 分区 / 更改盘符**：基于原生 Storage PowerShell（`MSFT_Partition.Resize`、`New-Partition`、`Format-Volume`、`Set-Partition`）执行 GPT 基本数据 NTFS 分区操作，严格校验联机/非群集/非动态/无 BitLocker 加密/无启动或分页文件冲突，新建格式化前二次核对分区 GUID、偏移与空白卷状态。
 
 ### 7. 一键导出脱敏只读诊断报告（Markdown / HTML）
-- 在「总览」与「磁盘分析」页提供 100% 本地只读导出入口（支持 `.md` 与零外链单文件 `.html`），汇总生成时间、卷容量、分区布局、目录占用 Top 列表、大文件 Top 20、空间大户与已知用户文件夹状态、清理预览/演练摘要、以及最近两次快照差异与 `DirectoryNotice` 范围提示，未采集区块如实标注“尚未……”降级提示。
+- 在「总览」与「磁盘分析」页提供 100% 本地只读导出入口（支持 `.md` 与零外链单文件 `.html`），汇总 8 大区块（生成时间与卷容量、磁盘分区布局、目录占用 Top 列表、大文件 Top 20 及分类分布摘要、空间大户与已知用户文件夹状态、清理预览/演练摘要、最近两次快照差异与 `DirectoryNotice` 范围提示、磁盘健康 SMART 检测结果），未采集区块如实标注“尚未……”降级提示。
 - **默认开启路径脱敏**：内置 HTML 字符防注入转义与用户名替换，默认将路径中的当前用户名片段（兼容 `C:\Users\<name>\` 及大小写变体）替换为 `<USER>`；面对自定义 `UserProfile`（如 `D:\Profiles\<name>\Desktop`）保留原盘符与父目录前缀，仅替换用户名段（输出 `D:\Profiles\<USER>\Desktop`）。
+
+### 8. 磁盘健康只读检测（SMART / WMI）
+- 仅通过 Windows 内置 `System.Management`（WMI）只读查询 `\\.\root\Microsoft\Windows\Storage` 下 `MSFT_PhysicalDisk`、`MSFT_StorageReliabilityCounter` 并辅以 `Win32_DiskDrive` 与 `\\.\root\WMI` `MSStorageDriver_FailurePredictStatus`，展示磁盘编号/型号、接口（NVMe/SATA/USB 等）、介质（SSD/HDD/未知）、容量、综合健康徽章（健康 / 警告 / 异常 / 未知）、SMART 预测失败标志、温度、通电时长、磨损度与读写错误计数，支持取消检测与重新检测。
+- **受限环境优雅降级**：在 `asInvoker` 普通权限、USB 外置桥接芯片、RAID 或虚拟机环境中若无法获取有效可靠性指标（或控制器仅返回全 null 空计数器），状态明确归为「未知」并附带 `DegradedReason` 降级原因与备份建议，**绝不误报“健康”**。
+
+### 9. 用户目录重复文件查找与安全去重
+- **敏感目录硬性拦截**：仅允许扫描普通个人数据目录（如下载、文档、照片、项目资料），在校验与遍历双端硬性拦截盘符根目录、重解析点/云占位符、`Windows`、`Program Files`、`Program Files (x86)`、`ProgramData`、`$Recycle.Bin`、`System Volume Information` 及用户 `AppData` 目录（含子目录）。
+- **三阶段查重管线**：按可配最小阈值（默认 1 MiB，可选 1 / 10 / 50 / 100 MiB）跳过 0 字节、非普通文件与重解析点/云占位符，按精确文件大小分组 → 读取 `FileIdInfo` 折叠同一物理文件的 NTFS 硬链接（绝不将硬链接误判为重复副本）→ 对超过 128 KiB 文件先经 `CreateFile(..., FILE_FLAG_OPEN_REPARSE_POINT)` 句柄做首尾 64 KiB 采样剪枝再流式计算全量 SHA-256（并前后复核文件身份），按可释放空间降序排列结果。
+- **安全去重与防误删强约束**：支持按每 50 组递增展开列表，“智能预选（留最早 / 留最短路径）”仅作用于界面已展示分组；`Prepare`、`DryRun` 与 `Execute` 三层强制校验每组至少保留 1 份未勾选副本并拒绝选中 `Links > 1` 的条目；执行阶段采用独占句柄（`dwShareMode = 0`）复核身份、时间戳与 SHA-256 后单次标记删除，并支持中途取消返回已删除统计。
 
 ---
 
 ## 核心安全边界与刻意不做的事
 
 ### 源码级强制安全边界
-1. **Win32 句柄级防 TOCTOU 删除**（[CleanupEngine.cs](src/Cleanup/CleanupEngine.cs)、[CopyObject.cs](src/Migration/CopyObject.cs)、[RecycleItems.cs](src/Cleanup/RecycleItems.cs)）
+1. **Win32 句柄级防 TOCTOU 删除与重复文件防护**（[CleanupEngine.cs](src/Cleanup/CleanupEngine.cs)、[DuplicateFinder.cs](src/Cleanup/DuplicateFinder.cs)、[CopyObject.cs](src/Migration/CopyObject.cs)、[RecycleItems.cs](src/Cleanup/RecycleItems.cs)）
    - 预览阶段以 `FILE_FLAG_OPEN_REPARSE_POINT` 采集卷序列号、128 位 `FileIdInfo`、逻辑/时间戳元数据及 `GetFinalPathNameByHandleW` 规范路径，强制要求硬链接数为 `1`。
+   - 重复文件查重阶段通过 `FileIdInfo` 折叠硬链接避免误删唯一实体，并在阶段 3 采样与全量 SHA-256 哈希时全程通过 `OpenVerifiedReadStream` 持有已校验 `SafeFileHandle`；去重执行强制每组至少保留 1 份未勾选副本，并在独占句柄上再次复核 SHA-256。
    - 删除时以独占模式（`dwShareMode = 0`）重开句柄并在同句柄上复核上述身份与缓存魔数，无变化后才调用 `SetFileInformationByHandle`（`FileDispositionInfo` / `FileDispositionInfoEx`）删除。
 2. **严格跳过符号链接、重解析点与云盘占位符**（[DiskScanner.cs](src/Scan/DiskScanner.cs)、[SpaceDiagnostics.cs](src/Scan/SpaceDiagnostics.cs)、[PortableCopy.cs](src/Migration/PortableCopy.cs)）
    - 扫描、诊断与复制均检测 `ReparsePoint (0x400)` 与云盘脱机/占位属性（`0x1000 | 0x40000 | 0x400000`），避免目录穿越或触发 OneDrive 等云文件远程回拉。
@@ -91,9 +101,11 @@
 
 界面截图目录预留于 `docs/screenshots/`（当前仓库暂未放入图片文件，以下为后续补充真实运行截图的约定路径说明）：
 
-- `docs/screenshots/overview-analysis.png` — 总览仪表盘、目录占用下钻、Top 100 大文件与一键导出只读报告
+- `docs/screenshots/overview-analysis.png` — 总览仪表盘、目录占用下钻、Top 100 大文件分类筛选与一键导出只读报告
 - `docs/screenshots/diagnostics-folders.png` — 「空间大户」只读诊断与 Windows 已知用户文件夹原生迁移引导
 - `docs/screenshots/cleanup-dry-run.png` — 清理预览分类（含 Electron / GPU 缓存）、逐文件勾选与 DryRun 只读演练结果
+- `docs/screenshots/duplicate-finder.png` — 个人目录重复文件三阶段查重、智能预选与安全去重演练
+- `docs/screenshots/disk-health.png` — 磁盘 SMART 健康只读检测卡片与受限环境降级提示
 - `docs/screenshots/migration-devcache.png` — Win32 可逆迁移与开发缓存环境变量迁移 / 回滚历史
 - `docs/screenshots/snapshots-partitions.png` — 环境快照目录增量追踪与物理磁盘分区布局
 
@@ -174,16 +186,16 @@ foreach ($mode in 'Win32PreviewFixture', 'Win32ExecutionFixture', 'Win32BackupCl
 ├── DiskDesk.csproj              # 轻量 IDE 项目文件（仅用于代码补全与跳转，不用于发布构建）
 ├── src/
 │   ├── Core/                    # 入口与平台基础（Program.cs、AssemblyInfo.cs、app.manifest、ExplorerLaunch.cs、WindowsPowerShell.cs）
-│   ├── Scan/                    # 只读扫描与报告（DiskScanner.cs、DiskLayout.cs、Snapshot.cs、SpaceDiagnostics.cs、DiagnosticReportExporter.cs）
-│   ├── Cleanup/                 # 句柄级安全清理（CleanupEngine.cs、ChromiumCache.cs、GpuShaderCache.cs、RecycleItems.cs）
+│   ├── Scan/                    # 只读扫描、诊断与健康（DiskScanner.cs、LargeFileClassifier.cs、DiskHealthMonitor.cs、DiskLayout.cs、Snapshot.cs、SpaceDiagnostics.cs、DiagnosticReportExporter.cs）
+│   ├── Cleanup/                 # 句柄级安全清理与查重（CleanupEngine.cs、DuplicateFinder.cs、ChromiumCache.cs、GpuShaderCache.cs、RecycleItems.cs）
 │   ├── Migration/               # Store / Win32 / 绿色 / 开发缓存迁移（StoreMigration.cs、Win32*.cs、DevCacheMigration.cs、MigrationJunction.cs、PortableCopy.cs、CopyObject.cs）
 │   ├── Partition/               # 分区命令、白名单参数与预览规划（PartitionCommands.cs、PartitionInput.cs、PartitionResize.cs、TransferPlan.cs）
-│   └── Ui/                      # WPF 界面与页面拆分（Window.xaml、Workspace.cs、UiComponents.cs、ToolsPages.cs 及各业务 *Page.cs）
+│   └── Ui/                      # WPF 界面与页面拆分（Window.xaml、Workspace.cs、UiComponents.cs、ToolsPages.cs、DiskHealthPage.cs、DuplicateFinderPage.cs 及各业务 *Page.cs）
 ├── tests/
 │   ├── FixtureChecks.ps1        # 无头离线夹具测试入口（CI 运行项）
-│   ├── ReadOnlyChecks.cs        # 扫描、目录树、空间大户、已知用户目录、快照增量与脱敏报告导出校验
+│   ├── ReadOnlyChecks.cs        # 扫描、目录树、大文件分类、磁盘健康、空间大户、已知用户目录、快照增量与脱敏报告导出校验
 │   ├── ExpansionChecks.cs       # 分区规划/模拟命令、Store、Win32 与开发缓存迁移全流程及 TOCTOU/白名单/补偿校验
-│   ├── CleanupChecks.cs         # 防 TOCTOU 删除、Chromium/Electron 缓存与进程检测、GPU 着色器缓存校验
+│   ├── CleanupChecks.cs         # 防 TOCTOU 删除、Chromium/Electron 缓存、GPU 着色器缓存与重复文件安全去重校验
 │   ├── LiveChecks.ps1           # 基于 UIAutomation 的 WPF 桌面自动化测试
 │   ├── CleanupUiHost.cs         # 专供 Fixture UI 测试使用的隔离宿主入口
 │   └── RecycleChecks.cs         # Windows Shell 回收站集成测试

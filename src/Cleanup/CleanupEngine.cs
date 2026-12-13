@@ -517,6 +517,24 @@ namespace DiskDesk
             }
         }
 
+        public static FileStream OpenVerifiedReadStream(string path, FileIdentity expected)
+        {
+            var handle = CreateFile(NativePath(path), ReadAttributes | ReadData, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero);
+            if (handle.IsInvalid)
+            {
+                handle.Dispose();
+                return null;
+            }
+            FileIdentity current;
+            uint links;
+            if (!InspectWithLinks(handle, path, false, out current, out links) || !current.Matches(expected))
+            {
+                handle.Dispose();
+                return null;
+            }
+            return new FileStream(handle, FileAccess.Read, 65536, false);
+        }
+
         public static string VerifyUnchanged(string path, FileIdentity expected, byte[] expectedSha256, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();

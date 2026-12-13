@@ -18,6 +18,7 @@ namespace DiskDesk
         private DuplicateDeleteOutcome duplicateOutcome;
         private CancellationTokenSource duplicateOperation;
         private bool duplicateDeleting;
+        private int duplicateVisibleGroups = 50;
         private string duplicateStatus = "";
         private TextBlock duplicateProgressView;
 
@@ -145,19 +146,20 @@ namespace DiskDesk
             guardWarning.Margin = new Thickness(0, 5, 0, 0);
             panel.Children.Add(guardWarning);
 
+            int shownCount = Math.Min(duplicateVisibleGroups, scan.Groups.Count);
             var dryRunBtn = ui.Button("仅预演 (DryRun)", RunDuplicateDryRun, available: false);
             var deleteBtn = ui.Button("确认删除所选副本", ExecuteDuplicateCleanup, "DangerAction", available: false);
             var toolbar = ui.Actions();
             toolbar.Children.Add(ui.Button("智能预选（留最早）", () =>
             {
-                DuplicateFinder.ApplySmartSelection(scan, true);
+                DuplicateFinder.ApplySmartSelection(scan, true, shownCount);
                 duplicateDryRun = null;
                 duplicateOutcome = null;
                 Render();
             }, available: NativeIdle));
             toolbar.Children.Add(ui.Button("智能预选（留最短路径）", () =>
             {
-                DuplicateFinder.ApplySmartSelection(scan, false);
+                DuplicateFinder.ApplySmartSelection(scan, false, shownCount);
                 duplicateDryRun = null;
                 duplicateOutcome = null;
                 Render();
@@ -175,9 +177,10 @@ namespace DiskDesk
             Action refreshSelectionSummary = () =>
             {
                 int selectedCount = scan.SelectedCount;
+                int selectedGroups = scan.Groups.Count(g => g.SelectedCount > 0);
                 long selectedBytes = scan.SelectedBytes;
                 bool hasEmptyKeepGroup = scan.Groups.Any(g => g.Entries.Count > 0 && g.KeptCount == 0);
-                selectedSummary.Text = "当前已勾选 " + selectedCount + " 个待删副本 · 预计释放 " + Units.Size(selectedBytes) +
+                selectedSummary.Text = "当前已勾选 " + selectedGroups + " 组共 " + selectedCount + " 个待删副本 · 预计释放 " + Units.Size(selectedBytes) +
                     "（硬性校验：每组至少保留 1 份未勾选副本）";
                 guardWarning.Visibility = hasEmptyKeepGroup ? Visibility.Visible : Visibility.Collapsed;
                 bool ready = NativeIdle && selectedCount > 0 && !hasEmptyKeepGroup;
@@ -185,16 +188,23 @@ namespace DiskDesk
                 deleteBtn.IsEnabled = ready;
             };
 
-            const int maxGroupsShown = 50;
-            int shownCount = Math.Min(maxGroupsShown, scan.Groups.Count);
             for (int i = 0; i < shownCount; i++)
             {
                 panel.Children.Add(DuplicateGroupBox(scan.Groups[i], i + 1, refreshSelectionSummary));
             }
-            if (scan.Groups.Count > maxGroupsShown)
+            if (scan.Groups.Count > shownCount)
             {
-                ui.LabelIn(panel, "共有 " + scan.Groups.Count + " 组重复文件，当前展示可释放空间最大的前 " + maxGroupsShown + " 组。",
-                    12, ui.Muted, new Thickness(0, 10, 0, 0));
+                int remaining = scan.Groups.Count - shownCount;
+                int batch = Math.Min(50, remaining);
+                ui.LabelIn(panel, "当前已展示可释放空间最大的前 " + shownCount + " 组（共有 " + scan.Groups.Count + " 组，剩余 " + remaining + " 组未展开）。",
+                    12, ui.Muted, new Thickness(0, 10, 0, 4));
+                var moreActions = ui.Actions();
+                moreActions.Children.Add(ui.Button("显示更多 +" + batch + " 组", () =>
+                {
+                    duplicateVisibleGroups += 50;
+                    Render();
+                }, available: NativeIdle));
+                panel.Children.Add(moreActions);
             }
 
             refreshSelectionSummary();
@@ -325,6 +335,7 @@ namespace DiskDesk
             duplicateScan = null;
             duplicateDryRun = null;
             duplicateOutcome = null;
+            duplicateVisibleGroups = 50;
             duplicateStatus = "正在核验目录安全性并开始三阶段查重…";
             Render();
 
@@ -424,8 +435,9 @@ namespace DiskDesk
                 return;
             }
 
+            int affectedGroups = duplicateScan.Groups.Count(g => g.SelectedCount > 0);
             var summary = "扫描目录：" + duplicateScan.Root +
-                "\n即将删除勾选副本数：" + plan.Files.Count + " 个" +
+                "\n即将删除：" + affectedGroups + " 组共 " + plan.Files.Count + " 个勾选副本" +
                 "\n预计释放：" + Units.Size(plan.Bytes) +
                 "\n\n安全保证：每组均至少保留 1 份未勾选副本；删除前会在独占句柄上再次复核文件身份与 SHA-256，内容或路径变化将自动跳过。";
             if (!ui.ConfirmCommand("确认永久删除所选重复副本", "文件将直接从磁盘移除（不经过回收站），请确认每组保留的文件符合预期。", summary, "确认安全删除"))
@@ -452,12 +464,12 @@ namespace DiskDesk
 
             try
             {
-                var outcome = await Task.Run(() => DuplicateFinder.Execute(plan, operation.Token, ((IProgress<string>)progress).Report), operation.Token);
+                var outcome = await Task.Run(() => DuplicateFinder.Execute(plan, operation.Token, ((IProgress<string>)progress).Report));
                 if (duplicateOperation != operation) return;
                 duplicateOutcome = outcome;
                 RemoveDeletedEntriesFromScan(plan, outcome);
                 duplicateStatus = outcome.Cancelled
-                    ? "去重已停止：已删除 " + outcome.Deleted + " 个，未处理 " + outcome.NotProcessed + " 个。"
+                    ? "已停止删除：已删除 " + outcome.Deleted + " 个，未处理 " + outcome.NotProcessed + " 个。"
                     : "安全去重完成：已删除 " + outcome.Deleted + " 个副本，释放 " + Units.Size(outcome.DeletedBytes) + "。";
             }
             catch (OperationCanceledException)

@@ -380,12 +380,19 @@ namespace DiskDesk
             return result;
         }
 
-        public static void ApplySmartSelection(DuplicateScanResult scan, bool keepEarliest)
+        public static void ApplySmartSelection(DuplicateScanResult scan, bool keepEarliest, int maxGroups = Int32.MaxValue)
         {
             if (scan == null) return;
-            foreach (var group in scan.Groups)
+            int limit = Math.Max(0, maxGroups);
+            for (int i = 0; i < scan.Groups.Count; i++)
             {
-                if (group.Entries.Count < 2) continue;
+                var group = scan.Groups[i];
+                if (i >= limit || group.Entries.Count < 2)
+                {
+                    foreach (var entry in group.Entries)
+                        entry.Selected = false;
+                    continue;
+                }
                 DuplicateFileEntry keeper = group.Entries
                     .OrderBy(e => e.CanDelete ? 1 : 0)
                     .ThenBy(e => keepEarliest ? e.LastWriteUtc.Ticks : (long)e.Path.Length)
@@ -465,7 +472,6 @@ namespace DiskDesk
         public static DuplicateDeleteOutcome Execute(DuplicatePlan plan, CancellationToken token, Action<string> progress = null)
         {
             if (plan == null) throw new ArgumentNullException("plan");
-            token.ThrowIfCancellationRequested();
 
             var selectedSet = new HashSet<DuplicateFileEntry>(plan.Files);
             EnforceKeepOnePerGroup(plan.Scan, selectedSet);
@@ -481,18 +487,26 @@ namespace DiskDesk
                     break;
                 }
                 var file = plan.Files[i];
-                if (progress != null) progress("正在安全删除重复副本  " + file.Path);
-
-                string problem = FileIdentity.DeleteVerified(file.Path, file.Identity, file.Sha256Bytes, token);
-                if (problem == null)
+                try
                 {
-                    outcome.Deleted++;
-                    outcome.DeletedBytes += file.Bytes;
+                    if (progress != null) progress("正在安全删除重复副本  " + file.Path);
+                    string problem = FileIdentity.DeleteVerified(file.Path, file.Identity, file.Sha256Bytes, token);
+                    if (problem == null)
+                    {
+                        outcome.Deleted++;
+                        outcome.DeletedBytes += file.Bytes;
+                    }
+                    else
+                    {
+                        outcome.Skipped++;
+                        outcome.Details.Add(file.Path + "：" + problem);
+                    }
                 }
-                else
+                catch (OperationCanceledException)
                 {
-                    outcome.Skipped++;
-                    outcome.Details.Add(file.Path + "：" + problem);
+                    outcome.Cancelled = true;
+                    outcome.NotProcessed = plan.Files.Count - i;
+                    break;
                 }
             }
             outcome.FreeAfter = ReadFreeSpace(plan.Scan.DriveRoot);
@@ -659,9 +673,9 @@ namespace DiskDesk
                     isFull = true;
                     return TryComputeFullHash(path, expected, out digest, token);
                 }
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, StreamChunkBytes, FileOptions.SequentialScan))
+                using (var stream = FileIdentity.OpenVerifiedReadStream(path, expected))
                 {
-                    if (stream.Length != expected.Bytes) return false;
+                    if (stream == null || stream.Length != expected.Bytes) return false;
                     var head = new byte[EdgeSampleBytes];
                     var tail = new byte[EdgeSampleBytes];
                     if (!ReadExact(stream, head, EdgeSampleBytes, token)) return false;
@@ -693,9 +707,9 @@ namespace DiskDesk
             digest = null;
             try
             {
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, StreamChunkBytes, FileOptions.SequentialScan))
+                using (var stream = FileIdentity.OpenVerifiedReadStream(path, expected))
                 {
-                    if (stream.Length != expected.Bytes) return false;
+                    if (stream == null || stream.Length != expected.Bytes) return false;
                     var buffer = new byte[StreamChunkBytes];
                     using (var sha = SHA256.Create())
                     {
