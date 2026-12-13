@@ -82,7 +82,7 @@ namespace DiskDesk
             get
             {
                 if (Kind == DirectoryDeltaKind.EnteredTopList) return "新进入前 200（原体积未收录/低于门槛）";
-                if (Kind == DirectoryDeltaKind.ExitedTopList) return "移出前 200（已删除或低于门槛）";
+                if (Kind == DirectoryDeltaKind.ExitedTopList) return "移出前 200（本次未收录）";
                 long delta = DeltaBytes;
                 if (delta > 0) return "+" + Units.Size(delta);
                 if (delta < 0) return "−" + Units.Size(-delta);
@@ -96,7 +96,7 @@ namespace DiskDesk
                 if (Kind == DirectoryDeltaKind.EnteredTopList)
                     return "新进入前 200（原体积未收录/低于门槛，现 " + AfterBytes.ToString("N0") + " 字节）";
                 if (Kind == DirectoryDeltaKind.ExitedTopList)
-                    return "移出前 200（已删除或低于门槛，原 " + BeforeBytes.ToString("N0") + " 字节）";
+                    return "移出前 200（本次未收录，原 " + BeforeBytes.ToString("N0") + " 字节）";
                 long delta = DeltaBytes;
                 string sign = delta > 0 ? "+" : delta < 0 ? "−" : "";
                 return sign + Math.Abs(delta).ToString("N0") + " 字节（原 "

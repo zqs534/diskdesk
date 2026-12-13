@@ -750,6 +750,21 @@ function Set-Partition {
             File.Exists(Path.Combine(gradleReceipt.Destination, "dep.jar")),
             "Execute must update GRADLE_USER_HOME to migrated copy.");
 
+        var originalJson = File.ReadAllText(gradleReceipt.ReceiptPath);
+        var oldField = "\"PreviousValue\":" + JsonStringOrNull(customGradlePrev);
+        Require(originalJson.Contains(oldField), "Fixture must target the actual previous value.");
+        foreach (var forged in new[] {
+            originalJson.Replace(oldField, "\"PreviousValue\":\"relative\""),
+            originalJson.Replace(oldField, "\"PreviousValue\":" + JsonStringOrNull(targetRoot)),
+            originalJson.Replace("\"HadPreviousValue\":true", "\"HadPreviousValue\":false") })
+        {
+            File.WriteAllText(gradleReceipt.ReceiptPath, forged);
+            Require(migrator.History().Any(r => r.Id == gradleReceipt.Id && r.Invalid && !r.CanRollback),
+                "Invalid previous values must disable rollback.");
+            Expect<InvalidOperationException>(() => migrator.Rollback(gradleReceipt.Id), "Reject forged previous value.");
+            Require(env.Get("GRADLE_USER_HOME") == gradleReceipt.Destination, "Never write a forged previous value.");
+        }
+        File.WriteAllText(gradleReceipt.ReceiptPath, originalJson);
         var restoredGradle = migrator.Rollback(gradleReceipt.Id);
         Require(restoredGradle.Restored && env.Get("GRADLE_USER_HOME") == customGradlePrev,
             "Rollback must restore the prior user env var value verbatim.");
@@ -845,6 +860,12 @@ function Set-Partition {
             (!Directory.Exists(toctouReceiptsDir) || Directory.GetFiles(toctouReceiptsDir, "*.json").Length == 0),
             "Concurrent env modification must preserve user's value and write no receipt JSON.");
 
+        Require(!Directory.Exists(concurrentUvPlan.Destination), "Concurrent edit must not occupy the target.");
+        toctouEnv.Set("UV_CACHE_DIR", null);
+        var retry = toctouMigrator.Prepare("uv", toctouTarget, CancellationToken.None);
+        Require(toctouMigrator.Execute(retry, CancellationToken.None).Destination == concurrentUvPlan.Destination,
+            "After conflict, retry must work at the same destination.");
+
         // 8. Tampered / non-whitelist JSON receipts must be flagged Invalid in History() and rejected by Rollback().
         var tamperDir = Directory.CreateDirectory(Path.Combine(fixture, "tamper-checks")).FullName;
         var tamperReceiptsDir = Directory.CreateDirectory(Path.Combine(tamperDir, "receipts")).FullName;
@@ -931,15 +952,35 @@ function Set-Partition {
         Require(compEnv.Get("NUGET_PACKAGES") == nugetReceipt.Destination,
             "Failed marker commit must compensate NUGET_PACKAGES back to receipt.Destination.");
         Require(!File.Exists(nugetReceipt.ReceiptPath + ".restored") &&
-            !File.Exists(nugetReceipt.ReceiptPath + ".restored.tmp"),
+            Directory.GetFiles(compReceiptsDir, "*.tmp").Length == 0,
             "Failed marker commit must leave neither .restored nor .restored.tmp behind.");
 
         var compHistory = failingMigrator.History();
         Require(compHistory.Count == 1 && !compHistory[0].Restored && compHistory[0].CanRollback,
             "After compensated marker failure, receipt must remain un-restored and rollbackable.");
 
+        string replacedTemp = null;
+        var manual = Path.Combine(compDir, "manual");
+        var concurrentRollback = new DevCacheMigration(compReceiptsDir, compEnv, paths, null, (tmp, target) =>
+        {
+            compEnv.Set("NUGET_PACKAGES", manual);
+            File.Move(tmp, tmp + ".saved");
+            File.WriteAllText(tmp, "foreign");
+            replacedTemp = tmp;
+            throw new IOException("simulated commit failure");
+        });
+        Expect<IOException>(() => concurrentRollback.Rollback(nugetReceipt.Id), "Report concurrent marker failure.");
+        Require(compEnv.Get("NUGET_PACKAGES") == manual && File.ReadAllText(replacedTemp) == "foreign",
+            "Compensation must preserve external env changes and replaced temp files.");
+        compEnv.Set("NUGET_PACKAGES", nugetReceipt.Destination);
+        var reservedTemp = nugetReceipt.ReceiptPath + ".restored.tmp";
+        File.WriteAllText(reservedTemp, "reserved");
+        Directory.CreateDirectory(nugetReceipt.ReceiptPath + ".tmp");
+        var initialReceipt = File.ReadAllText(nugetReceipt.ReceiptPath);
         var recoveryMigrator = new DevCacheMigration(compReceiptsDir, compEnv, paths);
         var recoveredReceipt = recoveryMigrator.Rollback(nugetReceipt.Id);
+        Require(File.ReadAllText(reservedTemp) == "reserved" && initialReceipt == File.ReadAllText(nugetReceipt.ReceiptPath)
+            && recoveryMigrator.History()[0].Restored, "Committed marker suffices without overwriting existing files.");
         Require(recoveredReceipt.Restored && compEnv.Get("NUGET_PACKAGES") == prevNuget &&
             File.Exists(nugetReceipt.ReceiptPath + ".restored"),
             "Normal DevCacheMigration instance must cleanly complete Rollback() after prior compensated failure.");

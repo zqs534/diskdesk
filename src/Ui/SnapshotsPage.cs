@@ -149,7 +149,7 @@ namespace DiskDesk
                 + " 项 · 明显缩减 " + comparisonDiff.ShrunkDirectories.Count
                 + " 项 · 移出前 200 " + comparisonDiff.ExitedLargeDirectories.Count + " 项";
             ui.LabelIn(tracking, headerText, 13, ui.Muted, new Thickness(0, 4, 0, 0));
-            ui.LabelIn(tracking, "统计口径：快照仅记录前 3 层、体积 ≥ 10 MiB 的 Top 200 目录。仅对前后同时收录的目录计算精确净变化；单侧收录目录标注为「新进入前 200」或「移出前 200」，不再按 0 B 伪造差值。",
+            ui.LabelIn(tracking, "统计口径：快照仅记录前 3 层、体积 ≥ 10 MiB 的 Top 200 目录。仅对前后同时收录的目录计算精确净变化；单侧收录目录标注为「新进入前 200」或「移出前 200」，排名下降、低于门槛、扫描范围变化或删除都可能导致未收录。",
                 12, ui.Muted, new Thickness(0, 4, 0, 0));
             if (!String.IsNullOrEmpty(comparisonDiff.DirectoryNotice))
                 ui.LabelIn(tracking, comparisonDiff.DirectoryNotice, 12, ui.BlueInk, new Thickness(0, 4, 0, 0));
@@ -167,7 +167,7 @@ namespace DiskDesk
             AddDeltaGroup(tracking, "体积暴涨 TOP 目录", comparisonDiff.SurgingDirectories);
             AddDeltaGroup(tracking, "新进入前 200 目录（原体积未收录/低于门槛）", comparisonDiff.AddedLargeDirectories);
             AddDeltaGroup(tracking, "明显缩减目录", comparisonDiff.ShrunkDirectories);
-            AddDeltaGroup(tracking, "移出前 200 目录（已删除或低于门槛）", comparisonDiff.ExitedLargeDirectories);
+            AddDeltaGroup(tracking, "移出前 200 目录（本次未收录）", comparisonDiff.ExitedLargeDirectories);
             panel.Children.Add(ui.Card(tracking));
         }
 

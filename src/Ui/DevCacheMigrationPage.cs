@@ -232,10 +232,11 @@ namespace DiskDesk
                 var selected = table.SelectedItem as DevCacheMigrationReceipt;
                 selectedDevCacheReceiptId = selected != null ? selected.Id : null;
                 rollbackBtn.IsEnabled = selected != null && selected.CanRollback && NativeIdle;
-                openSourceBtn.IsEnabled = selected != null && Directory.Exists(selected.Source);
-                openDestBtn.IsEnabled = selected != null && Directory.Exists(selected.Destination);
+                openSourceBtn.IsEnabled = selected != null && !selected.Invalid && Directory.Exists(selected.Source);
+                openDestBtn.IsEnabled = selected != null && !selected.Invalid && Directory.Exists(selected.Destination);
                 detail.Text = selected == null
                     ? ""
+                    : selected.Invalid ? "回执校验未通过，请勿根据此记录修改环境变量或清理目录。"
                     : "原环境变量值：" + selected.PreviousDisplay + "  ·  原目录保留在 " + selected.Source +
                       (selected.Superseded ? "（当前环境变量已被后续配置覆盖，该旧回执不可回滚）。" : "（确认工具正常工作后可手动清理，回滚后需新开终端或重启 IDE 生效）。");
             };
@@ -301,9 +302,9 @@ namespace DiskDesk
                 var receipt = await Task.Run(() => devCacheMigration.Execute(plan, operation.Token, ((IProgress<string>)progress).Report), operation.Token);
                 devCachePlan = null;
                 selectedDevCacheReceiptId = receipt.Id;
-                devCacheReceipts = devCacheMigration.History();
                 devCacheStatus = "迁移完成！已设置用户环境变量 " + receipt.EnvVar + " = " + receipt.Destination +
                     "。原目录仍保留在 " + receipt.Source + "，请新开终端或重启 IDE 后验证工具是否正常工作，确认后再手动清理原目录。";
+                RefreshDevCacheAfterChange();
             }
             catch (OperationCanceledException)
             {
@@ -321,6 +322,12 @@ namespace DiskDesk
                 operation.Dispose();
                 if (!closed) Render();
             }
+        }
+
+        private void RefreshDevCacheAfterChange()
+        {
+            try { devCacheReceipts = devCacheMigration.History(); }
+            catch (Exception error) { devCacheStatus += " 历史记录刷新失败：" + error.Message; }
         }
 
         private void LoadDevCacheHistory()
@@ -351,8 +358,8 @@ namespace DiskDesk
             {
                 var updated = devCacheMigration.Rollback(receipt.Id);
                 selectedDevCacheReceiptId = updated.Id;
-                devCacheReceipts = devCacheMigration.History();
                 devCacheStatus = "已回滚 " + updated.EnvVar + " 至 " + updated.PreviousDisplay + "。请新开终端或重启 IDE 以使恢复生效。";
+                RefreshDevCacheAfterChange();
             }
             catch (Exception error)
             {

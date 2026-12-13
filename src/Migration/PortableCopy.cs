@@ -184,7 +184,7 @@ namespace DiskDesk
             return stamps;
         }
 
-        public static void Execute(CopyPlan plan, CancellationToken token, Action<string> report)
+        public static void Execute(CopyPlan plan, CancellationToken token, Action<string> report, Action beforePublish = null)
         {
             token.ThrowIfCancellationRequested();
             if (plan.Block != null) throw new IOException(plan.Block);
@@ -226,6 +226,8 @@ namespace DiskDesk
                 }
                 ConfirmSource(plan, token);
                 VerifyStage(stage, root, staged, true, true, token);
+                token.ThrowIfCancellationRequested();
+                if (beforePublish != null) beforePublish();
                 token.ThrowIfCancellationRequested();
                 Directory.Move(stage, plan.Destination);
                 published = true;

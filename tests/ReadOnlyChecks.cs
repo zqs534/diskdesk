@@ -534,7 +534,7 @@ internal static class ReadOnlyChecks
             r3Diff.ExitedLargeDirectories[0].DeltaBytes == 0 &&
             r3Diff.ExitedLargeDirectories[0].BeforeSize == "1.0 GiB" &&
             r3Diff.ExitedLargeDirectories[0].AfterSize != "0 B" &&
-            r3Diff.ExitedLargeDirectories[0].SignedDelta.Contains("移出前 200") &&
+            r3Diff.ExitedLargeDirectories[0].SignedDelta.Contains("移出前 200（本次未收录）") &&
             !r3Diff.ExitedLargeDirectories[0].SignedDelta.Contains("-1") &&
             !r3Diff.ExitedLargeDirectories[0].SignedDelta.Contains("−1"),
             "Evicted Top-200 directory must report actual before size and ExitedTopList label without fake -1 GiB delta.");
@@ -548,11 +548,11 @@ internal static class ReadOnlyChecks
         };
         var r3Md = DiagnosticReportExporter.ToMarkdown(r3Report, new DiagnosticExportOptions { RedactUserPaths = false });
         var r3Html = DiagnosticReportExporter.ToHtml(r3Report, new DiagnosticExportOptions { RedactUserPaths = false });
-        Require(r3Md.Contains("新进入前 200") && r3Md.Contains("移出前 200") &&
+        Require(r3Md.Contains("新进入前 200") && r3Md.Contains("本次未收录") && !r3Md.Contains("已删除或低于门槛") &&
             r3Md.Contains("11.0 MiB") && r3Md.Contains("1.0 GiB") &&
             !r3Md.Contains("+11.0 MiB") && !r3Md.Contains("-1.0 GiB") && !r3Md.Contains("−1.0 GiB"),
             "Markdown report must display entry/exit labels and actual sizes without fake +/- deltas.");
-        Require(r3Html.Contains("新进入前 200") && r3Html.Contains("移出前 200") &&
+        Require(r3Html.Contains("新进入前 200") && r3Html.Contains("本次未收录") && !r3Html.Contains("已删除或低于门槛") &&
             r3Html.Contains("11.0 MiB") && r3Html.Contains("1.0 GiB") &&
             !r3Html.Contains("+11.0 MiB") && !r3Html.Contains("-1.0 GiB") && !r3Html.Contains("−1.0 GiB"),
             "HTML report must display entry/exit labels and actual sizes without fake +/- deltas.");

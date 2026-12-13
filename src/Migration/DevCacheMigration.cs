@@ -245,7 +245,7 @@ namespace DiskDesk
         {
             if (spec == null) throw new ArgumentNullException("spec");
             var value = envStore.Get(spec.EnvVar);
-            return String.IsNullOrWhiteSpace(value) ? null : value.Trim();
+            return String.IsNullOrEmpty(value) ? null : value;
         }
 
         public string DefaultSource(DevCacheSpec spec)
@@ -280,6 +280,8 @@ namespace DiskDesk
                 if (String.IsNullOrWhiteSpace(rawSource))
                     return BlockedPlan(spec, "", normalizedParent, "", hadPreviousValue, previousValue, "无法确定当前缓存目录路径。");
                 source = PortableCopy.LocalPath(rawSource);
+                if (hadPreviousValue && !ValidPreviousPath(previousValue, source))
+                    return BlockedPlan(spec, source, normalizedParent, "", true, previousValue, "当前环境变量路径无法安全恢复，请先核对路径。");
                 if (String.IsNullOrWhiteSpace(targetParent))
                     return BlockedPlan(spec, source, "", "", hadPreviousValue, previousValue, "请选择目标目录。");
                 normalizedParent = PortableCopy.LocalPath(targetParent);
@@ -332,25 +334,25 @@ namespace DiskDesk
                 if (!MatchesExpectedEnv(plan))
                     throw new InvalidOperationException("环境变量在预览后已被修改，请重新预览。");
 
-                PortableCopy.Execute(plan.CopyPlan, token, progress);
-
-                if (!MatchesExpectedEnv(plan))
-                    throw new InvalidOperationException("复制期间环境变量 " + plan.EnvVar + " 已被修改，已中止写入并拒绝覆盖用户新配置（未写入迁移回执）。");
-
                 var id = Guid.NewGuid().ToString("N");
                 var receiptPath = ReceiptPath(id);
                 var receipt = new DevCacheMigrationReceipt(id, plan, DateTime.UtcNow.ToString("o"));
                 receipt.ReceiptPath = receiptPath;
 
-                WriteReceipt(receiptPath, receipt);
+                // Check while the copy is still staged, so a conflict uses the verified staging cleanup.
+                PortableCopy.Execute(plan.CopyPlan, token, progress, () => RequireUnchanged(plan));
+                CopyObject? written = null;
                 try
                 {
+                    RequireUnchanged(plan);
+                    written = WriteReceipt(receiptPath, receipt);
+                    RequireUnchanged(plan);
                     envStore.Set(plan.Spec.EnvVar, plan.Destination);
                 }
-                catch
+                catch (Exception error)
                 {
-                    TryDelete(receiptPath);
-                    throw;
+                    if (written.HasValue && !MatchesCurrentEnv(receipt)) RemoveCreatedFile(receiptPath, written.Value);
+                    throw new IOException(error.Message + "。已保留发布后的副本，请核对环境变量和目录后再重试：" + plan.Destination, error);
                 }
                 return receipt;
             }
@@ -422,24 +424,18 @@ namespace DiskDesk
                 }
 
                 var nowUtc = DateTime.UtcNow.ToString("o");
-                var tempMarker = marker + ".tmp";
+                var previous = receipt.HadPreviousValue ? receipt.PreviousValue : null;
+                var tempMarker = TemporaryPath(marker);
+                var stamp = WriteNew(tempMarker, Encoding.UTF8.GetBytes(nowUtc));
                 try
                 {
-                    File.WriteAllText(tempMarker, nowUtc, Encoding.UTF8);
+                    if (!MatchesCurrentEnv(receipt))
+                        throw new InvalidOperationException("环境变量已变化，请刷新迁移历史。");
+                    envStore.Set(matchedSpec.EnvVar, previous);
                 }
                 catch
                 {
-                    TryDelete(tempMarker);
-                    throw;
-                }
-
-                try
-                {
-                    envStore.Set(matchedSpec.EnvVar, receipt.HadPreviousValue ? receipt.PreviousValue : null);
-                }
-                catch
-                {
-                    TryDelete(tempMarker);
+                    RemoveCreatedFile(tempMarker, stamp);
                     throw;
                 }
 
@@ -449,7 +445,9 @@ namespace DiskDesk
                 }
                 catch (Exception commitError)
                 {
-                    TryDelete(tempMarker);
+                    RemoveCreatedFile(tempMarker, stamp);
+                    if (!String.Equals(envStore.Get(matchedSpec.EnvVar), previous, StringComparison.Ordinal))
+                        throw new IOException("提交回滚标记失败，环境变量已再次变化，已保留当前配置。请刷新迁移历史。", commitError);
                     try
                     {
                         envStore.Set(matchedSpec.EnvVar, receipt.Destination);
@@ -466,9 +464,9 @@ namespace DiskDesk
                         receipt.Destination + "（当前回执仍未标记为已回滚）：" + commitError.Message, commitError);
                 }
 
+                // The committed marker is authoritative. Keep the original migration receipt immutable.
                 receipt.Status = "Restored";
                 receipt.RestoredAtUtc = nowUtc;
-                WriteReceipt(path, receipt);
                 return receipt;
             }
         }
@@ -487,12 +485,18 @@ namespace DiskDesk
             return null;
         }
 
+        private void RequireUnchanged(DevCacheMigrationPlan plan)
+        {
+            if (!MatchesExpectedEnv(plan))
+                throw new InvalidOperationException("复制期间环境变量 " + plan.EnvVar + " 已被修改，已保留用户新配置，请重新预览。");
+        }
+
         private bool MatchesExpectedEnv(DevCacheMigrationPlan plan)
         {
             if (plan == null || plan.Spec == null || String.IsNullOrWhiteSpace(plan.EnvVar))
                 return false;
             var raw = envStore.Get(plan.EnvVar);
-            var current = String.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
+            var current = raw;
             bool hasCurrent = !String.IsNullOrEmpty(current);
             return hasCurrent == plan.HadExpectedEnvValue &&
                 (!hasCurrent || String.Equals(current, plan.ExpectedEnvValue, StringComparison.Ordinal));
@@ -508,8 +512,8 @@ namespace DiskDesk
                 String.IsNullOrWhiteSpace(filePath))
                 return false;
 
-            var toolId = receipt.ToolId.Trim();
-            var envVar = receipt.EnvVar.Trim();
+            var toolId = receipt.ToolId;
+            var envVar = receipt.EnvVar;
             DevCacheSpec candidate = null;
             foreach (var spec in SupportedSpecs)
             {
@@ -531,16 +535,25 @@ namespace DiskDesk
                 !String.Equals(stem, trimmedId, StringComparison.OrdinalIgnoreCase))
                 return false;
 
-            if (!IsValidLocalAbsolutePath(receipt.Destination)) return false;
+            if (!IsValidLocalAbsolutePath(receipt.Destination) || !IsValidLocalAbsolutePath(receipt.Source)) return false;
+            if (receipt.HadPreviousValue ? !ValidPreviousPath(receipt.PreviousValue, receipt.Source)
+                                         : !String.IsNullOrEmpty(receipt.PreviousValue)) return false;
 
             matchedSpec = candidate;
             return true;
         }
 
+        private static bool ValidPreviousPath(string value, string source)
+        {
+            return IsValidLocalAbsolutePath(value) && value == value.Trim() &&
+                String.Equals(NormalizePathKey(value), NormalizePathKey(source), StringComparison.OrdinalIgnoreCase);
+        }
+
         private static bool IsValidLocalAbsolutePath(string path)
         {
             if (String.IsNullOrWhiteSpace(path)) return false;
-            var trimmed = path.Trim();
+            if (path != path.Trim()) return false;
+            var trimmed = path;
             if (trimmed.StartsWith(@"\\", StringComparison.Ordinal) ||
                 trimmed.StartsWith("//", StringComparison.Ordinal))
                 return false;
@@ -549,11 +562,13 @@ namespace DiskDesk
             bool isAsciiLetter = (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z');
             if (!isAsciiLetter || trimmed[1] != ':' || (trimmed[2] != '\\' && trimmed[2] != '/'))
                 return false;
+            var invalidChars = Path.GetInvalidFileNameChars();
             var segments = trimmed.Substring(3).Split(new[] { '\\', '/' });
             foreach (var segment in segments)
             {
                 var trimmedSegment = segment.Trim();
-                if (trimmedSegment == "." || trimmedSegment == "..")
+                if (trimmedSegment == "." || trimmedSegment == ".." || segment.IndexOfAny(invalidChars) >= 0 ||
+                    segment.EndsWith(".", StringComparison.Ordinal) || segment.EndsWith(" ", StringComparison.Ordinal))
                     return false;
             }
             try
@@ -576,7 +591,9 @@ namespace DiskDesk
         {
             if (receipt == null || String.IsNullOrWhiteSpace(receipt.EnvVar) || String.IsNullOrWhiteSpace(receipt.Destination))
                 return false;
-            var current = NormalizePathKey(envStore.Get(receipt.EnvVar));
+            var raw = envStore.Get(receipt.EnvVar);
+            if (!IsValidLocalAbsolutePath(raw)) return false;
+            var current = NormalizePathKey(raw);
             var expected = NormalizePathKey(receipt.Destination);
             return current != null && expected != null && String.Equals(current, expected, StringComparison.OrdinalIgnoreCase);
         }
@@ -641,7 +658,7 @@ namespace DiskDesk
             }
         }
 
-        private static void WriteReceipt(string path, DevCacheMigrationReceipt receipt)
+        private static CopyObject WriteReceipt(string path, DevCacheMigrationReceipt receipt)
         {
             var serializer = new DataContractJsonSerializer(typeof(DevCacheMigrationReceipt));
             byte[] payload;
@@ -650,10 +667,45 @@ namespace DiskDesk
                 serializer.WriteObject(memory, receipt);
                 payload = memory.ToArray();
             }
-            var temp = path + ".tmp";
-            File.WriteAllBytes(temp, payload);
-            if (File.Exists(path)) File.Replace(temp, path, null);
-            else File.Move(temp, path);
+            var temp = TemporaryPath(path);
+            var stamp = WriteNew(temp, payload);
+            try { File.Move(temp, path); }
+            catch
+            {
+                RemoveCreatedFile(temp, stamp);
+                throw;
+            }
+            return VerifyCreatedFile(path, stamp, payload);
+        }
+
+        private static string TemporaryPath(string path)
+        {
+            return path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        }
+
+        private static CopyObject WriteNew(string path, byte[] payload)
+        {
+            CopyObject stamp;
+            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+            {
+                stream.Write(payload, 0, payload.Length);
+                stream.Flush(true);
+                stamp = CopyObject.ReadStream(stream, path);
+            }
+            return VerifyCreatedFile(path, stamp, payload);
+        }
+
+        private static CopyObject VerifyCreatedFile(string path, CopyObject stamp, byte[] payload)
+        {
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var current = CopyObject.ReadStream(stream, path);
+                if (!current.SameObject(stamp) || stream.Length != payload.Length)
+                    throw new IOException("迁移记录文件已被替换：" + path);
+                foreach (byte value in payload)
+                    if (stream.ReadByte() != value) throw new IOException("迁移记录内容已改变：" + path);
+                return current;
+            }
         }
 
         private static DevCacheMigrationReceipt ReadReceipt(string path)
@@ -663,9 +715,9 @@ namespace DiskDesk
                 return (DevCacheMigrationReceipt)serializer.ReadObject(stream);
         }
 
-        private static void TryDelete(string path)
+        private static void RemoveCreatedFile(string path, CopyObject stamp)
         {
-            try { if (File.Exists(path)) File.Delete(path); }
+            try { CopyObject.RemoveOwned(path, false, stamp, stamp); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }

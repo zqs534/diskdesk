@@ -437,7 +437,7 @@ namespace DiskDesk
                     AppendMarkdownDeltaGroup(sb, "体积暴涨目录", diff.SurgingDirectories, opts);
                     AppendMarkdownDeltaGroup(sb, "新进入前 200 目录（原体积未收录/低于门槛）", diff.AddedLargeDirectories, opts);
                     AppendMarkdownDeltaGroup(sb, "明显缩减目录", diff.ShrunkDirectories, opts);
-                    AppendMarkdownDeltaGroup(sb, "移出前 200 目录（已删除或低于门槛）", diff.ExitedLargeDirectories, opts);
+                    AppendMarkdownDeltaGroup(sb, "移出前 200 目录（本次未收录）", diff.ExitedLargeDirectories, opts);
                 }
             }
             sb.AppendLine();
@@ -794,7 +794,7 @@ namespace DiskDesk
                     AppendHtmlDeltaGroup(sb, "体积暴涨目录", diff.SurgingDirectories, opts);
                     AppendHtmlDeltaGroup(sb, "新进入前 200 目录（原体积未收录/低于门槛）", diff.AddedLargeDirectories, opts);
                     AppendHtmlDeltaGroup(sb, "明显缩减目录", diff.ShrunkDirectories, opts);
-                    AppendHtmlDeltaGroup(sb, "移出前 200 目录（已删除或低于门槛）", diff.ExitedLargeDirectories, opts);
+                    AppendHtmlDeltaGroup(sb, "移出前 200 目录（本次未收录）", diff.ExitedLargeDirectories, opts);
                 }
             }
             sb.AppendLine("</div>");
