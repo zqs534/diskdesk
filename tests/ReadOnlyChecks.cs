@@ -884,11 +884,112 @@ internal static class ReadOnlyChecks
         page[48] = 4;
         page[184] = 1;
         var critical = new DiskHealthInfo { TemperatureCelsius = 42 };
-        Require(NvmeHealth.Parse(page, 560, critical) && critical.TemperatureCelsius == 42 &&
-            !critical.PowerOnHours.HasValue, "Preserve WMI data and reject overflowing hour counts.");
+        Require(NvmeHealth.Parse(page, 560, critical) && critical.TemperatureCelsius == 35 &&
+            !critical.PowerOnHours.HasValue, "Prefer valid NVMe telemetry over WMI and reject overflowing hour counts.");
         DiskHealthMonitor.Evaluate(critical);
         Require(critical.Level == DiskHealthLevel.Critical, "NVMe critical warning must take precedence.");
         Console.WriteLine("PASS: NVMe SMART data, length, offset, overflow and critical warnings.");
+
+        // 1. WMI 0h / 0% vs NVMe 1,851h / 98%: NVMe must win and emit conflict notice.
+        var conflictPage = new byte[560];
+        conflictPage[0] = conflictPage[4] = 48;
+        conflictPage[8] = 3;
+        conflictPage[12] = conflictPage[16] = 2;
+        conflictPage[24] = 40;
+        conflictPage[29] = 2;
+        conflictPage[49] = 52;
+        conflictPage[50] = 1; // 308K = 35C
+        conflictPage[51] = 100; // Available Spare = 100%
+        conflictPage[53] = 98;  // Percentage Used = 98%
+        Buffer.BlockCopy(BitConverter.GetBytes(1851L), 0, conflictPage, 176, 8);
+        var conflictDisk = new DiskHealthInfo
+        {
+            DeviceId = "7", FriendlyName = "Conflict NVMe SSD", BusType = "NVMe", MediaType = "SSD",
+            SizeBytes = 512L << 30, PhysicalHealthStatus = 0,
+            TemperatureCelsius = 35, PowerOnHours = 0, WearPercent = 0, HasReliabilityCounter = true
+        };
+        Require(NvmeHealth.Parse(conflictPage, 560, conflictDisk), "Valid NVMe page must parse cleanly.");
+        DiskHealthMonitor.Evaluate(conflictDisk);
+        Require(conflictDisk.PowerOnHours == 1851 && conflictDisk.WearPercent == 98 &&
+            conflictDisk.Level == DiskHealthLevel.Warning &&
+            conflictDisk.RiskReasons.Any(r => r.Contains("98%")) &&
+            !String.IsNullOrEmpty(conflictDisk.DataSourceNote) &&
+            conflictDisk.DataSourceNote.Contains("检测到 WMI 与 NVMe 原始日志数据冲突") &&
+            conflictDisk.DataSourceNote.Contains("已优先采用 NVMe 原始日志"),
+            "NVMe raw telemetry (1851h, 98%) must override WMI zeroes, trigger wear Warning, and record data-source conflict.");
+
+        // 2. Exact multi-disk matching must not confuse DEMO-DISK-1 with DEMO-DISK-10 regardless of order.
+        var mapOrderA = new System.Collections.Generic.Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        mapOrderA["DEMO-DISK-10_0"] = true;
+        mapOrderA["DEMO-DISK-1_0"] = false;
+        var mapOrderB = new System.Collections.Generic.Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        mapOrderB["DEMO-DISK-1_0"] = false;
+        mapOrderB["DEMO-DISK-10_0"] = true;
+        bool pred1, pred10;
+        Require(WmiDiskHealthProvider.TryMatchPredictFailure("DEMO-DISK-1", mapOrderA, out pred1) && !pred1 &&
+            WmiDiskHealthProvider.TryMatchPredictFailure("DEMO-DISK-10", mapOrderA, out pred10) && pred10 &&
+            WmiDiskHealthProvider.TryMatchPredictFailure("DEMO-DISK-1", mapOrderB, out pred1) && !pred1 &&
+            WmiDiskHealthProvider.TryMatchPredictFailure("DEMO-DISK-10", mapOrderB, out pred10) && pred10,
+            "Multi-disk PredictFailure matching must isolate DEMO-DISK-1 from DEMO-DISK-10 in any enumeration order.");
+        var only10 = new System.Collections.Generic.Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        only10["DEMO-DISK-10_0"] = true;
+        bool missingPred;
+        Require(!WmiDiskHealthProvider.TryMatchPredictFailure("DEMO-DISK-1", only10, out missingPred),
+            "DEMO-DISK-1 must remain unmatched (null) when only DEMO-DISK-10_0 exists.");
+        var ambiguous = new System.Collections.Generic.Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        ambiguous["DEMO-DISK-1_0"] = false;
+        ambiguous["DEMO-DISK-1_1"] = true;
+        bool ambPred;
+        Require(!WmiDiskHealthProvider.TryMatchPredictFailure("DEMO-DISK-1", ambiguous, out ambPred),
+            "Ambiguous multiple WMI instances for the same disk must remain unmatched.");
+
+        // 3. NVMe Media and Data Integrity Errors (offset 160..175): MediaErrors = 9 triggers Warning (not Critical), plus saturation.
+        var mediaPage = new byte[560];
+        mediaPage[0] = mediaPage[4] = 48;
+        mediaPage[8] = 3;
+        mediaPage[12] = mediaPage[16] = 2;
+        mediaPage[24] = 40;
+        mediaPage[29] = 2;
+        mediaPage[49] = 57;
+        mediaPage[50] = 1; // 313K = 40C
+        mediaPage[51] = 100;
+        mediaPage[53] = 5;
+        Buffer.BlockCopy(BitConverter.GetBytes(9UL), 0, mediaPage, 48 + 160, 8);
+        var mediaDisk = new DiskHealthInfo { DeviceId = "8", FriendlyName = "MediaError NVMe", BusType = "NVMe", MediaType = "SSD" };
+        Require(NvmeHealth.Parse(mediaPage, 560, mediaDisk) && mediaDisk.MediaErrors == 9 && mediaDisk.MediaErrorsDisplay == "9",
+            "NVMe MediaErrors=9 at byte offset 160..175 must be decoded accurately.");
+        DiskHealthMonitor.Evaluate(mediaDisk);
+        Require(mediaDisk.Level == DiskHealthLevel.Warning &&
+            mediaDisk.RiskReasons.Any(r => r.Contains("介质与数据完整性错误") && r.Contains("9")),
+            "Non-zero MediaErrors must elevate health level to Warning (not Critical).");
+        Buffer.BlockCopy(BitConverter.GetBytes(1UL), 0, mediaPage, 48 + 168, 8);
+        var satMediaDisk = new DiskHealthInfo { BusType = "NVMe" };
+        Require(NvmeHealth.Parse(mediaPage, 560, satMediaDisk) && satMediaDisk.MediaErrors == Int64.MaxValue,
+            "Non-zero upper 64 bits of MediaErrors must saturate cleanly to Int64.MaxValue.");
+
+        // 4. Invalid 512-byte NVMe logs: zero core telemetry + non-zero trailing reserved bytes, or out-of-range temp/spare -> Unknown.
+        var bogusTailPage = new byte[560];
+        bogusTailPage[0] = bogusTailPage[4] = 48;
+        bogusTailPage[8] = 3;
+        bogusTailPage[12] = bogusTailPage[16] = 2;
+        bogusTailPage[24] = 40;
+        bogusTailPage[29] = 2;
+        bogusTailPage[48 + 510] = 0xAA;
+        bogusTailPage[48 + 511] = 0x55;
+        var bogusDisk = new DiskHealthInfo { DeviceId = "9", FriendlyName = "Bogus Tail NVMe", BusType = "NVMe", MediaType = "SSD" };
+        Require(!NvmeHealth.Parse(bogusTailPage, 560, bogusDisk) &&
+            !bogusDisk.TemperatureCelsius.HasValue && !bogusDisk.PowerOnHours.HasValue &&
+            !bogusDisk.WearPercent.HasValue && !bogusDisk.MediaErrors.HasValue,
+            "NVMe log with zeroed telemetry fields and non-zero trailing reserved bytes must be rejected.");
+        DiskHealthMonitor.Evaluate(bogusDisk);
+        Require(bogusDisk.Level == DiskHealthLevel.Unknown && bogusDisk.DegradedReason.Contains("无法获取有效健康数据"),
+            "Rejected NVMe log without other counters must evaluate as Unknown.");
+
+        bogusTailPage[49] = 100; bogusTailPage[50] = 0; bogusTailPage[51] = 100; // 100K out of range
+        Require(!NvmeHealth.Parse(bogusTailPage, 560, new DiskHealthInfo()), "Reject below-range NVMe Kelvin temperature (100K).");
+        Buffer.BlockCopy(BitConverter.GetBytes((ushort)310), 0, bogusTailPage, 49, 2);
+        bogusTailPage[51] = 101; // AvailableSpare > 100
+        Require(!NvmeHealth.Parse(bogusTailPage, 560, new DiskHealthInfo()), "Reject out-of-range AvailableSpare (> 100%).");
         var mockReport = new DiskHealthReport
         {
             CheckedAt = new DateTime(2026, 12, 13, 16, 15, 0),
@@ -966,15 +1067,19 @@ internal static class ReadOnlyChecks
             "Unscanned report must annotate missing disk health check clearly.");
 
         var populatedData = new DiagnosticReportData { TargetDrive = @"C:\", DiskHealth = evaluated };
+        populatedData.DiskHealth.Disks.Add(conflictDisk);
+        populatedData.DiskHealth.Disks.Add(mediaDisk);
         var md = DiagnosticReportExporter.ToMarkdown(populatedData);
         var html = DiagnosticReportExporter.ToHtml(populatedData);
         Require(md.Contains("Samsung SSD 980") && md.Contains("Hot Worn SSD") && md.Contains("USB Enclosure Drive") &&
-            md.Contains("异常") && md.Contains("未知") && md.Contains("38 °C") && md.Contains("92%"),
-            "Markdown report must export all disk health summaries and risk states.");
+            md.Contains("异常") && md.Contains("未知") && md.Contains("38 °C") && md.Contains("92%") &&
+            md.Contains("介质错误") && md.Contains("Conflict NVMe SSD") && md.Contains("检测到 WMI 与 NVMe 原始日志数据冲突"),
+            "Markdown report must export all disk health summaries, media errors, conflict notes, and risk states.");
         Require(!html.Contains("<script>") && html.Contains("&lt;script&gt;&amp;&quot;safe&quot;") &&
             html.Contains("Failing &lt;Disk&gt; &amp; Test") && html.Contains("Samsung SSD 980") &&
+            html.Contains("介质错误") && html.Contains("检测到 WMI 与 NVMe 原始日志数据冲突") &&
             html.Contains("pill-danger") && html.Contains("pill-warn") && html.Contains("pill-neutral"),
-            "HTML report must escape special chars in disk health entries and render status badges.");
+            "HTML report must escape special chars in disk health entries and render status badges, media errors, and conflict notes.");
 
         Console.WriteLine("PASS: disk SMART health monitor evaluates Healthy/Warning/Critical/Unknown degradation and exports report sections.");
     }

@@ -92,10 +92,173 @@ internal static class ExpansionChecks
         StoreMoveChecks();
         Win32PreviewChecks(root, args.Length > 1 ? args[1] : null);
         Win32ExecutionChecks(root);
+        FailClosedProtectionChecks(root);
         DevCacheMigrationChecks(root);
         GeneralPartitionChecks();
         Console.WriteLine("PASS: partition resize bounds, adjacent space, encryption and paging gates, stale partition rejection, and frozen Store move preview.");
         Console.WriteLine("PASS: portable copy preview, cancellation, verified copy, collision protection, source integrity, junctions, and partition extension checks.");
+    }
+
+    private static void FailClosedProtectionChecks(string root)
+    {
+        var fixture = Path.Combine(root, "fail-closed-protection");
+        using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent())
+        {
+            var security = new System.Security.AccessControl.DirectorySecurity();
+            security.SetAccessRuleProtection(true, false);
+            security.SetOwner(identity.User);
+            security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(identity.User,
+                System.Security.AccessControl.FileSystemRights.FullControl,
+                System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+                System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+            Directory.CreateDirectory(fixture, security);
+        }
+
+        var scope = Directory.CreateDirectory(Path.Combine(fixture, "LocalScope")).FullName;
+        var target = Directory.CreateDirectory(Path.Combine(fixture, "MigratedTarget")).FullName;
+        var original = Directory.CreateDirectory(Path.Combine(scope, "ProtectedApp")).FullName;
+        var appPayload = Path.Combine(original, "app.dat");
+        File.WriteAllText(appPayload, "protected app payload");
+        File.SetLastWriteTimeUtc(appPayload, DateTime.UtcNow.AddDays(-12));
+
+        var app = new InstalledApp { Key = "CurrentUser|fail-closed-app", Name = "ProtectedApp", Version = "1.0", Location = original };
+        var appsArray = new[] { app };
+        Func<CancellationToken, System.Collections.Generic.IReadOnlyList<InstalledApp>> apps = t => appsArray;
+
+        var journal = Path.Combine(fixture, "win32-migrations");
+        var cachesDir = Path.Combine(fixture, "dev-cache-migrations");
+        var snapshotDir = Path.Combine(fixture, "data");
+        Directory.CreateDirectory(snapshotDir);
+        var win32 = new Win32Migration(journal, scope, p => { });
+        var devCaches = new DevCacheMigration(cachesDir, new MemoryEnvironmentStore());
+
+        var win32Plan = Win32MigrationPlan.Create(appsArray, app.Key, "", target, CancellationToken.None);
+        var win32Receipt = win32.Execute(win32Plan, apps, CancellationToken.None, null);
+        var receiptJson = Path.Combine(journal, win32Receipt.Id.ToString("N") + ".json");
+        var migratedAppFile = Path.Combine(win32Receipt.Destination, "app.dat");
+        var backupAppFile = Path.Combine(win32Receipt.Backup, "app.dat");
+        File.SetLastWriteTimeUtc(migratedAppFile, DateTime.UtcNow.AddDays(-12));
+
+        var staleDir = Directory.CreateDirectory(Path.Combine(fixture, "CleanupTemp")).FullName;
+        var staleFile = Path.Combine(staleDir, "stale.tmp");
+        File.WriteAllBytes(staleFile, new byte[256]);
+        File.SetLastWriteTimeUtc(staleFile, DateTime.UtcNow.AddDays(-12));
+
+        var dupDir = Directory.CreateDirectory(Path.Combine(fixture, "Duplicates")).FullName;
+        var dupPayload = new byte[1024];
+        for (int i = 0; i < dupPayload.Length; i++) dupPayload[i] = (byte)(i & 0xff);
+        var dup1 = Path.Combine(dupDir, "dup1.bin");
+        var dup2 = Path.Combine(dupDir, "dup2.bin");
+        File.WriteAllBytes(dup1, dupPayload);
+        File.WriteAllBytes(dup2, dupPayload);
+        File.SetLastWriteTimeUtc(dup1, DateTime.UtcNow.AddDays(-3));
+        File.SetLastWriteTimeUtc(dup2, DateTime.UtcNow.AddDays(-1));
+
+        Func<DirectoryProtection> readProtection = () => DirectoryProtection.Read(win32, devCaches, snapshotDir);
+        var cleanup = new CleanupEngine(new DiskScanner(), Path.GetPathRoot(fixture),
+            new[]
+            {
+                new CleanupSource("stale", "MockStale", staleDir),
+                new CleanupSource("appdir", "MockApp", win32Receipt.Destination)
+            },
+            false, protection: readProtection);
+        var dupEnv = new DuplicatePathEnvironment { BlockGenericUsersAppData = false };
+
+        // Baseline healthy state: migrated destination is skipped, stale file is selectable.
+        var basePolicy = readProtection();
+        Require(!basePolicy.IsUnverifiable, "Healthy migration records must yield a verified DirectoryProtection.");
+        var basePreview = cleanup.Preview(CancellationToken.None);
+        Require(basePreview.Items.Any(i => i.Id == "stale" && i.Count == 1) &&
+            !basePreview.Items.Any(i => i.Id == "appdir"),
+            "Verified protection must protect migrated app files while allowing normal cleanup preview.");
+
+        // 1. Exclusive lock on Win32 receipt JSON must force Fail-Closed across Scan/Preview/Prepare.
+        using (File.Open(receiptJson, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var lockedPolicy = readProtection();
+            Require(lockedPolicy.IsUnverifiable && lockedPolicy.Contains(staleFile),
+                "Locked migration receipt must mark DirectoryProtection unverifiable and fail-closed on Contains().");
+            Expect<IOException>(() => cleanup.Preview(CancellationToken.None),
+                "CleanupEngine.Preview must block when Win32 receipt is exclusively locked.");
+            Expect<IOException>(() => cleanup.Prepare(new[] { "stale", "appdir" }, CancellationToken.None),
+                "CleanupEngine.Prepare must block when Win32 receipt is exclusively locked.");
+            Expect<IOException>(() => DuplicateFinder.Scan(dupDir, 512, CancellationToken.None, null, dupEnv, readProtection),
+                "DuplicateFinder.Scan must block when Win32 receipt is exclusively locked.");
+        }
+        Require(File.Exists(migratedAppFile) && File.Exists(backupAppFile) && File.Exists(staleFile),
+            "Locked receipt checks must leave all files untouched.");
+
+        // 2. Corrupted JSON in Win32 receipt must force Fail-Closed across Scan/Preview/Prepare.
+        var savedWin32Json = File.ReadAllText(receiptJson);
+        try
+        {
+            File.WriteAllText(receiptJson, "{corrupt-win32-json");
+            Require(readProtection().IsUnverifiable, "Corrupted Win32 receipt must mark protection unverifiable.");
+            Expect<IOException>(() => cleanup.Preview(CancellationToken.None),
+                "CleanupEngine.Preview must block on corrupted Win32 receipt JSON.");
+            Expect<IOException>(() => cleanup.Prepare(new[] { "stale", "appdir" }, CancellationToken.None),
+                "CleanupEngine.Prepare must block on corrupted Win32 receipt JSON.");
+            Expect<IOException>(() => DuplicateFinder.Scan(dupDir, 512, CancellationToken.None, null, dupEnv, readProtection),
+                "DuplicateFinder.Scan must block on corrupted Win32 receipt JSON.");
+        }
+        finally
+        {
+            File.WriteAllText(receiptJson, savedWin32Json);
+        }
+
+        // 3. Corrupted JSON in DevCache receipt directory must also force Fail-Closed.
+        Directory.CreateDirectory(cachesDir);
+        var badCacheReceipt = Path.Combine(cachesDir, Guid.NewGuid().ToString("N") + ".json");
+        File.WriteAllText(badCacheReceipt, "{corrupt-dev-cache-json");
+        try
+        {
+            Require(readProtection().IsUnverifiable, "Corrupted dev-cache receipt must mark protection unverifiable.");
+            Expect<IOException>(() => cleanup.Preview(CancellationToken.None),
+                "CleanupEngine.Preview must block on corrupted dev-cache receipt JSON.");
+            Expect<IOException>(() => DuplicateFinder.Scan(dupDir, 512, CancellationToken.None, null, dupEnv, readProtection),
+                "DuplicateFinder.Scan must block on corrupted dev-cache receipt JSON.");
+        }
+        finally
+        {
+            File.Delete(badCacheReceipt);
+        }
+
+        // 4. Late lock or corruption AFTER Preview/Scan must block Prepare/DryRun/Execute and preserve every file.
+        var validCleanupPlan = cleanup.Prepare(new[] { "stale" }, CancellationToken.None);
+        var validDupScan = DuplicateFinder.Scan(dupDir, 512, CancellationToken.None, null, dupEnv, readProtection);
+        var dupCandidate = validDupScan.Groups.Single().Entries.Single(e => e.Path == dup2);
+        var validDupPlanForLateLock = DuplicateFinder.Prepare(validDupScan, new[] { dupCandidate });
+        var validDupPlanForLateCorrupt = DuplicateFinder.Prepare(validDupScan, new[] { dupCandidate });
+
+        using (File.Open(receiptJson, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Expect<IOException>(() => DuplicateFinder.Prepare(validDupScan, new[] { dupCandidate }),
+                "DuplicateFinder.Prepare must re-check protection and fail-closed when receipt becomes locked.");
+            Expect<IOException>(() => DuplicateFinder.DryRun(validDupPlanForLateLock, CancellationToken.None),
+                "DuplicateFinder.DryRun must fail-closed when receipt becomes locked after Prepare.");
+            Expect<IOException>(() => DuplicateFinder.Execute(validDupPlanForLateLock, CancellationToken.None),
+                "DuplicateFinder.Execute must fail-closed without deleting any file when receipt becomes locked after Prepare.");
+            Expect<IOException>(() => cleanup.DryRun(validCleanupPlan, validCleanupPlan.Files, CancellationToken.None),
+                "CleanupEngine.DryRun must fail-closed when receipt becomes locked after Prepare.");
+            Expect<IOException>(() => cleanup.Execute(validCleanupPlan, CancellationToken.None, null, validCleanupPlan.Files),
+                "CleanupEngine.Execute must fail-closed without deleting any file when receipt becomes locked after Prepare.");
+        }
+
+        File.WriteAllText(badCacheReceipt, "{late-corruption");
+        try
+        {
+            Expect<IOException>(() => DuplicateFinder.Execute(validDupPlanForLateCorrupt, CancellationToken.None),
+                "DuplicateFinder.Execute must block when dev-cache receipt becomes corrupted after Prepare.");
+        }
+        finally
+        {
+            File.Delete(badCacheReceipt);
+        }
+
+        Require(File.Exists(dup1) && File.Exists(dup2) && File.Exists(staleFile) &&
+            File.Exists(migratedAppFile) && File.Exists(backupAppFile),
+            "All fail-closed blocks must preserve software files, cleanup files, and duplicate candidates.");
+        Console.WriteLine("PASS: fail-closed migration protection blocks locked or corrupted records across scan, preview, dry-run, and execution.");
     }
 
     private static void Win32ExecutionChecks(string root)
@@ -793,9 +956,10 @@ function Set-Partition {
             "History must list applied migration receipt.");
 
         var rolledBack = migrator.Rollback(pipReceipt.Id, pipReceipt);
-        Require(rolledBack.Restored && env.Get("PIP_CACHE_DIR") == null && !env.Values.ContainsKey("PIP_CACHE_DIR") &&
+        Require(rolledBack.Restored && !rolledBack.RestoredDirectoryMissing && String.IsNullOrEmpty(rolledBack.RollbackWarning) &&
+            env.Get("PIP_CACHE_DIR") == null && !env.Values.ContainsKey("PIP_CACHE_DIR") &&
             Directory.Exists(pipSource) && Directory.Exists(pipReceipt.Destination),
-            "Rollback must clear previously unset env var and keep both source and copied destination folders.");
+            "Rollback must clear previously unset env var and keep both source and copied destination folders without missing-dir warnings.");
         Expect<InvalidOperationException>(() => migrator.Rollback(pipReceipt.Id, pipReceipt),
             "Duplicate rollback of pip receipt must be rejected.");
 
@@ -1063,6 +1227,22 @@ function Set-Partition {
             "A damaged timestamp must not hide the record or permit repeat rollback.");
 
         DevCachePublishFailureChecks(fixture, paths);
+
+        // 10. Rollback when original directory was moved/deleted emits a clear warning while still restoring env var.
+        var missingOrigDir = Directory.CreateDirectory(Path.Combine(fixture, "DeletedOriginalUv")).FullName;
+        File.WriteAllBytes(Path.Combine(missingOrigDir, "uv.bin"), new byte[64]);
+        var missingOrigTarget = Directory.CreateDirectory(Path.Combine(fixture, "MissingOrigTarget")).FullName;
+        var missingEnv = new MemoryEnvironmentStore();
+        missingEnv.Set("UV_CACHE_DIR", missingOrigDir);
+        var missingMigrator = new DevCacheMigration(Path.Combine(fixture, "missing-orig-receipts"), missingEnv, paths);
+        var missingPlan = missingMigrator.Prepare("uv", missingOrigTarget, CancellationToken.None);
+        var missingReceipt = missingMigrator.Execute(missingPlan, CancellationToken.None);
+        Directory.Delete(missingOrigDir, true);
+        var missingRolled = missingMigrator.Rollback(missingReceipt.Id, missingReceipt);
+        Require(missingRolled.Restored && missingEnv.Get("UV_CACHE_DIR") == missingOrigDir &&
+            missingRolled.RestoredDirectoryMissing && !String.IsNullOrEmpty(missingRolled.RollbackWarning) &&
+            missingRolled.RollbackWarning.Contains(missingOrigDir) && missingRolled.RollbackWarning.Contains("不存在"),
+            "Rollback to a deleted original directory must restore env var and surface a clear missing-directory warning.");
 
         Console.WriteLine("PASS: isolated dev-cache migration enforces overlap/space/reparse gates, copies+verifies, persists receipts, and rolls back env vars safely.");
     }

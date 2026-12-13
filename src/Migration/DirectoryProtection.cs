@@ -11,25 +11,55 @@ namespace DiskDesk
     {
         private readonly HashSet<string> roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        internal DirectoryProtection(IEnumerable<string> paths = null)
+        internal string UnverifiableReason { get; private set; }
+        internal bool IsUnverifiable { get { return !String.IsNullOrEmpty(UnverifiableReason); } }
+
+        internal DirectoryProtection(IEnumerable<string> paths = null, string unverifiableReason = null)
         {
+            UnverifiableReason = unverifiableReason;
             if (paths == null) return;
             foreach (var path in paths)
                 if (!String.IsNullOrWhiteSpace(path)) roots.Add(Path.GetFullPath(path).TrimEnd('\\'));
         }
 
+        internal static DirectoryProtection Unverifiable(string reason = null)
+        {
+            return new DirectoryProtection(null, String.IsNullOrWhiteSpace(reason)
+                ? "迁移保护记录无法核实（文件被占用或已损坏），已暂停删除操作以防误删软件文件。"
+                : reason);
+        }
+
+        internal void RequireVerified()
+        {
+            if (IsUnverifiable) throw new IOException(UnverifiableReason);
+        }
+
         internal static DirectoryProtection Read(Win32Migration win32, DevCacheMigration caches, string data)
         {
-            var paths = new List<string> { data };
-            foreach (var item in win32.ReadReceipts(false))
-                paths.AddRange(new[] { item.Source, item.Destination, item.Backup, item.CleaningBackup, item.ParkedLink });
-            foreach (var item in caches.History())
-                if (!item.Invalid) paths.AddRange(new[] { item.Source, item.Destination });
-            return new DirectoryProtection(paths);
+            try
+            {
+                var paths = new List<string> { data };
+                if (win32 != null)
+                {
+                    foreach (var item in win32.ReadProtectedReceipts())
+                        paths.AddRange(new[] { item.Source, item.Destination, item.Backup, item.CleaningBackup, item.ParkedLink });
+                }
+                if (caches != null)
+                {
+                    foreach (var item in caches.ReadProtectedReceipts())
+                        if (!item.Invalid) paths.AddRange(new[] { item.Source, item.Destination });
+                }
+                return new DirectoryProtection(paths);
+            }
+            catch (Exception error)
+            {
+                return Unverifiable("迁移保护记录无法核实（文件被占用或已损坏），已暂停删除操作以防误删软件文件：" + error.Message);
+            }
         }
 
         internal bool Contains(string path)
         {
+            if (IsUnverifiable) return true;
             // Also cover unfinished copies and backups without a readable receipt.
             if (path.IndexOf(@"\.DiskDesk-", StringComparison.OrdinalIgnoreCase) >= 0) return true;
             if (roots.Count == 0) return false;

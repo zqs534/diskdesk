@@ -20,6 +20,7 @@ namespace DiskDesk
         private bool duplicateDeleting;
         private int duplicateVisibleGroups = 50;
         private string duplicateStatus = "";
+        private bool duplicateStatusDanger;
         private TextBlock duplicateProgressView;
 
         private sealed class ThresholdChoice
@@ -62,7 +63,9 @@ namespace DiskDesk
                 duplicateOutcome = null;
                 duplicateVisibleGroups = 50;
                 results.Children.Clear();
+                duplicateStatusDanger = false;
                 duplicateStatus = "查重范围已更改，请重新扫描。";
+                duplicateProgressView.Foreground = ui.BlueInk;
                 duplicateProgressView.Text = duplicateStatus;
                 duplicateProgressView.Visibility = Visibility.Visible;
             };
@@ -112,7 +115,7 @@ namespace DiskDesk
             AddPresetFolderButton(quickRow, "填入“图片”", Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), null, field);
             setup.Children.Add(quickRow);
 
-            var status = ui.Text(duplicateStatus ?? "", 13, ui.BlueInk, true);
+            var status = ui.Text(duplicateStatus ?? "", 13, duplicateStatusDanger ? ui.Brush("Danger") : ui.BlueInk, true);
             duplicateProgressView = status;
             AutomationProperties.SetLiveSetting(status, AutomationLiveSetting.Polite);
             status.Margin = new Thickness(0, 9, 0, 0);
@@ -140,7 +143,9 @@ namespace DiskDesk
             if (duplicateDryRun == null) return;
             duplicateDryRun = null;
             if (preview != null) preview.Visibility = Visibility.Collapsed;
+            duplicateStatusDanger = false;
             duplicateStatus = "勾选已更改，请重新预演以核对当前选择。";
+            duplicateProgressView.Foreground = ui.BlueInk;
             duplicateProgressView.Text = duplicateStatus;
             duplicateProgressView.Visibility = Visibility.Visible;
         }
@@ -366,15 +371,18 @@ namespace DiskDesk
             duplicateDryRun = null;
             duplicateOutcome = null;
             duplicateVisibleGroups = 50;
+            duplicateStatusDanger = false;
             duplicateStatus = "正在核验目录安全性并开始三阶段查重…";
             Render();
 
             var progress = new Progress<string>(line =>
             {
                 if (duplicateOperation != operation || operation.IsCancellationRequested) return;
+                duplicateStatusDanger = false;
                 duplicateStatus = line;
                 if (page == "重复文件" && duplicateProgressView != null)
                 {
+                    duplicateProgressView.Foreground = ui.BlueInk;
                     duplicateProgressView.Text = line;
                     duplicateProgressView.Visibility = Visibility.Visible;
                 }
@@ -386,16 +394,25 @@ namespace DiskDesk
                 operation.Token.ThrowIfCancellationRequested();
                 if (duplicateOperation != operation) return;
                 duplicateScan = scanned;
+                duplicateStatusDanger = false;
                 duplicateStatus = "查重完成 · 扫描 " + scanned.ScannedFiles.ToString("N0") + " 个文件，发现 " +
                     scanned.Groups.Count + " 组重复（最多可释放 " + Units.Size(scanned.MaxReclaimableBytes) + "）。";
             }
             catch (OperationCanceledException)
             {
-                if (duplicateOperation == operation) duplicateStatus = "重复文件扫描已取消。";
+                if (duplicateOperation == operation)
+                {
+                    duplicateStatusDanger = false;
+                    duplicateStatus = "重复文件扫描已取消。";
+                }
             }
             catch (Exception error)
             {
-                if (duplicateOperation == operation) duplicateStatus = "无法开始查重：" + error.Message;
+                if (duplicateOperation == operation)
+                {
+                    duplicateStatusDanger = true;
+                    duplicateStatus = "无法开始查重：" + error.Message;
+                }
             }
             finally
             {
@@ -416,6 +433,7 @@ namespace DiskDesk
             }
             catch (Exception error)
             {
+                duplicateStatusDanger = true;
                 duplicateStatus = "无法生成只读演练计划：" + error.Message;
                 Render();
                 return;
@@ -424,6 +442,7 @@ namespace DiskDesk
             var operation = new CancellationTokenSource();
             duplicateOperation = operation;
             duplicateDryRun = null;
+            duplicateStatusDanger = false;
             duplicateStatus = "正在逐文件句柄校验与 SHA-256 只读演练…";
             Render();
             try
@@ -431,15 +450,24 @@ namespace DiskDesk
                 var result = await Task.Run(() => DuplicateFinder.DryRun(plan, operation.Token), operation.Token);
                 if (duplicateOperation != operation) return;
                 duplicateDryRun = result;
+                duplicateStatusDanger = false;
                 duplicateStatus = "只读演练完成（未删除文件）：通过 " + result.Eligible + " 个，跳过 " + result.Skipped + " 个。";
             }
             catch (OperationCanceledException)
             {
-                if (duplicateOperation == operation) duplicateStatus = "只读演练已取消。";
+                if (duplicateOperation == operation)
+                {
+                    duplicateStatusDanger = false;
+                    duplicateStatus = "只读演练已取消。";
+                }
             }
             catch (Exception error)
             {
-                if (duplicateOperation == operation) duplicateStatus = "只读演练失败：" + error.Message;
+                if (duplicateOperation == operation)
+                {
+                    duplicateStatusDanger = true;
+                    duplicateStatus = "只读演练失败：" + error.Message;
+                }
             }
             finally
             {
@@ -460,6 +488,7 @@ namespace DiskDesk
             }
             catch (Exception error)
             {
+                duplicateStatusDanger = true;
                 duplicateStatus = "去重前置拦截：" + error.Message;
                 Render();
                 return;
@@ -478,15 +507,18 @@ namespace DiskDesk
             duplicateDeleting = true;
             duplicateDryRun = null;
             duplicateOutcome = null;
+            duplicateStatusDanger = false;
             duplicateStatus = "正在执行句柄级验证与安全去重删除…";
             Render();
 
             var progress = new Progress<string>(line =>
             {
                 if (duplicateOperation != operation || operation.IsCancellationRequested) return;
+                duplicateStatusDanger = false;
                 duplicateStatus = line;
                 if (page == "重复文件" && duplicateProgressView != null)
                 {
+                    duplicateProgressView.Foreground = ui.BlueInk;
                     duplicateProgressView.Text = line;
                     duplicateProgressView.Visibility = Visibility.Visible;
                 }
@@ -498,17 +530,26 @@ namespace DiskDesk
                 if (duplicateOperation != operation) return;
                 duplicateOutcome = outcome;
                 RemoveDeletedEntriesFromScan(plan, outcome);
+                duplicateStatusDanger = false;
                 duplicateStatus = outcome.Cancelled
                     ? "已停止删除：已删除 " + outcome.Deleted + " 个，未处理 " + outcome.NotProcessed + " 个。"
                     : "安全去重完成：已删除 " + outcome.Deleted + " 个副本，释放 " + Units.Size(outcome.DeletedBytes) + "。";
             }
             catch (OperationCanceledException)
             {
-                if (duplicateOperation == operation) duplicateStatus = "安全去重已取消。";
+                if (duplicateOperation == operation)
+                {
+                    duplicateStatusDanger = false;
+                    duplicateStatus = "安全去重已取消。";
+                }
             }
             catch (Exception error)
             {
-                if (duplicateOperation == operation) duplicateStatus = "去重未完成：" + error.Message;
+                if (duplicateOperation == operation)
+                {
+                    duplicateStatusDanger = true;
+                    duplicateStatus = "去重未完成：" + error.Message;
+                }
             }
             finally
             {

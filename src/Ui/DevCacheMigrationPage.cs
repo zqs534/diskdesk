@@ -21,6 +21,7 @@ namespace DiskDesk
         private CancellationTokenSource devCacheOperation;
         private bool devCacheApplying;
         private string devCacheStatus = "";
+        private bool devCacheStatusWarning;
         private TextBlock devCacheStatusView;
 
         private void JumpToDevCacheMigration(string toolId)
@@ -30,6 +31,7 @@ namespace DiskDesk
             {
                 selectedDevCache = spec;
                 devCachePlan = null;
+                devCacheStatusWarning = false;
                 devCacheStatus = "已定位到 " + spec.ToolName + "，请选择目标盘/目录后预览迁移方案。";
             }
             Show("软件迁移");
@@ -60,6 +62,7 @@ namespace DiskDesk
                 if (next == null || next.ToolId == selectedDevCache.ToolId) return;
                 selectedDevCache = next;
                 devCachePlan = null;
+                devCacheStatusWarning = false;
                 devCacheStatus = "";
                 Render();
             };
@@ -105,11 +108,24 @@ namespace DiskDesk
             }
             panel.Children.Add(actions);
 
-            var status = ui.Text(devCacheStatus ?? "", 13, ui.BlueInk, true);
+            Border statusWarningBox = null;
+            if (devCacheStatusWarning && !String.IsNullOrEmpty(devCacheStatus))
+            {
+                statusWarningBox = new Border
+                {
+                    Style = ui.Style("BadgeWarning"),
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    Padding = new Thickness(11, 8, 11, 8),
+                    Margin = new Thickness(0, 8, 0, 0),
+                    Child = ui.Text("⚠ " + devCacheStatus, 13, ui.Brush("BadgeWarningText"), true)
+                };
+                panel.Children.Add(statusWarningBox);
+            }
+            var status = ui.Text(devCacheStatusWarning ? "" : (devCacheStatus ?? ""), 13, ui.BlueInk, true);
             devCacheStatusView = status;
             AutomationProperties.SetLiveSetting(status, AutomationLiveSetting.Polite);
             status.Margin = new Thickness(0, 8, 0, 0);
-            status.Visibility = String.IsNullOrEmpty(devCacheStatus) ? Visibility.Collapsed : Visibility.Visible;
+            status.Visibility = (devCacheStatusWarning || String.IsNullOrEmpty(devCacheStatus)) ? Visibility.Collapsed : Visibility.Visible;
             panel.Children.Add(status);
 
             var planBox = AddDevCachePlanSection(panel);
@@ -124,8 +140,10 @@ namespace DiskDesk
                     if (devCachePlan != null)
                     {
                         devCachePlan = null;
+                        devCacheStatusWarning = false;
                         devCacheStatus = "目标目录已更改，请重新预览迁移方案。";
                         if (planBox != null) planBox.Visibility = Visibility.Collapsed;
+                        if (statusWarningBox != null) statusWarningBox.Visibility = Visibility.Collapsed;
                         status.Text = devCacheStatus;
                         status.Visibility = Visibility.Visible;
                     }
@@ -252,6 +270,7 @@ namespace DiskDesk
             var operation = new CancellationTokenSource();
             devCacheOperation = operation;
             devCachePlan = null;
+            devCacheStatusWarning = false;
             devCacheStatus = "正在检验目录属性、路径重叠与磁盘可用空间…";
             Render();
             try
@@ -285,6 +304,7 @@ namespace DiskDesk
             var operation = new CancellationTokenSource();
             devCacheOperation = operation;
             devCacheApplying = true;
+            devCacheStatusWarning = false;
             devCacheStatus = "正在复制并校验缓存文件…";
             Render();
             var progress = new Progress<string>(line =>
@@ -336,10 +356,12 @@ namespace DiskDesk
             try
             {
                 devCacheReceipts = devCacheMigration.History();
+                devCacheStatusWarning = false;
                 devCacheStatus = "已读取 " + devCacheReceipts.Count + " 条开发缓存迁移记录。";
             }
             catch (Exception error)
             {
+                devCacheStatusWarning = false;
                 devCacheStatus = "读取开发缓存迁移历史失败：" + error.Message;
             }
             Render();
@@ -358,11 +380,21 @@ namespace DiskDesk
             {
                 var updated = devCacheMigration.Rollback(receipt.Id, receipt);
                 selectedDevCacheReceiptId = updated.Id;
-                devCacheStatus = "已回滚 " + updated.EnvVar + " 至 " + updated.PreviousDisplay + "。请新开终端或重启 IDE 以使恢复生效。";
+                if (updated.RestoredDirectoryMissing && !String.IsNullOrEmpty(updated.RollbackWarning))
+                {
+                    devCacheStatusWarning = true;
+                    devCacheStatus = updated.RollbackWarning + " 请新开终端或重启 IDE 以使恢复生效。";
+                }
+                else
+                {
+                    devCacheStatusWarning = false;
+                    devCacheStatus = "已回滚 " + updated.EnvVar + " 至 " + updated.PreviousDisplay + "。请新开终端或重启 IDE 以使恢复生效。";
+                }
                 RefreshDevCacheAfterChange();
             }
             catch (Exception error)
             {
+                devCacheStatusWarning = false;
                 devCacheStatus = "回滚环境变量失败：" + error.Message;
             }
             Render();

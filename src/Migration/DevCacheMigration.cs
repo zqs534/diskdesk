@@ -132,6 +132,8 @@ namespace DiskDesk
         [IgnoreDataMember] public string ReceiptPath { get; internal set; }
         [IgnoreDataMember] public bool Superseded { get; internal set; }
         [IgnoreDataMember] public bool Invalid { get; internal set; }
+        [IgnoreDataMember] public bool RestoredDirectoryMissing { get; internal set; }
+        [IgnoreDataMember] public string RollbackWarning { get; internal set; }
 
         [IgnoreDataMember]
         public bool Restored
@@ -382,6 +384,51 @@ namespace DiskDesk
             }
         }
 
+        internal IReadOnlyList<DevCacheMigrationReceipt> ReadProtectedReceipts()
+        {
+            if (!ProbeDirectoryExists(receiptsDirectory)) return new DevCacheMigrationReceipt[0];
+            CopyObject.ReadPath(receiptsDirectory, true);
+            var list = new List<DevCacheMigrationReceipt>();
+            foreach (var file in Directory.GetFiles(receiptsDirectory, "*.json"))
+            {
+                if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("开发缓存迁移记录路径不安全：" + file);
+                DevCacheMigrationReceipt receipt;
+                try
+                {
+                    receipt = ReadReceipt(file);
+                }
+                catch (SerializationException ex)
+                {
+                    throw new IOException("开发缓存迁移记录已损坏：" + Path.GetFileName(file), ex);
+                }
+                catch (System.Xml.XmlException ex)
+                {
+                    throw new IOException("开发缓存迁移记录已损坏：" + Path.GetFileName(file), ex);
+                }
+                DevCacheSpec matchedSpec;
+                if (receipt == null || !TryMatchWhitelistedSpec(receipt, file, out matchedSpec))
+                    throw new IOException("开发缓存迁移记录未通过校验：" + Path.GetFileName(file));
+                list.Add(receipt);
+            }
+            return list;
+        }
+
+        private static bool ProbeDirectoryExists(string dir)
+        {
+            try
+            {
+                var attrs = File.GetAttributes(dir);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("开发缓存迁移记录目录包含重解析点：" + dir);
+                if ((attrs & FileAttributes.Directory) == 0)
+                    throw new IOException("开发缓存迁移记录路径不是有效目录：" + dir);
+                return true;
+            }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+        }
+
         public IReadOnlyList<DevCacheMigrationReceipt> History()
         {
             if (!Directory.Exists(receiptsDirectory)) return new DevCacheMigrationReceipt[0];
@@ -501,6 +548,15 @@ namespace DiskDesk
                 // The committed marker is authoritative. Keep the original migration receipt immutable.
                 receipt.Status = "Restored";
                 receipt.RestoredAtUtc = nowUtc;
+                var restoredPath = receipt.HadPreviousValue && !String.IsNullOrWhiteSpace(receipt.PreviousValue)
+                    ? receipt.PreviousValue
+                    : receipt.Source;
+                if (!String.IsNullOrWhiteSpace(restoredPath) && !Directory.Exists(restoredPath))
+                {
+                    receipt.RestoredDirectoryMissing = true;
+                    receipt.RollbackWarning = "环境变量已恢复，但原缓存目录当前不存在：" + restoredPath +
+                        "，后续运行开发工具时可能重建目录或报错，请确认目录状态。";
+                }
                 return receipt;
             }
         }

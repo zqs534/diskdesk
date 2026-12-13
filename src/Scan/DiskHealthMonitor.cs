@@ -32,8 +32,10 @@ namespace DiskDesk
         public int? WearPercent { get; set; }
         public long? ReadErrorsTotal { get; set; }
         public long? WriteErrorsTotal { get; set; }
+        public long? MediaErrors { get; set; }
         public bool HasReliabilityCounter { get; set; }
         public string DegradedReason { get; set; }
+        public string DataSourceNote { get; set; }
 
         public DiskHealthLevel Level { get; set; }
         public readonly List<string> RiskReasons = new List<string>();
@@ -94,6 +96,11 @@ namespace DiskDesk
                 string writeText = WriteErrorsTotal.HasValue ? WriteErrorsTotal.Value.ToString("N0", CultureInfo.InvariantCulture) : "—";
                 return "读 " + readText + " / 写 " + writeText;
             }
+        }
+
+        public string MediaErrorsDisplay
+        {
+            get { return MediaErrors.HasValue ? MediaErrors.Value.ToString("N0", CultureInfo.InvariantCulture) : "不支持/未知"; }
         }
 
         public string PredictFailureDisplay
@@ -390,20 +397,40 @@ namespace DiskDesk
             return map;
         }
 
-        private static bool TryMatchPredictFailure(string pnpId, Dictionary<string, bool> predictMap, out bool predict)
+        internal static bool TryMatchPredictFailure(string pnpId, IDictionary<string, bool> predictMap, out bool predict)
         {
             predict = false;
-            if (String.IsNullOrEmpty(pnpId) || predictMap == null || predictMap.Count == 0) return false;
+            if (String.IsNullOrWhiteSpace(pnpId) || predictMap == null || predictMap.Count == 0) return false;
+            string normPnp = pnpId.Trim();
+            int matchCount = 0;
+            bool matchedValue = false;
             foreach (var pair in predictMap)
             {
-                if (pair.Key.StartsWith(pnpId, StringComparison.OrdinalIgnoreCase) ||
-                    pnpId.StartsWith(pair.Key, StringComparison.OrdinalIgnoreCase))
+                string key = pair.Key == null ? "" : pair.Key.Trim();
+                if (key.Length == 0) continue;
+                if (String.Equals(key, normPnp, StringComparison.OrdinalIgnoreCase) ||
+                    String.Equals(StripWmiInstanceSuffix(key), normPnp, StringComparison.OrdinalIgnoreCase))
                 {
-                    predict = pair.Value;
-                    return true;
+                    matchCount++;
+                    matchedValue = pair.Value;
                 }
             }
-            return false;
+            if (matchCount != 1) return false;
+            predict = matchedValue;
+            return true;
+        }
+
+        internal static string StripWmiInstanceSuffix(string instanceName)
+        {
+            if (String.IsNullOrWhiteSpace(instanceName)) return "";
+            string trimmed = instanceName.Trim();
+            int underscore = trimmed.LastIndexOf('_');
+            if (underscore <= 0 || underscore >= trimmed.Length - 1) return trimmed;
+            for (int i = underscore + 1; i < trimmed.Length; i++)
+            {
+                if (trimmed[i] < '0' || trimmed[i] > '9') return trimmed;
+            }
+            return trimmed.Substring(0, underscore);
         }
 
         private static string DescribeWmiFailure(string prefix, ManagementException ex)
@@ -524,7 +551,8 @@ namespace DiskDesk
         internal static bool HasValidReliabilityMetric(DiskHealthInfo info)
         {
             return info != null && (info.TemperatureCelsius.HasValue || info.PowerOnHours.HasValue ||
-                info.WearPercent.HasValue || info.ReadErrorsTotal.HasValue || info.WriteErrorsTotal.HasValue);
+                info.WearPercent.HasValue || info.ReadErrorsTotal.HasValue || info.WriteErrorsTotal.HasValue ||
+                info.MediaErrors.HasValue);
         }
 
         public static void Evaluate(DiskHealthInfo info)
@@ -561,6 +589,8 @@ namespace DiskDesk
                 warningReasons.Add("检测到未修正/累计读取错误（" + info.ReadErrorsTotal.Value.ToString("N0", CultureInfo.InvariantCulture) + "）");
             if (info.WriteErrorsTotal.HasValue && info.WriteErrorsTotal.Value > 0)
                 warningReasons.Add("检测到未修正/累计写入错误（" + info.WriteErrorsTotal.Value.ToString("N0", CultureInfo.InvariantCulture) + "）");
+            if (info.MediaErrors.HasValue && info.MediaErrors.Value > 0)
+                warningReasons.Add("检测到介质与数据完整性错误（" + info.MediaErrors.Value.ToString("N0", CultureInfo.InvariantCulture) + "），建议备份数据并持续观察");
 
             if (warningReasons.Count > 0)
             {
@@ -576,7 +606,7 @@ namespace DiskDesk
                 info.HasReliabilityCounter = false;
                 info.Level = DiskHealthLevel.Unknown;
                 if (String.IsNullOrEmpty(info.DegradedReason))
-                    info.DegradedReason = "未能获取有效的 SMART 可靠性计数器或预测标志，无法确认磁盘底层物理健康状态。";
+                    info.DegradedReason = "无法获取有效健康数据（未能获取有效的 SMART 可靠性计数器或预测标志），无法确认磁盘底层物理健康状态。";
                 info.Advice = "当前环境权限受限或硬件未透传 SMART 指标（如 USB 外置盘/虚拟机），不代表磁盘绝对健康，重要数据建议定期备份。";
                 return;
             }

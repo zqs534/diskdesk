@@ -199,6 +199,24 @@ namespace DiskDesk
             return normalized;
         }
 
+        private static DirectoryProtection ReadVerifiedProtection(Func<DirectoryProtection> protection)
+        {
+            if (protection == null) return new DirectoryProtection();
+            DirectoryProtection guarded;
+            try
+            {
+                guarded = protection();
+            }
+            catch (Exception error)
+            {
+                throw new IOException("迁移保护记录无法核实（文件被占用或已损坏），已暂停删除操作以防误删软件文件：" + error.Message, error);
+            }
+            if (guarded == null)
+                throw new IOException("迁移保护记录无法核实（保护状态为空），已暂停删除操作以防误删软件文件。");
+            guarded.RequireVerified();
+            return guarded;
+        }
+
         public static DuplicateScanResult Scan(string folderPath, long minBytes, CancellationToken token,
             Action<string> progress = null, DuplicatePathEnvironment env = null, Func<DirectoryProtection> protection = null)
         {
@@ -206,7 +224,7 @@ namespace DiskDesk
             if (minBytes <= 0) throw new ArgumentOutOfRangeException("minBytes", "最小文件阈值必须大于 0 字节。");
             var activeEnv = env ?? DuplicatePathEnvironment.FromSystem();
             var root = ValidateScanRoot(folderPath, activeEnv);
-            var guarded = protection == null ? new DirectoryProtection() : protection();
+            var guarded = ReadVerifiedProtection(protection);
             if (guarded.Contains(root)) throw new IOException("迁移或回滚目录禁止查重。");
             var result = new DuplicateScanResult
             {
@@ -431,6 +449,7 @@ namespace DiskDesk
         {
             if (scan == null) throw new ArgumentNullException("scan");
             if (selected == null) throw new ArgumentNullException("selected");
+            var guarded = ReadVerifiedProtection(scan.Protection);
 
             var list = selected.Where(entry => entry != null).ToList();
             if (list.Count == 0)
@@ -446,6 +465,8 @@ namespace DiskDesk
             {
                 if (!knownEntries.Contains(item))
                     throw new InvalidOperationException("所选文件不属于当前查重扫描结果，请重新扫描。");
+                if (guarded.Contains(item.Path))
+                    throw new IOException("所选文件位于受保护的迁移或回滚目录，禁止删除：" + item.Path);
                 if (!item.CanDelete)
                     throw new InvalidOperationException("所选文件存在多处硬链接，禁止删除：" + item.Path);
                 if (!selectedSet.Add(item))
@@ -477,6 +498,7 @@ namespace DiskDesk
         public static DuplicateDeleteOutcome Execute(DuplicatePlan plan, CancellationToken token, Action<string> progress = null)
         {
             if (plan == null) throw new ArgumentNullException("plan");
+            ReadVerifiedProtection(plan.Scan.Protection);
             plan.Consume();
             var outcome = new DuplicateDeleteOutcome { FreeBefore = ReadFreeSpace(plan.Scan.DriveRoot) };
             try
@@ -508,8 +530,8 @@ namespace DiskDesk
             Action<string> progress, Action<DuplicateFileEntry, string> record)
         {
             token.ThrowIfCancellationRequested();
+            var guarded = ReadVerifiedProtection(plan.Scan.Protection);
             var selected = new HashSet<DuplicateFileEntry>(plan.Files);
-            var guarded = plan.Scan.Protection == null ? new DirectoryProtection() : plan.Scan.Protection();
             EnforceKeepOnePerGroup(plan.Scan, selected);
             var groups = plan.Scan.Groups.ToDictionary(g => g.HashHex, StringComparer.Ordinal);
             foreach (var batch in plan.Files.GroupBy(e => e.GroupHash, StringComparer.Ordinal))

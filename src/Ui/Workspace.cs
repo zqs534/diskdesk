@@ -36,6 +36,7 @@ namespace DiskDesk
         private ScanResult current;
         private ScanResult lastDriveScan;
         private CleanupPreview cleanup;
+        private string cleanupBlockError;
         private CancellationTokenSource scanOperation;
         private string scanStatus = "";
         private TextBlock scanStatusLabel;
@@ -107,6 +108,7 @@ namespace DiskDesk
             current = lastDriveScan = null;
             parents.Clear();
             cleanup = null;
+            cleanupBlockError = null;
             cleanupPlan = null;
             cleanupChoices = null;
             rehearsal = null;
@@ -451,6 +453,20 @@ namespace DiskDesk
         {
             if (cleanup == null)
             {
+                if (!String.IsNullOrEmpty(cleanupBlockError))
+                {
+                    var warn = new StackPanel();
+                    var head = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+                    var pill = ui.Pill("清理保护已暂停", "BadgeDanger");
+                    pill.Margin = new Thickness(0, 0, 8, 0);
+                    head.Children.Add(pill);
+                    head.Children.Add(ui.Text("迁移保护记录无法核实，已阻断可清理项预览与删除", 15, ui.Ink, true));
+                    warn.Children.Add(head);
+                    ui.LabelIn(warn, cleanupBlockError, 13, ui.Brush("Danger"), new Thickness(0, 8, 0, 0), true);
+                    ui.LabelIn(warn, "请先排查或修复迁移记录目录中的损坏或被占用 JSON 文件后再重新扫描。", 12, ui.Muted, new Thickness(0, 6, 0, 0));
+                    panel.Children.Add(ui.Card(warn));
+                    return;
+                }
                 panel.Children.Add(ui.Text("完成扫描后，将显示所选卷内符合规则的清理候选项。", 14, ui.Muted));
                 return;
             }
@@ -523,10 +539,16 @@ namespace DiskDesk
                     var token = operation.Token;
                     Action<string> report = ((IProgress<string>)progress).Report;
                     var result = scanner.Scan(path, quick ? scanner.QuickFolders() : null, token, report);
-                    var preview = drill ? null : engine.Preview(token);
+                    CleanupPreview preview = null;
+                    string previewError = null;
+                    if (!drill)
+                    {
+                        try { preview = engine.Preview(token); }
+                        catch (IOException error) { previewError = error.Message; }
+                    }
                     token.ThrowIfCancellationRequested();
                     var refreshedVolumes = Inventory.Volumes();
-                    return Tuple.Create(result, preview, refreshedVolumes);
+                    return Tuple.Create(result, preview, refreshedVolumes, previewError);
                 });
                 operation.Token.ThrowIfCancellationRequested();
                 if (outcome.Item1.CompletedAt == default(DateTime)) throw new IOException("扫描位置不可访问。");
@@ -537,6 +559,7 @@ namespace DiskDesk
                     parents.Clear();
                     lastDriveScan = outcome.Item1;
                     cleanup = outcome.Item2;
+                    cleanupBlockError = outcome.Item4;
                     treeNode = outcome.Item1.Tree;
                     treeVisibleLimit = 100;
                 }

@@ -192,13 +192,34 @@ namespace DiskDesk
 
         internal IReadOnlyList<Win32MigrationReceipt> ReadReceipts(bool backupsOnly)
         {
-            if (!Directory.Exists(journal)) return new Win32MigrationReceipt[0];
+            return ReadReceiptsCore(backupsOnly, false);
+        }
+
+        internal IReadOnlyList<Win32MigrationReceipt> ReadProtectedReceipts()
+        {
+            return ReadReceiptsCore(false, true);
+        }
+
+        private IReadOnlyList<Win32MigrationReceipt> ReadReceiptsCore(bool backupsOnly, bool strict)
+        {
+            if (strict)
+            {
+                if (!ProbeDirectoryExists(journal)) return new Win32MigrationReceipt[0];
+            }
+            else if (!Directory.Exists(journal))
+            {
+                return new Win32MigrationReceipt[0];
+            }
             CopyObject.ReadPath(journal, true);
             var results = new List<Win32MigrationReceipt>();
             foreach (var file in new DirectoryInfo(journal).EnumerateFiles("*.json").OrderByDescending(entry => entry.LastWriteTimeUtc))
             {
                 Guid id;
-                if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(file.Name), "N", out id)) continue;
+                if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(file.Name), "N", out id))
+                {
+                    if (strict) throw new IOException("存在无法识别或已损坏的迁移记录文件：" + file.Name);
+                    continue;
+                }
                 try
                 {
                     var receipt = Read(id);
@@ -209,12 +230,39 @@ namespace DiskDesk
                     }
                     results.Add(receipt);
                 }
-                catch (SerializationException) { }
-                catch (IOException) { }
-                catch (System.Xml.XmlException) { }
-                catch (UnauthorizedAccessException) { }
+                catch (SerializationException ex)
+                {
+                    if (strict) throw new IOException("迁移记录文件损坏：" + file.Name, ex);
+                }
+                catch (System.Xml.XmlException ex)
+                {
+                    if (strict) throw new IOException("迁移记录文件损坏：" + file.Name, ex);
+                }
+                catch (IOException)
+                {
+                    if (strict) throw;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    if (strict) throw;
+                }
             }
             return results;
+        }
+
+        private static bool ProbeDirectoryExists(string dir)
+        {
+            try
+            {
+                var attrs = File.GetAttributes(dir);
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("迁移记录目录包含重解析点：" + dir);
+                if ((attrs & FileAttributes.Directory) == 0)
+                    throw new IOException("迁移记录路径不是有效目录：" + dir);
+                return true;
+            }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
         }
 
         public IReadOnlyList<Win32MigrationReceipt> History(Func<CancellationToken, IReadOnlyList<InstalledApp>> apps, CancellationToken token)

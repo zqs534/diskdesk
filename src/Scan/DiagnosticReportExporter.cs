@@ -462,20 +462,22 @@ namespace DiskDesk
                 }
                 else
                 {
-                    sb.AppendLine("| 磁盘 | 接口 / 介质 | 容量 | 状态 | 温度 | 通电时长 | 磨损度 | 读写错误 | 说明与建议 |");
-                    sb.AppendLine("| :--- | :--- | ---: | :--- | ---: | ---: | ---: | :--- | :--- |");
+                    sb.AppendLine("| 磁盘 | 接口 / 介质 | 容量 | 状态 | 温度 | 通电时长 | 磨损度 | 读写错误 | 介质错误 | 说明与建议 |");
+                    sb.AppendLine("| :--- | :--- | ---: | :--- | ---: | ---: | ---: | :--- | ---: | :--- |");
                     foreach (var d in report.DiskHealth.Disks)
                     {
                         var diskName = (String.IsNullOrWhiteSpace(d.DeviceId) ? "" : "磁盘 " + d.DeviceId + " · ") + d.FriendlyName;
                         var busMedia = d.BusType + " / " + d.MediaType;
                         var noteParts = new List<string>();
                         if (d.RiskReasons.Count > 0) noteParts.Add(String.Join("；", d.RiskReasons.ToArray()));
+                        if (!String.IsNullOrEmpty(d.DataSourceNote)) noteParts.Add(d.DataSourceNote);
                         if (!String.IsNullOrEmpty(d.DegradedReason)) noteParts.Add(d.DegradedReason);
                         if (!String.IsNullOrEmpty(d.Advice)) noteParts.Add(d.Advice);
                         sb.AppendLine("| " + MdCell(diskName, opts) + " | " + MdCell(busMedia, opts) + " | " + MdCell(d.Size, opts) +
                             " | " + MdCell(d.StatusLabel, opts) + " | " + MdCell(d.TemperatureDisplay, opts) + " | " +
                             MdCell(d.PowerOnDisplay, opts) + " | " + MdCell(d.WearDisplay, opts) + " | " +
-                            MdCell(d.ErrorsDisplay, opts) + " | " + MdCell(String.Join(" · ", noteParts.ToArray()), opts) + " |");
+                            MdCell(d.ErrorsDisplay, opts) + " | " + MdCell(d.MediaErrorsDisplay, opts) + " | " +
+                            MdCell(String.Join(" · ", noteParts.ToArray()), opts) + " |");
                     }
                 }
             }
@@ -817,7 +819,7 @@ namespace DiskDesk
                 }
                 else
                 {
-                    sb.AppendLine("<table><thead><tr><th>磁盘</th><th>接口 / 介质</th><th class=\"num\">容量</th><th>状态</th><th class=\"num\">温度</th><th class=\"num\">通电时长</th><th class=\"num\">磨损度</th><th>读写错误</th><th>说明与建议</th></tr></thead><tbody>");
+                    sb.AppendLine("<table><thead><tr><th>磁盘</th><th>接口 / 介质</th><th class=\"num\">容量</th><th>状态</th><th class=\"num\">温度</th><th class=\"num\">通电时长</th><th class=\"num\">磨损度</th><th>读写错误</th><th class=\"num\">介质错误</th><th>说明与建议</th></tr></thead><tbody>");
                     foreach (var d in report.DiskHealth.Disks)
                     {
                         var diskName = (String.IsNullOrWhiteSpace(d.DeviceId) ? "" : "磁盘 " + d.DeviceId + " · ") + d.FriendlyName;
@@ -827,13 +829,15 @@ namespace DiskDesk
                             : d.Level == DiskHealthLevel.Critical ? "pill pill-danger" : "pill pill-neutral";
                         var noteParts = new List<string>();
                         if (d.RiskReasons.Count > 0) noteParts.Add(String.Join("；", d.RiskReasons.ToArray()));
+                        if (!String.IsNullOrEmpty(d.DataSourceNote)) noteParts.Add(d.DataSourceNote);
                         if (!String.IsNullOrEmpty(d.DegradedReason)) noteParts.Add(d.DegradedReason);
                         if (!String.IsNullOrEmpty(d.Advice)) noteParts.Add(d.Advice);
                         sb.AppendLine("<tr><td>" + SafeHtml(diskName, opts) + "</td><td>" + SafeHtml(busMedia, opts) +
                             "</td><td class=\"num\">" + SafeHtml(d.Size, opts) + "</td><td><span class=\"" + pillClass + "\">" +
                             SafeHtml(d.StatusLabel, opts) + "</span></td><td class=\"num\">" + SafeHtml(d.TemperatureDisplay, opts) +
                             "</td><td class=\"num\">" + SafeHtml(d.PowerOnDisplay, opts) + "</td><td class=\"num\">" +
-                            SafeHtml(d.WearDisplay, opts) + "</td><td>" + SafeHtml(d.ErrorsDisplay, opts) + "</td><td>" +
+                            SafeHtml(d.WearDisplay, opts) + "</td><td>" + SafeHtml(d.ErrorsDisplay, opts) + "</td><td class=\"num\">" +
+                            SafeHtml(d.MediaErrorsDisplay, opts) + "</td><td>" +
                             SafeHtml(String.Join(" · ", noteParts.ToArray()), opts) + "</td></tr>");
                     }
                     sb.AppendLine("</tbody></table>");

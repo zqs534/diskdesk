@@ -42,11 +42,25 @@ internal static class CleanupChecks
         var scan = DuplicateFinder.Scan(guardedDir, 512, CancellationToken.None, null, env, () => policy);
         var candidate = scan.Groups.Single().Entries.Single(e => e.Path == protectedFile);
         var removal = DuplicateFinder.Prepare(scan, new[] { candidate });
+        var removalForUnverifiable = DuplicateFinder.Prepare(scan, new[] { candidate });
         policy = new DirectoryProtection(new[] { active });
         Require(DuplicateFinder.DryRun(removal, CancellationToken.None).Eligible == 0 &&
             DuplicateFinder.Execute(removal, CancellationToken.None).Deleted == 0 && File.Exists(protectedFile) &&
             DuplicateFinder.Scan(guardedDir, 512, CancellationToken.None, null, env, () => policy).Groups.Count == 0,
             "Duplicate cleanup must skip newly protected directories.");
+
+        policy = DirectoryProtection.Unverifiable("模拟迁移记录被占用，无法核实保护范围");
+        bool scanBlocked = false, prepBlocked = false, dryBlocked = false, execBlocked = false;
+        try { DuplicateFinder.Scan(guardedDir, 512, CancellationToken.None, null, env, () => policy); }
+        catch (IOException) { scanBlocked = true; }
+        try { DuplicateFinder.Prepare(scan, new[] { candidate }); }
+        catch (IOException) { prepBlocked = true; }
+        try { DuplicateFinder.DryRun(removalForUnverifiable, CancellationToken.None); }
+        catch (IOException) { dryBlocked = true; }
+        try { DuplicateFinder.Execute(removalForUnverifiable, CancellationToken.None); }
+        catch (IOException) { execBlocked = true; }
+        Require(scanBlocked && prepBlocked && dryBlocked && execBlocked && File.Exists(protectedFile),
+            "Unverifiable protection policy must fail-closed across Scan, Prepare, DryRun, and Execute.");
         Console.WriteLine("PASS: named stream cleanup exclusions and migration-aware duplicate scanning and deletion.");
         var picked = new CleanupSource("test1", "Selected", Path.Combine(root, "Selected"));
         var ignored = new CleanupSource("test2", "Unselected", Path.Combine(root, "Unselected"));

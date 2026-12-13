@@ -92,11 +92,16 @@ namespace DiskDesk
             metrics.ColumnDefinitions.Add(new ColumnDefinition());
             metrics.ColumnDefinitions.Add(new ColumnDefinition());
             metrics.ColumnDefinitions.Add(new ColumnDefinition());
+            metrics.ColumnDefinitions.Add(new ColumnDefinition());
             AddHealthMetric(metrics, 0, "当前温度", disk.TemperatureDisplay);
             AddHealthMetric(metrics, 1, "通电时长", disk.PowerOnDisplay);
             AddHealthMetric(metrics, 2, disk.NvmeWarning.HasValue ? "寿命已用（估计）" : "磨损度", disk.WearDisplay);
             AddHealthMetric(metrics, 3, "读写错误", disk.ErrorsDisplay);
+            AddHealthMetric(metrics, 4, "介质错误", disk.MediaErrorsDisplay);
             body.Children.Add(metrics);
+
+            if (!String.IsNullOrEmpty(disk.DataSourceNote))
+                ui.LabelIn(body, "数据源说明：" + disk.DataSourceNote, 12, ui.Brush("BadgeWarningText"), new Thickness(0, 8, 0, 0), true);
 
             if (disk.RiskReasons.Count > 0)
             {

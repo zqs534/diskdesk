@@ -175,9 +175,26 @@ namespace DiskDesk
             return new CleanupEngine(scanner, drive, DirectoryProtection.StandardSources(local), true, local, null, roaming, protection);
         }
 
+        private DirectoryProtection ReadVerifiedProtection()
+        {
+            DirectoryProtection guarded;
+            try
+            {
+                guarded = protection();
+            }
+            catch (Exception error)
+            {
+                throw new IOException("迁移保护记录无法核实（文件被占用或已损坏），已暂停清理操作以防误删软件文件：" + error.Message, error);
+            }
+            if (guarded == null)
+                throw new IOException("迁移保护记录无法核实（保护状态为空），已暂停清理操作以防误删软件文件。");
+            guarded.RequireVerified();
+            return guarded;
+        }
+
         public CleanupPreview Preview(CancellationToken token)
         {
-            var protectedPaths = protection();
+            var protectedPaths = ReadVerifiedProtection();
             var preview = new CleanupPreview();
             var cutoff = DateTime.UtcNow.AddDays(-7);
             foreach (var source in sources)
@@ -265,7 +282,7 @@ namespace DiskDesk
 
         public CleanupPlan Prepare(IEnumerable<string> selected, CancellationToken token)
         {
-            var protectedPaths = protection();
+            var protectedPaths = ReadVerifiedProtection();
             var wanted = new HashSet<string>(selected, StringComparer.Ordinal);
             var files = new List<CleanupFile>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -323,8 +340,8 @@ namespace DiskDesk
         {
             var files = ApprovedFiles(plan, approved);
             token.ThrowIfCancellationRequested();
+            var protectedPaths = ReadVerifiedProtection();
             var caches = CurrentCaches(files, token);
-            var protectedPaths = protection();
             var details = new List<string>();
             int eligible = 0;
             long bytes = 0;
@@ -351,12 +368,14 @@ namespace DiskDesk
         public CleanupOutcome Execute(CleanupPlan plan, CancellationToken token, Action<int, int> progress, IEnumerable<CleanupFile> approved)
         {
             var files = ApprovedFiles(plan, approved);
+            var initialProtected = ReadVerifiedProtection();
             plan.Consume();
             var result = new CleanupOutcome { FreeBefore = FreeSpace() };
             try
             {
+                var protectedPaths = ReadVerifiedProtection();
+                if (protectedPaths == null) protectedPaths = initialProtected;
                 var caches = CurrentCaches(files, token);
-                var protectedPaths = protection();
                 for (int i = 0; i < files.Count; i++)
                 {
                     if (token.IsCancellationRequested)
