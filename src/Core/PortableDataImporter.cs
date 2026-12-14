@@ -1,6 +1,8 @@
+using Microsoft.Win32.SafeHandles;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 
 namespace DiskDesk
 {
@@ -19,8 +21,14 @@ namespace DiskDesk
 
     internal static class PortableDataImporter
     {
-        private const FileAttributes UnsafeAttributes = FileAttributes.ReparsePoint | FileAttributes.Device | FileAttributes.Offline;
+        private const uint InvalidFileAttributes = 0xffffffffU;
+        private const uint DirectoryAttribute = (uint)FileAttributes.Directory;
+        private const uint UnsafeAttributesMask = (uint)(FileAttributes.ReparsePoint | FileAttributes.Device | FileAttributes.Offline);
         private const uint CloudPlaceholderMask = 0x1000U | 0x40000U | 0x400000U;
+        private const uint GenericReadAccess = 0x80000000U;
+        private const uint ShareRead = 1U;
+        private const uint OpenExisting = 3U;
+        private const uint OpenReparsePoint = 0x00200000U;
         private static readonly string[] AllowedSubdirectories = new[]
         {
             "snapshots",
@@ -47,13 +55,18 @@ namespace DiskDesk
             if (Directory.Exists(normTarget))
                 EnsureSafeDirectory(normTarget, "当前目标数据目录");
             else
+            {
+                EnsureNearestExistingAncestorSafe(normTarget, "当前目标数据目录");
                 Directory.CreateDirectory(normTarget);
+            }
 
             var result = new PortableDataImportResult
             {
                 SourceDataDirectory = sourceDataDir,
                 TargetDataDirectory = normTarget
             };
+            var importedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var conflictSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             for (int i = 0; i < AllowedSubdirectories.Length; i++)
             {
@@ -99,22 +112,37 @@ namespace DiskDesk
                     if (migration && !name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
                     {
                         var extension = Path.GetExtension(name).ToLowerInvariant();
+                        var baseLabel = Path.ChangeExtension(label, null);
                         if ((extension != ".cleaned" && extension != ".restored") ||
-                            !result.ImportedItems.Contains(Path.ChangeExtension(label, null)))
+                            !baseLabel.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                        {
+                            result.SkippedUnsafe++;
+                            result.Details.Add("已跳过无对应新记录的标记或未知文件：" + label);
+                            continue;
+                        }
+                        if (conflictSet.Contains(baseLabel))
+                        {
+                            result.SkippedConflicts++;
+                            result.ConflictItems.Add(label);
+                            conflictSet.Add(label);
+                            result.Details.Add("对应迁移记录已存在（未覆盖），同步跳过伴随状态标记：" + label);
+                            continue;
+                        }
+                        if (!importedSet.Contains(baseLabel))
                         {
                             result.SkippedUnsafe++;
                             result.Details.Add("已跳过无对应新记录的标记或未知文件：" + label);
                             continue;
                         }
                     }
-                    CopyPlainFileIfAbsent(srcFile, Path.Combine(dstSub, name), label, result,
+                    CopyPlainFileIfAbsent(srcFile, Path.Combine(dstSub, name), label, result, importedSet, conflictSet,
                         migration && name.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
                 }
             }
 
             var srcAudit = Path.Combine(sourceDataDir, "cleanup-audit.json");
             if (File.Exists(srcAudit))
-                CopyPlainFileIfAbsent(srcAudit, Path.Combine(normTarget, "cleanup-audit.json"), "cleanup-audit.json", result);
+                CopyPlainFileIfAbsent(srcAudit, Path.Combine(normTarget, "cleanup-audit.json"), "cleanup-audit.json", result, importedSet, conflictSet);
 
             return result;
         }
@@ -144,7 +172,8 @@ namespace DiskDesk
             return File.Exists(Path.Combine(dataDir, "cleanup-audit.json"));
         }
 
-        private static void CopyPlainFileIfAbsent(string srcFile, string dstFile, string relativeLabel, PortableDataImportResult result, bool receipt = false)
+        private static void CopyPlainFileIfAbsent(string srcFile, string dstFile, string relativeLabel, PortableDataImportResult result,
+            HashSet<string> importedSet, HashSet<string> conflictSet, bool receipt = false)
         {
             if (!IsSafeRegularFile(srcFile))
             {
@@ -156,15 +185,17 @@ namespace DiskDesk
             {
                 result.SkippedConflicts++;
                 result.ConflictItems.Add(relativeLabel);
+                conflictSet.Add(relativeLabel);
                 result.Details.Add("保留当前已有同名文件（未覆盖）：" + dstFile);
                 return;
             }
             try
             {
                 if (receipt) ImportReceipt(srcFile, dstFile);
-                else File.Copy(srcFile, dstFile, false);
+                else CopySafePlainFile(srcFile, dstFile);
                 result.CopiedFiles++;
                 result.ImportedItems.Add(relativeLabel);
+                importedSet.Add(relativeLabel);
             }
             catch (IOException ex)
             {
@@ -176,13 +207,76 @@ namespace DiskDesk
             }
         }
 
+        private static FileStream OpenPlainReadStream(string source)
+        {
+            var handle = CreateFile(@"\\?\" + source, GenericReadAccess, ShareRead, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero);
+            if (handle.IsInvalid)
+            {
+                int err = Marshal.GetLastWin32Error();
+                if (err == 5) throw new UnauthorizedAccessException("无权访问源文件：" + source);
+                throw new IOException("无法安全打开源文件（错误 " + err + "）：" + source);
+            }
+            try
+            {
+                ByHandle info;
+                if (!GetFileInformationByHandle(handle, out info))
+                    throw new IOException("无法核实源文件句柄属性：" + source);
+                if ((info.Attributes & (DirectoryAttribute | UnsafeAttributesMask | CloudPlaceholderMask)) != 0)
+                    throw new IOException("源文件包含重解析点、云占位符或非常规文件属性：" + source);
+
+                var stream = new FileStream(handle, FileAccess.Read, 4096, false);
+                try
+                {
+                    CopyObject.ReadStream(stream, source);
+                    return stream;
+                }
+                catch
+                {
+                    stream.Dispose();
+                    throw;
+                }
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
+        }
+
+        private static void CopySafePlainFile(string source, string target)
+        {
+            var folder = Path.GetDirectoryName(target);
+            EnsureSafeDirectory(folder, "目标目录");
+            var temp = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".tmp");
+            using (var input = OpenPlainReadStream(source))
+            {
+                input.Position = 0;
+                using (var output = new FileStream(temp, FileMode.CreateNew,
+                    System.Security.AccessControl.FileSystemRights.Modify,
+                    FileShare.None, 4096, FileOptions.None))
+                {
+                    try
+                    {
+                        input.CopyTo(output);
+                        output.Flush(true);
+                        CopyObject.PublishReceipt(output, temp, target);
+                    }
+                    catch
+                    {
+                        CopyObject.DiscardStagedReceipt(output, temp);
+                        throw;
+                    }
+                }
+            }
+        }
+
         private static void ImportReceipt(string source, string target)
         {
             var folder = Path.GetDirectoryName(target);
+            EnsureSafeDirectory(folder, "目标迁移记录目录");
             var temp = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".tmp");
-            using (var input = File.OpenRead(source))
+            using (var input = OpenPlainReadStream(source))
             {
-                CopyObject.ReadStream(input, source);
                 Guid id;
                 if (input.Length > 65536 || !Guid.TryParseExact(Path.GetFileNameWithoutExtension(target), "N", out id))
                     throw new IOException("迁移记录大小或文件名无效。");
@@ -230,37 +324,64 @@ namespace DiskDesk
         {
             try
             {
-                uint attrs = (uint)File.GetAttributes(path);
-                if ((attrs & (uint)FileAttributes.Directory) == 0) return false;
-                if ((attrs & (uint)UnsafeAttributes) != 0) return false;
+                uint attrs = GetFileAttributes(@"\\?\" + path);
+                if (attrs == InvalidFileAttributes) return false;
+                if ((attrs & DirectoryAttribute) == 0) return false;
+                if ((attrs & UnsafeAttributesMask) != 0) return false;
                 if ((attrs & CloudPlaceholderMask) != 0) return false;
                 return true;
             }
-            catch (IOException) { return false; }
-            catch (UnauthorizedAccessException) { return false; }
+            catch (ArgumentException) { return false; }
         }
 
         private static bool IsSafeRegularFile(string path)
         {
             try
             {
-                uint attrs = (uint)File.GetAttributes(path);
-                if ((attrs & (uint)FileAttributes.Directory) != 0) return false;
-                if ((attrs & (uint)UnsafeAttributes) != 0) return false;
+                uint attrs = GetFileAttributes(@"\\?\" + path);
+                if (attrs == InvalidFileAttributes) return false;
+                if ((attrs & DirectoryAttribute) != 0) return false;
+                if ((attrs & UnsafeAttributesMask) != 0) return false;
                 if ((attrs & CloudPlaceholderMask) != 0) return false;
                 return true;
             }
-            catch (IOException) { return false; }
-            catch (UnauthorizedAccessException) { return false; }
+            catch (ArgumentException) { return false; }
+        }
+
+        private static void EnsureNearestExistingAncestorSafe(string path, string label)
+        {
+            var cursor = NormalizeDirectoryPath(path);
+            while (!String.IsNullOrEmpty(cursor) && cursor.Length > 3)
+            {
+                if (Directory.Exists(cursor))
+                {
+                    EnsureSafeDirectory(cursor, label);
+                    return;
+                }
+                var parent = Path.GetDirectoryName(cursor);
+                if (String.IsNullOrEmpty(parent) || String.Equals(parent, cursor, StringComparison.OrdinalIgnoreCase))
+                    break;
+                cursor = parent.TrimEnd('\\');
+            }
         }
 
         private static void EnsureSafeDirectory(string path, string label)
         {
-            if (!Directory.Exists(path))
+            var cursor = NormalizeDirectoryPath(path);
+            if (!Directory.Exists(cursor))
                 throw new IOException(label + "不存在：" + path);
-            uint attrs = (uint)File.GetAttributes(path);
-            if ((attrs & (uint)UnsafeAttributes) != 0 || (attrs & CloudPlaceholderMask) != 0)
-                throw new IOException(label + "包含重解析点或云盘占位属性，出于安全已拒绝操作：" + path);
+            while (!String.IsNullOrEmpty(cursor) && cursor.Length > 3)
+            {
+                uint attrs = GetFileAttributes(@"\\?\" + cursor);
+                if (attrs == InvalidFileAttributes || (attrs & DirectoryAttribute) == 0)
+                    throw new IOException(label + "或其祖先目录无法访问或不是普通目录：" + cursor);
+                if ((attrs & UnsafeAttributesMask) != 0 || (attrs & CloudPlaceholderMask) != 0)
+                    throw new IOException(label + "或其祖先目录包含重解析点或云盘占位属性，出于安全已拒绝操作：" + cursor);
+                var parent = Path.GetDirectoryName(cursor);
+                if (String.IsNullOrEmpty(parent) || String.Equals(parent, cursor, StringComparison.OrdinalIgnoreCase))
+                    break;
+                cursor = parent.TrimEnd('\\');
+            }
         }
 
         private static string NormalizeDirectoryPath(string value)
@@ -268,5 +389,24 @@ namespace DiskDesk
             var full = Path.GetFullPath(value.Trim().Replace('/', '\\'));
             return full.Length > 3 ? full.TrimEnd('\\') : full;
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ByHandle
+        {
+            public uint Attributes;
+            public uint CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+            public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+
+        [DllImport("kernel32.dll", EntryPoint = "GetFileAttributesW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFileAttributes(string path);
+
+        [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security,
+            uint creation, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandle info);
     }
 }

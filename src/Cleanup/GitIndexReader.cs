@@ -385,6 +385,19 @@ namespace DiskDesk
                 if (b0 == 0x6C && b1 == 0x69 && b2 == 0x6E && b3 == 0x6B)
                     return GitIndexSnapshot.Unverifiable(normalizedRepo, "检测到 Git split-index，无法完整核实受版本控制文件，已禁止删除");
 
+                if (b0 >= 0x61 && b0 <= 0x7A)
+                {
+                    var sig = new String(new[]
+                    {
+                        b0 >= 0x20 && b0 <= 0x7E ? (char)b0 : '?',
+                        b1 >= 0x20 && b1 <= 0x7E ? (char)b1 : '?',
+                        b2 >= 0x20 && b2 <= 0x7E ? (char)b2 : '?',
+                        b3 >= 0x20 && b3 <= 0x7E ? (char)b3 : '?'
+                    });
+                    return GitIndexSnapshot.Unverifiable(normalizedRepo,
+                        "检测到强制性 Git 索引扩展（" + sig + "），无法完整核实受版本控制文件，已禁止删除");
+                }
+
                 uint extSize = ReadUInt32BigEndian(data, offset + 4);
                 long nextOffset = (long)offset + 8L + extSize;
                 if (nextOffset > entriesEnd)

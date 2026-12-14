@@ -383,7 +383,7 @@ namespace DiskDesk
                     artifactDryRun.MatchesSelection(scan) && artifactPlan.KeepRustRelease == artifactKeepRustRelease;
                 if (!hasValidPlan && (artifactPlan != null || artifactDryRun != null))
                     InvalidateArtifactPreview(preview);
-                bool hasActiveFiles = artifactPlan != null && (artifactPlan.LockedFileCount == 0 || artifactPlan.ActiveLockedFileCount > 0);
+                bool hasActiveFiles = artifactPlan != null && artifactPlan.HasAnyActionableItem;
                 var selectedItems = scan.Items.Where(item => item.Selected).ToList();
                 long selectedBytes = selectedItems.Sum(item => item.EffectiveBytes(artifactKeepRustRelease));
                 string exclusionNote = "";
@@ -961,7 +961,7 @@ namespace DiskDesk
                 Render();
                 return;
             }
-            if (plan.LockedFileCount > 0 && plan.ActiveLockedFileCount == 0)
+            if (!plan.HasAnyActionableItem)
             {
                 artifactStatusDanger = true;
                 artifactStatus = "所有已锁定文件均已取消勾选（已排除保留），未执行任何删除。";

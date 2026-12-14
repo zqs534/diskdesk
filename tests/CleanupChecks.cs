@@ -1584,12 +1584,90 @@ internal static class CleanupChecks
         Require(allExPlan.ActiveLockedFileCount == 0 && allExPlan.ActiveLockedBytes == 0,
             "Excluding all locked files must report 0 active files and bytes.");
         var allExOutcome = BuildArtifactCleaner.Execute(allExPlan, CancellationToken.None);
-        Require(allExOutcome.DeletedFiles == 0 && allExOutcome.DeletedItems == 0 && File.Exists(exKeep),
-            "Execute with all locked files excluded must delete zero files and preserve disk state.");
+        Require(allExOutcome.DeletedFiles == 0 && allExOutcome.DeletedItems == 0 &&
+            allExOutcome.SkippedItems == 1 && File.Exists(exKeep),
+            "Execute with all locked files excluded must skip the item, delete zero files, and preserve disk state.");
+
+        // 8. v1.3.5: mandatory lowercase Git index extension ('sdir') must fail-closed.
+        var sdirWs = Directory.CreateDirectory(Path.Combine(sandbox, "SdirWork")).FullName;
+        var sdirRepo = Directory.CreateDirectory(Path.Combine(sdirWs, "sdir-repo")).FullName;
+        var sdirGit = Directory.CreateDirectory(Path.Combine(sdirRepo, ".git")).FullName;
+        WriteGitIndexV2WithExtension(Path.Combine(sdirGit, "index"), new string[0], "sdir", new byte[4]);
+        File.WriteAllText(Path.Combine(sdirRepo, "package.json"), "{}");
+        var sdirDist = Directory.CreateDirectory(Path.Combine(sdirRepo, "dist")).FullName;
+        File.WriteAllBytes(Path.Combine(sdirDist, "out.js"), new byte[128]);
+        var sdirSnapshot = GitIndexReader.ReadForRepo(sdirRepo);
+        Require(sdirSnapshot.IsUnverifiable && sdirSnapshot.UnverifiableReason.Contains("sdir"),
+            "GitIndexReader must fail-closed on mandatory lowercase extension 'sdir'.");
+        var sdirScan = BuildArtifactCleaner.Scan(sdirWs, CancellationToken.None, null, env);
+        var sdirEntry = sdirScan.Items.Single(i => i.Path == sdirDist);
+        Require(!sdirEntry.CanDelete && sdirEntry.BlockReason.Contains("sdir"),
+            "BuildArtifactCleaner must block artifacts in repos using mandatory lowercase git index extension.");
+        bool sdirPrepBlocked = false;
+        try { BuildArtifactCleaner.Prepare(sdirScan, new[] { sdirEntry }); }
+        catch (IOException) { sdirPrepBlocked = true; }
+        Require(sdirPrepBlocked, "Prepare must reject artifact with mandatory lowercase git index extension.");
+
+        // 9. v1.3.5: partial .venv deletion due to locked file must preserve pyvenv.cfg so dir stays identifiable.
+        var venvWs = Directory.CreateDirectory(Path.Combine(sandbox, "VenvPartialWork")).FullName;
+        var venvProj = Directory.CreateDirectory(Path.Combine(venvWs, "py-proj")).FullName;
+        File.WriteAllText(Path.Combine(venvProj, "pyproject.toml"), "[project]\nname='demo'");
+        var venvDir = Directory.CreateDirectory(Path.Combine(venvProj, ".venv")).FullName;
+        var venvLib = Directory.CreateDirectory(Path.Combine(venvDir, "Lib")).FullName;
+        var venvCfg = Path.Combine(venvDir, "pyvenv.cfg");
+        var venvLocked = Path.Combine(venvLib, "locked.pyc");
+        var venvCleanable = Path.Combine(venvLib, "cleanable.pyc");
+        File.WriteAllText(venvCfg, "home = C:\\Python\n");
+        File.WriteAllBytes(venvLocked, new byte[512]);
+        File.WriteAllBytes(venvCleanable, new byte[1024]);
+        foreach (var f in new[] { venvCfg, venvLocked, venvCleanable })
+            File.SetLastWriteTimeUtc(f, oldUtc);
+
+        var venvScan = BuildArtifactCleaner.Scan(venvWs, CancellationToken.None, null, env);
+        var venvEntry = venvScan.Items.Single(i => i.Path == venvDir);
+        var venvPlan = BuildArtifactCleaner.Prepare(venvScan, new[] { venvEntry });
+        BuildArtifactDeleteOutcome venvOutcome;
+        using (var lockStream = new FileStream(venvLocked, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            venvOutcome = BuildArtifactCleaner.Execute(venvPlan, CancellationToken.None);
+        }
+        Require(!File.Exists(venvCleanable) && File.Exists(venvLocked) &&
+            File.Exists(venvCfg) && Directory.Exists(venvDir) &&
+            venvOutcome.DeletedFiles == 1 && venvOutcome.SkippedItems == 1,
+            "Partial .venv deletion with a locked file must delete unlocked files while preserving pyvenv.cfg.");
+
+        // 10. v1.3.5: selecting an all-excluded non-empty artifact together with an empty artifact must still delete the empty one.
+        var mixWs = Directory.CreateDirectory(Path.Combine(sandbox, "MixedExcludedEmptyWork")).FullName;
+        var mixNonEmptyProj = Directory.CreateDirectory(Path.Combine(mixWs, "non-empty-proj")).FullName;
+        File.WriteAllText(Path.Combine(mixNonEmptyProj, "package.json"), "{}");
+        var mixNonEmptyMods = Directory.CreateDirectory(Path.Combine(mixNonEmptyProj, "node_modules")).FullName;
+        var mixKeepJs = Path.Combine(mixNonEmptyMods, "keep.js");
+        File.WriteAllBytes(mixKeepJs, new byte[256]);
+        File.SetLastWriteTimeUtc(mixKeepJs, oldUtc);
+
+        var mixEmptyProj = Directory.CreateDirectory(Path.Combine(mixWs, "empty-proj")).FullName;
+        File.WriteAllText(Path.Combine(mixEmptyProj, "package.json"), "{}");
+        var mixEmptyMods = Directory.CreateDirectory(Path.Combine(mixEmptyProj, "node_modules")).FullName;
+
+        var mixScan = BuildArtifactCleaner.Scan(mixWs, CancellationToken.None, null, env);
+        var mixEntryFull = mixScan.Items.Single(i => i.Path == mixNonEmptyMods);
+        var mixEntryEmpty = mixScan.Items.Single(i => i.Path == mixEmptyMods);
+        var mixPlan = BuildArtifactCleaner.Prepare(mixScan, new[] { mixEntryFull, mixEntryEmpty });
+        int mixMatched;
+        var mixHits = mixPlan.SearchLockedFiles("keep.js", 50, out mixMatched);
+        Require(mixMatched == 1 && mixHits.Count == 1, "Mixed plan must contain keep.js.");
+        mixHits[0].Excluded = true;
+        Require(mixPlan.ActiveLockedFileCount == 0 && mixPlan.HasAnyActionableItem,
+            "Mixed plan with empty dir and all-excluded non-empty dir must remain actionable.");
+        var mixOutcome = BuildArtifactCleaner.Execute(mixPlan, CancellationToken.None);
+        Require(File.Exists(mixKeepJs) && Directory.Exists(mixNonEmptyMods) && !Directory.Exists(mixEmptyMods) &&
+            mixOutcome.DeletedFiles == 0 && mixOutcome.DeletedItems == 1 && mixOutcome.SkippedItems == 1,
+            "Execute must clean selected empty artifact dirs while skipping all-excluded non-empty dirs.");
 
         Console.WriteLine("PASS: v1.2.1 Git index guard, post-prepare locked file protection, Rust cross-compile release preservation, and CleanupEngine case-insensitivity.");
         Console.WriteLine("PASS: v1.3.2 generic-dir manual review, DryRun locked file preview, and Git split-index Fail-Closed guard.");
         Console.WriteLine("PASS: v1.3.3 searchable DryRun locked file exclusion and all-excluded no-op protection.");
+        Console.WriteLine("PASS: v1.3.5 mandatory Git extension 'sdir' guard, partial .venv pyvenv.cfg preservation, and mixed empty/excluded handling.");
     }
 
     private static void WriteGitIndexV2(string indexPath, params string[] trackedRelPaths)

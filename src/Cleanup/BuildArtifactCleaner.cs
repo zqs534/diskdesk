@@ -210,6 +210,20 @@ namespace DiskDesk
             get { return LockedFileCount - ActiveLockedFileCount; }
         }
 
+        public bool HasAnyActionableItem
+        {
+            get
+            {
+                for (int i = 0; i < LockedItems.Count; i++)
+                {
+                    var item = LockedItems[i];
+                    if (item.Files.Count == 0 || item.Files.Any(f => !f.Excluded))
+                        return true;
+                }
+                return false;
+            }
+        }
+
         internal BuildArtifactPlan(BuildArtifactScanResult scan, List<LockedArtifactItem> lockedItems, bool keepRustRelease)
         {
             Scan = scan;
@@ -847,13 +861,6 @@ namespace DiskDesk
 
             var outcome = new BuildArtifactDeleteOutcome { FreeBefore = ReadFreeSpace(plan.Scan.DriveRoot) };
 
-            if (plan.LockedFileCount > 0 && plan.ActiveLockedFileCount == 0)
-            {
-                AddDetail(outcome.Details, "所有已锁定文件均已被用户排除，未执行删除。");
-                outcome.FreeAfter = ReadFreeSpace(plan.Scan.DriveRoot);
-                return outcome;
-            }
-
             for (int i = 0; i < plan.LockedItems.Count; i++)
             {
                 try
@@ -862,6 +869,14 @@ namespace DiskDesk
                     guarded = DirectoryProtection.ReadVerified(plan.Scan.Protection);
                     var locked = plan.LockedItems[i];
                     var item = locked.Entry;
+                    if (locked.Files.Count > 0 && locked.Files.All(f => f.Excluded))
+                    {
+                        outcome.SkippedItems++;
+                        var remExcluded = TryMeasureRemainingSnapshot(item.Path, item.IsRustCargoTarget, guarded, plan.Scan.Env);
+                        if (remExcluded != null) outcome.RemainingItems[item.Path] = remExcluded;
+                        AddDetail(outcome.Details, "该产物内所有已锁定文件均已被用户排除，已跳过 · " + item.Path);
+                        continue;
+                    }
                     var gitCache = new Dictionary<string, GitIndexSnapshot>(StringComparer.OrdinalIgnoreCase);
                     var block = ValidateEntryStillSafe(item, guarded, plan.Scan.Env, gitCache);
                     if (block != null)
@@ -1598,6 +1613,7 @@ namespace DiskDesk
             var activeEnv = env ?? DuplicatePathEnvironment.FromSystem();
             bool hadSkipped = locked.SkippedAtPrepare > 0;
             int excludedFiles = 0;
+            var venvCfgPath = IsVirtualEnvName(locked.Entry.Name) ? Path.Combine(rootPath, "pyvenv.cfg") : null;
             var effectivePreservedAncestors = new HashSet<string>(locked.PreservedAncestors, StringComparer.OrdinalIgnoreCase);
             outcome.SkippedFiles += locked.SkippedAtPrepare;
             for (int i = 0; i < locked.PrepareNotes.Count; i++)
@@ -1613,6 +1629,14 @@ namespace DiskDesk
                     excludedFiles++;
                     AddPreservedAncestors(effectivePreservedAncestors, rootPath, Path.GetDirectoryName(lockedFile.Path));
                     AddDetail(outcome.Details, "已按用户排除保留文件 · " + lockedFile.Path);
+                    continue;
+                }
+                if (venvCfgPath != null && EqualsIgnoreCase(lockedFile.Path, venvCfgPath) && (hadSkipped || excludedFiles > 0))
+                {
+                    hadSkipped = true;
+                    AddPreservedAncestors(effectivePreservedAncestors, rootPath, Path.GetDirectoryName(lockedFile.Path));
+                    outcome.SkippedFiles++;
+                    AddDetail(outcome.Details, "虚拟环境存在跳过或排除文件，已保留 pyvenv.cfg 标识 · " + lockedFile.Path);
                     continue;
                 }
                 long deletedBytes;

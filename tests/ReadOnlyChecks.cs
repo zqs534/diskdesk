@@ -1274,6 +1274,70 @@ internal static class ReadOnlyChecks
             !File.Exists(Path.Combine(partialDst, "snapshots", "locked.json")),
             "PortableDataImporter must surface locked files in FailedItems while completing all readable items.");
 
+        // v1.3.5: case-insensitive marker matching + conflicted receipt companion marker counted as conflict (not SkippedUnsafe) + ancestor junction check.
+        var caseSrcRoot = Directory.CreateDirectory(Path.Combine(sandbox, "CasePortable")).FullName;
+        var caseSrcData = Directory.CreateDirectory(Path.Combine(caseSrcRoot, "data")).FullName;
+        var caseSrcWin32 = Directory.CreateDirectory(Path.Combine(caseSrcData, "win32-migrations")).FullName;
+        var caseDstData = Directory.CreateDirectory(Path.Combine(sandbox, "CaseInstalled")).FullName;
+        var caseDstWin32 = Directory.CreateDirectory(Path.Combine(caseDstData, "win32-migrations")).FullName;
+
+        var localApps = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var hexKey = new string('A', 48);
+        Func<Guid, string, string, string> buildWin32ReceiptJson = (id, srcName, dstName) =>
+            "{" +
+            "\"Id\":\"" + id.ToString("D") + "\"," +
+            "\"AppKey\":\"CurrentUser|TestApp\"," +
+            "\"Fingerprint\":\"fp\"," +
+            "\"Version\":\"1.0\"," +
+            "\"Publisher\":\"Test\"," +
+            "\"Name\":\"" + srcName + "\"," +
+            "\"Source\":\"" + Path.Combine(localApps, srcName).Replace("\\", "\\\\") + "\"," +
+            "\"Destination\":\"" + Path.Combine(sandbox, dstName).Replace("\\", "\\\\") + "\"," +
+            "\"SourceKey\":\"" + hexKey + "\"," +
+            "\"DestinationKey\":\"" + hexKey + "\"," +
+            "\"LinkKey\":\"" + hexKey + "\"," +
+            "\"CleanupStarted\":false," +
+            "\"Status\":\"Done\"," +
+            "\"CanRollback\":true," +
+            "\"CanClean\":false" +
+            "}";
+
+        var guidA = Guid.NewGuid();
+        var guidB = Guid.NewGuid();
+        File.WriteAllText(Path.Combine(caseSrcWin32, guidA.ToString("N") + ".json"),
+            buildWin32ReceiptJson(guidA, "DiskDeskCaseImportA", "ImportDstA"));
+        File.WriteAllText(Path.Combine(caseSrcWin32, guidA.ToString("N") + ".JSON.cleaned"), "cleaned");
+
+        var receiptBJson = buildWin32ReceiptJson(guidB, "DiskDeskCaseImportB", "ImportDstB");
+        File.WriteAllText(Path.Combine(caseSrcWin32, guidB.ToString("N") + ".json"), receiptBJson);
+        File.WriteAllText(Path.Combine(caseSrcWin32, guidB.ToString("N") + ".json.cleaned"), "cleaned");
+        File.WriteAllText(Path.Combine(caseDstWin32, guidB.ToString("N") + ".json"), receiptBJson);
+
+        var caseResult = PortableDataImporter.Import(caseSrcRoot, caseDstData);
+        Require(caseResult.CopiedFiles == 2 && caseResult.SkippedConflicts == 2 && caseResult.SkippedUnsafe == 0 &&
+            caseResult.FailedItems.Count == 0 &&
+            File.Exists(Path.Combine(caseDstWin32, guidA.ToString("N") + ".json")) &&
+            File.Exists(Path.Combine(caseDstWin32, guidA.ToString("N") + ".JSON.cleaned")) &&
+            caseResult.ConflictItems.Any(x => String.Equals(x, @"win32-migrations\" + guidB.ToString("N") + ".json", StringComparison.OrdinalIgnoreCase)) &&
+            caseResult.ConflictItems.Any(x => String.Equals(x, @"win32-migrations\" + guidB.ToString("N") + ".json.cleaned", StringComparison.OrdinalIgnoreCase)),
+            "PortableDataImporter must accept case-mismatched companion markers and classify conflicted receipt markers as SkippedConflicts instead of SkippedUnsafe.");
+
+        var ancestorReal = Directory.CreateDirectory(Path.Combine(sandbox, "AncestorReal")).FullName;
+        Directory.CreateDirectory(Path.Combine(ancestorReal, "snapshots"));
+        var ancestorLink = Path.Combine(sandbox, "AncestorJunction");
+        MigrationJunction.Create(ancestorLink, ancestorReal);
+        try
+        {
+            bool ancestorBlocked = false;
+            try { PortableDataImporter.Import(Path.Combine(ancestorLink, "snapshots"), installedData); }
+            catch (IOException) { ancestorBlocked = true; }
+            Require(ancestorBlocked, "PortableDataImporter must reject source paths traversing an ancestor reparse point.");
+        }
+        finally
+        {
+            if (Directory.Exists(ancestorLink)) Directory.Delete(ancestorLink);
+        }
+
         Console.WriteLine("PASS: safe portable data importer preserves conflicts, reports partial failures, skips unsafe items, and blocks reparse/self sources.");
     }
 }
