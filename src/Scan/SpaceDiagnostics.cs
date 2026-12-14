@@ -1,8 +1,12 @@
+using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Management;
 using System.Runtime.InteropServices;
+using System.Security;
 using System.Threading;
 
 namespace DiskDesk
@@ -209,9 +213,9 @@ namespace DiskDesk
                     "Windows 休眠与快速启动使用的系统保留文件。如不需要休眠功能，可在管理员终端执行下方命令关闭休眠以释放空间（关闭后将无法使用休眠）。",
                     "powercfg /h off", report, seen, token, progress);
             }
-            InspectSystemFile(root, Path.Combine(root, "pagefile.sys"), "Windows 页面文件 (pagefile.sys)",
+            InspectPageFile(root, systemRoot, Path.Combine(root, "pagefile.sys"), "Windows 页面文件 (pagefile.sys)",
                 "Windows 虚拟内存分页文件，由系统内核独占使用，请勿手动删除。如需调整大小或迁移到其他磁盘，请在「系统属性 → 高级 → 性能设置 → 虚拟内存」中修改并重启生效。",
-                null, report, seen, token, progress);
+                report, seen, token, progress);
         }
 
         private static void CheckVirtualDisks(string root, SpaceDiagnosticPaths paths, SpaceDiagnosticsReport report,
@@ -418,6 +422,202 @@ namespace DiskDesk
                 SpaceHogCategory.ChatData, "聊天数据", "BadgeNeutral",
                 "企业微信本地聊天与工作文件目录，请勿直接删除。建议在企业微信「设置 → 文档/文件管理」中更改文件存储位置。",
                 null, report, seen, token, progress);
+        }
+
+        private static void InspectPageFile(string root, string systemRoot, string filePath, string name, string advice,
+            SpaceDiagnosticsReport report, HashSet<string> seen, CancellationToken token, Action<string> progress)
+        {
+            token.ThrowIfCancellationRequested();
+            var normalized = SafeTargetPath(root, filePath);
+            if (normalized == null || !seen.Add(normalized)) return;
+            var parent = Path.GetDirectoryName(normalized);
+            var stats = new TraversalStats();
+            if (String.IsNullOrEmpty(parent) || !ReachableDirectory(parent, stats, true))
+            {
+                Accumulate(report, stats);
+                return;
+            }
+            Report(progress, name);
+
+            bool unsafeLinkOrCloud = false;
+            int findError = 0;
+            FindData entry;
+            var handle = FindFirstFileEx(NativePath(normalized), 1, out entry, 0, IntPtr.Zero, 0);
+            if (handle == InvalidHandle)
+            {
+                findError = Marshal.GetLastWin32Error();
+            }
+            else
+            {
+                try
+                {
+                    if (entry.IsUnsafeLinkOrCloud)
+                    {
+                        unsafeLinkOrCloud = true;
+                        stats.Links++;
+                    }
+                    else if (!entry.IsDirectory && entry.Length > 0)
+                    {
+                        report.Items.Add(new SpaceHogItem
+                        {
+                            Name = name,
+                            Path = normalized,
+                            Bytes = entry.Length,
+                            FileCount = 1,
+                            IsDirectory = false,
+                            Category = SpaceHogCategory.SystemFile,
+                            CategoryLabel = "系统文件",
+                            BadgeTheme = "BadgeWarning",
+                            Advice = advice,
+                            SuggestedCommand = null
+                        });
+                        return;
+                    }
+                }
+                finally { FindClose(handle); }
+            }
+
+            if (unsafeLinkOrCloud)
+            {
+                Accumulate(report, stats);
+                return;
+            }
+
+            long fallbackBytes;
+            bool configured;
+            if (TryReadPageFileFallback(normalized, systemRoot, token, out fallbackBytes, out configured))
+            {
+                string finalAdvice = fallbackBytes > 0
+                    ? advice
+                    : advice + "（pagefile.sys 当前由系统内核占用且未能直接读取文件头大小，已从系统配置补全条目。）";
+                report.Items.Add(new SpaceHogItem
+                {
+                    Name = name,
+                    Path = normalized,
+                    Bytes = fallbackBytes,
+                    FileCount = 1,
+                    IsDirectory = false,
+                    Category = SpaceHogCategory.SystemFile,
+                    CategoryLabel = "系统文件",
+                    BadgeTheme = "BadgeWarning",
+                    Advice = finalAdvice,
+                    SuggestedCommand = null
+                });
+                return;
+            }
+
+            if (findError != 0 && findError != 2 && findError != 3) stats.Errors++;
+            Accumulate(report, stats);
+        }
+
+        private static bool TryReadPageFileFallback(string normalizedPageFile, string systemRoot,
+            CancellationToken token, out long bytes, out bool configured)
+        {
+            bytes = 0;
+            configured = false;
+            bool found = false;
+            try
+            {
+                var scope = new ManagementScope(@"\\.\root\cimv2");
+                using (var searcher = new ManagementObjectSearcher(scope,
+                    new ObjectQuery("SELECT Name,AllocatedBaseSize,CurrentUsage FROM Win32_PageFileUsage")))
+                using (var rows = searcher.Get())
+                {
+                    foreach (ManagementBaseObject row in rows)
+                    using (row)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        var rowPath = Convert.ToString(row["Name"] ?? "").Trim();
+                        if (!String.Equals(rowPath, normalizedPageFile, StringComparison.OrdinalIgnoreCase)) continue;
+                        found = true;
+                        configured = true;
+                        long allocatedMb = SafeWmiLong(row["AllocatedBaseSize"]);
+                        long currentMb = SafeWmiLong(row["CurrentUsage"]);
+                        long mb = allocatedMb > 0 ? allocatedMb : currentMb;
+                        if (mb > 0) bytes = mb * 1024L * 1024L;
+                    }
+                }
+            }
+            catch (ManagementException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (COMException) { }
+
+            try
+            {
+                var scope = new ManagementScope(@"\\.\root\cimv2");
+                using (var searcher = new ManagementObjectSearcher(scope,
+                    new ObjectQuery("SELECT Name,InitialSize FROM Win32_PageFileSetting")))
+                using (var rows = searcher.Get())
+                {
+                    foreach (ManagementBaseObject row in rows)
+                    using (row)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        var rowPath = Convert.ToString(row["Name"] ?? "").Trim();
+                        if (!String.Equals(rowPath, normalizedPageFile, StringComparison.OrdinalIgnoreCase)) continue;
+                        found = true;
+                        configured = true;
+                        if (bytes <= 0)
+                        {
+                            long initialMb = SafeWmiLong(row["InitialSize"]);
+                            if (initialMb > 0) bytes = initialMb * 1024L * 1024L;
+                        }
+                    }
+                }
+            }
+            catch (ManagementException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (COMException) { }
+
+            if (!found || bytes <= 0)
+            {
+                try
+                {
+                    using (var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                    using (var key = hklm.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", false))
+                    {
+                        var values = key == null ? null : key.GetValue("PagingFiles") as string[];
+                        if (values != null)
+                        {
+                            bool isSystemPageFile = !String.IsNullOrEmpty(systemRoot) &&
+                                String.Equals(normalizedPageFile, Path.Combine(systemRoot, "pagefile.sys"), StringComparison.OrdinalIgnoreCase);
+                            for (int i = 0; i < values.Length; i++)
+                            {
+                                var line = values[i];
+                                if (String.IsNullOrWhiteSpace(line)) continue;
+                                var parts = line.Trim().Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                                if (parts.Length == 0) continue;
+                                var entryPath = parts[0];
+                                bool matches = String.Equals(entryPath, normalizedPageFile, StringComparison.OrdinalIgnoreCase) ||
+                                    (isSystemPageFile && String.Equals(entryPath, @"?:\pagefile.sys", StringComparison.OrdinalIgnoreCase));
+                                if (!matches) continue;
+                                found = true;
+                                configured = true;
+                                long minMb;
+                                if (bytes <= 0 && parts.Length >= 2 &&
+                                    Int64.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out minMb) &&
+                                    minMb > 0)
+                                {
+                                    bytes = minMb * 1024L * 1024L;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch (SecurityException) { }
+                catch (UnauthorizedAccessException) { }
+                catch (IOException) { }
+            }
+            return found;
+        }
+
+        private static long SafeWmiLong(object value)
+        {
+            if (value == null) return 0;
+            try { return Convert.ToInt64(value, CultureInfo.InvariantCulture); }
+            catch (FormatException) { return 0; }
+            catch (OverflowException) { return 0; }
+            catch (InvalidCastException) { return 0; }
         }
 
         private static void InspectSystemFile(string root, string filePath, string name, string advice, string command,

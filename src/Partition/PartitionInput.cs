@@ -7,7 +7,7 @@ namespace DiskDesk
     {
         private static readonly Regex DiskId = new Regex(@"\A[A-Za-z0-9._+&()#{}:\\? \-]{1,256}\z", RegexOptions.CultureInvariant);
         private static readonly Regex DevicePath = new Regex(@"\A\\\\[?.]\\[A-Za-z0-9._+&()#{}:\\ \-]{1,511}\z", RegexOptions.CultureInvariant);
-        private static readonly Regex VolumeLabel = new Regex(@"\A[A-Za-z0-9_][A-Za-z0-9 ._\-]{0,31}\z", RegexOptions.CultureInvariant);
+        private static readonly Regex VolumeLabel = new Regex(@"\A[\p{L}\p{Nd}_][\p{L}\p{Nd} ._\-]{0,31}\z", RegexOptions.CultureInvariant);
 
         public static void Disk(int number, string id, string path)
         {

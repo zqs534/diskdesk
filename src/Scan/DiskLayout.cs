@@ -1,9 +1,11 @@
+using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Management;
 using System.Runtime.InteropServices;
+using System.Security;
 using System.Threading;
 
 namespace DiskDesk
@@ -267,18 +269,73 @@ namespace DiskDesk
             catch (ManagementException) { }
             catch (UnauthorizedAccessException) { }
             catch (COMException) { }
-            if (paging.Active == true) return paging;
             try
             {
                 bool configured = false;
-                ReadRows(scope, "SELECT Name FROM Win32_PageFileSetting", token,
-                    row => configured |= PageFileOnVolume(Convert.ToString(row["Name"]), paths));
+                long initialBytes = 0;
+                bool anyInitial = false;
+                ReadRows(scope, "SELECT Name,InitialSize FROM Win32_PageFileSetting", token, row =>
+                {
+                    if (!PageFileOnVolume(Convert.ToString(row["Name"]), paths)) return;
+                    configured = true;
+                    var initialMb = Long(row, "InitialSize");
+                    if (initialMb > 0)
+                    {
+                        initialBytes += initialMb * 1024L * 1024;
+                        anyInitial = true;
+                    }
+                });
                 paging.Configured = configured;
+                if (paging.Active == true && (!paging.Allocated.HasValue || paging.Allocated.Value <= 0) && anyInitial)
+                    paging.Allocated = initialBytes;
             }
             catch (ManagementException) { }
             catch (UnauthorizedAccessException) { }
             catch (COMException) { }
+            if (!paging.Configured.HasValue)
+                paging.Configured = TryReadConfiguredPagingFromRegistry(paths);
             return paging;
+        }
+
+        private static bool? TryReadConfiguredPagingFromRegistry(string[] paths)
+        {
+            try
+            {
+                using (var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                using (var key = hklm.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", false))
+                {
+                    if (key == null) return null;
+                    return ParseConfiguredPagingFromRegistryValues(key.GetValue("PagingFiles") as string[], paths);
+                }
+            }
+            catch (SecurityException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+            catch (System.IO.IOException) { return null; }
+        }
+
+        internal static bool? ParseConfiguredPagingFromRegistryValues(string[] values, string[] paths)
+        {
+            if (values == null || paths == null || paths.Length == 0) return null;
+            bool sawAutoManaged = false;
+            bool sawExplicitPath = false;
+            for (int i = 0; i < values.Length; i++)
+            {
+                var line = values[i];
+                if (String.IsNullOrWhiteSpace(line)) continue;
+                var parts = line.Trim().Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length == 0) continue;
+                var entryPath = parts[0];
+                if (entryPath.StartsWith("?:", StringComparison.Ordinal))
+                {
+                    sawAutoManaged = true;
+                    continue;
+                }
+                sawExplicitPath = true;
+                if (PageFileOnVolume(entryPath, paths))
+                    return true;
+            }
+            if (sawAutoManaged) return null;
+            return sawExplicitPath ? (bool?)false : null;
         }
 
         public static List<LayoutSegment> Segments(LayoutDisk disk)

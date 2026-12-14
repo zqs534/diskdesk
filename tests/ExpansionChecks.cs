@@ -783,6 +783,10 @@ function Set-Partition {
         Expect<InvalidOperationException>(() => PartitionInput.Partition(2, change.PartitionId, "FA:"), "Reject malformed source letters.");
         Expect<InvalidOperationException>(() => PartitionInput.Range(Int64.MaxValue, 1), "Reject overflowing end offsets.");
         Expect<InvalidOperationException>(() => PartitionInput.Label("Data;bad"), "Reject script punctuation in volume labels.");
+        PartitionInput.Label("数据盘");
+        PartitionInput.Label("工作资料_2026");
+        Expect<InvalidOperationException>(() => PartitionInput.Label(new string('数', 33)), "Reject volume labels longer than 32 characters.");
+        Expect<InvalidOperationException>(() => PartitionInput.Label("数据$bad"), "Reject shell metacharacters with Chinese labels.");
         var value = "literal ' ; $()";
         var echoed = WindowsPowerShell.Run("[Console]::Write($env:DISKDESK_TEST)", 10000,
             new System.Collections.Generic.Dictionary<string, string> { { "DISKDESK_TEST", value } });

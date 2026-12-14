@@ -37,7 +37,7 @@ namespace DiskDesk
             Register(map, VirtualDisks, ".vhdx", ".vhd", ".vmdk", ".vdi", ".qcow2");
             Register(map, InstallersAndApps, ".exe", ".msi", ".msix", ".appx", ".cab", ".msp");
             Register(map, LogsAndTemp, ".log", ".dmp", ".bak", ".tmp", ".old", ".etl");
-            Register(map, DatabasesAndModels, ".db", ".sqlite", ".mdf", ".ldf", ".gguf", ".safetensors", ".pt", ".bin", ".onnx");
+            Register(map, DatabasesAndModels, ".db", ".sqlite", ".mdf", ".ldf", ".gguf", ".safetensors", ".pt", ".onnx");
             return map;
         }
 

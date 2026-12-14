@@ -35,8 +35,30 @@ namespace DiskDesk
         public long? MediaErrors { get; set; }
         public bool HasReliabilityCounter { get; set; }
         public string DegradedReason { get; set; }
-        internal string TelemetryWarning { get; set; }
+        internal readonly List<string> TelemetryWarnings = new List<string>();
+        internal string TelemetryWarning
+        {
+            get { return TelemetryWarnings.Count == 0 ? null : String.Join("；", TelemetryWarnings.ToArray()); }
+            set
+            {
+                TelemetryWarnings.Clear();
+                AddTelemetryWarning(value);
+            }
+        }
         public string DataSourceNote { get; set; }
+
+        internal void AddTelemetryWarning(string message)
+        {
+            if (String.IsNullOrWhiteSpace(message)) return;
+            var cleaned = message.Trim().TrimEnd('。', '；', ';');
+            if (cleaned.Length == 0) return;
+            for (int i = 0; i < TelemetryWarnings.Count; i++)
+            {
+                if (String.Equals(TelemetryWarnings[i], cleaned, StringComparison.Ordinal))
+                    return;
+            }
+            TelemetryWarnings.Add(cleaned);
+        }
 
         public DiskHealthLevel Level { get; set; }
         public readonly List<string> RiskReasons = new List<string>();
@@ -571,16 +593,9 @@ namespace DiskDesk
             if (info.HasSeriousOperationalError)
                 criticalReasons.Add("磁盘运行状态报告严重硬件/IO 错误");
 
-            if (criticalReasons.Count > 0)
-            {
-                info.Level = DiskHealthLevel.Critical;
-                info.RiskReasons.AddRange(criticalReasons);
-                info.Advice = "检测到严重硬件健康预警！请立即停止大流量写入并尽快将重要数据完整备份到其他安全存储介质。";
-                return;
-            }
-
             var warningReasons = new List<string>();
-            if (!String.IsNullOrEmpty(info.TelemetryWarning)) warningReasons.Add(info.TelemetryWarning);
+            for (int i = 0; i < info.TelemetryWarnings.Count; i++)
+                warningReasons.Add(info.TelemetryWarnings[i]);
             if (info.PhysicalHealthStatus == 1)
                 warningReasons.Add("Windows 存储子系统报告磁盘状态警告（Warning）");
             if (info.WearPercent.HasValue && info.WearPercent.Value >= 90)
@@ -593,6 +608,15 @@ namespace DiskDesk
                 warningReasons.Add("检测到未修正/累计写入错误（" + info.WriteErrorsTotal.Value.ToString("N0", CultureInfo.InvariantCulture) + "）");
             if (info.MediaErrors.HasValue && info.MediaErrors.Value > 0)
                 warningReasons.Add("检测到介质与数据完整性错误（" + info.MediaErrors.Value.ToString("N0", CultureInfo.InvariantCulture) + "），建议备份数据并持续观察");
+
+            if (criticalReasons.Count > 0)
+            {
+                info.Level = DiskHealthLevel.Critical;
+                info.RiskReasons.AddRange(criticalReasons);
+                info.RiskReasons.AddRange(warningReasons);
+                info.Advice = "检测到严重硬件健康预警！请立即停止大流量写入并尽快将重要数据完整备份到其他安全存储介质。";
+                return;
+            }
 
             if (warningReasons.Count > 0)
             {

@@ -77,22 +77,22 @@ namespace DiskDesk
             if (!hasActiveIndicator) return false;
 
             // A missing sensor must not discard independent failure signals.
+            var telemetryWarnings = new List<string>();
             bool lowSpare = spareValid && availableSpare < availableSpareThreshold;
             if (!temperatureValid || !spareValid)
             {
-                disk.TelemetryWarning = "NVMe 温度或备用空间数据无效，请复核硬盘健康状态。";
+                telemetryWarnings.Add("NVMe 温度或备用空间数据无效，请复核硬盘健康状态");
                 if (criticalWarning == 0 && nvmeWear < 90 && !lowSpare &&
                     !AnyNonZero(data, start + 160, 16)) return false;
             }
-            else disk.TelemetryWarning = null;
             if (lowSpare)
-                disk.TelemetryWarning = "NVMe 可用备用空间 " + availableSpare + "% 低于阈值 " + availableSpareThreshold + "%。";
+                telemetryWarnings.Add("NVMe 可用备用空间 " + availableSpare + "% 低于阈值 " + availableSpareThreshold + "%");
             int celsius = kelvin - 273;
             // Power On Hours is an unsigned 128-bit counter. Never truncate or wrap it.
             ulong hoursLow = BitConverter.ToUInt64(data, start + 128);
             ulong hoursHigh = BitConverter.ToUInt64(data, start + 136);
             long? nvmeHours = hoursHigh == 0 && hoursLow <= (ulong)Int64.MaxValue ? ValidHours((long)hoursLow) : null;
-            if (!nvmeHours.HasValue) disk.TelemetryWarning += "NVMe 通电时间异常，已忽略。";
+            if (!nvmeHours.HasValue) telemetryWarnings.Add("NVMe 通电时间异常，已忽略");
 
             // Media and Data Integrity Errors is an unsigned 128-bit counter at bytes 160..175.
             ulong mediaLow = BitConverter.ToUInt64(data, start + 160);
@@ -107,7 +107,7 @@ namespace DiskDesk
             var conflicts = new List<string>();
             bool crossesLimit = wmiWear.HasValue && (wmiWear.Value >= 90) != (nvmeWear >= 90);
             if (crossesLimit && wmiWear.Value >= 90)
-                disk.TelemetryWarning += "WMI 磨损度已达 " + wmiWear.Value + "%，与 NVMe 警戒状态不一致。";
+                telemetryWarnings.Add("WMI 磨损度已达 " + wmiWear.Value + "%，与 NVMe 警戒状态不一致");
             if (wmiWear.HasValue && (crossesLimit || (wmiWear.Value == 0 && nvmeWear >= 10) || Math.Abs(nvmeWear - wmiWear.Value) >= 20))
             {
                 conflicts.Add("磨损度 WMI " + wmiWear.Value.ToString(CultureInfo.InvariantCulture) +
@@ -123,7 +123,7 @@ namespace DiskDesk
             }
             bool temperatureCrossing = temperatureValid && wmiTemp.HasValue && (celsius >= 65) != (wmiTemp.Value >= 65);
             if (temperatureCrossing && wmiTemp.Value >= 65)
-                disk.TelemetryWarning += "WMI 温度达到 " + wmiTemp.Value + "°C，与 NVMe 高温警戒状态不一致。";
+                telemetryWarnings.Add("WMI 温度达到 " + wmiTemp.Value + "°C，与 NVMe 高温警戒状态不一致");
             if (temperatureValid && wmiTemp.HasValue && (temperatureCrossing || Math.Abs((long)celsius - wmiTemp.Value) >= 15))
             {
                 conflicts.Add("温度 WMI " + wmiTemp.Value.ToString(CultureInfo.InvariantCulture) +
@@ -136,6 +136,9 @@ namespace DiskDesk
             disk.WearPercent = nvmeWear;
             disk.MediaErrors = nvmeMediaErrors;
             disk.NvmeWarning = criticalWarning;
+            disk.TelemetryWarnings.Clear();
+            for (int i = 0; i < telemetryWarnings.Count; i++)
+                disk.AddTelemetryWarning(telemetryWarnings[i]);
             disk.HasReliabilityCounter = DiskHealthMonitor.HasValidReliabilityMetric(disk);
             if (conflicts.Count > 0)
             {

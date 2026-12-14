@@ -841,6 +841,8 @@ internal static class ReadOnlyChecks
         Require(LargeFileClassifier.Classify(@"D:\Models\qwen.GGUF") == LargeFileClassifier.DatabasesAndModels, ".GGUF must classify as database/model.");
         Require(LargeFileClassifier.Classify(@"D:\Models\weights.SafeTensors") == LargeFileClassifier.DatabasesAndModels, ".SafeTensors must classify as database/model.");
         Require(LargeFileClassifier.Classify(@"D:\Models\model.onnx") == LargeFileClassifier.DatabasesAndModels, ".onnx must classify as database/model.");
+        Require(LargeFileClassifier.Classify(@"D:\Firmware\bios.bin") == LargeFileClassifier.Other, "Generic .bin must fall back to Other instead of database/model.");
+        Require(LargeFileClassifier.Classify(@"D:\Video\stream.ts") == LargeFileClassifier.VideoAndMedia, ".ts must stay classified as video/media.");
         Require(LargeFileClassifier.Classify(@"C:\folder.mp4\README") == LargeFileClassifier.Other, "File without extension under dotted folder must fall back to Other.");
         Require(LargeFileClassifier.Classify(@"C:\temp\trailingdot.") == LargeFileClassifier.Other, "Trailing dot filename must fall back to Other.");
         Require(LargeFileClassifier.Classify(@"C:\temp\unknown.xyz") == LargeFileClassifier.Other, "Unknown extension must fall back to Other.");
@@ -1016,6 +1018,61 @@ internal static class ReadOnlyChecks
         Buffer.BlockCopy(BitConverter.GetBytes(1250L), 0, tempPage, 176, 8);
         Require(NvmeHealth.Parse(tempPage, 560, validHours) && validHours.DataSourceNote.Contains("通电"), "20 percent boundary.");
         Console.WriteLine("PASS: 14 invalid hours and decimal comparison.");
+
+        // Multiple simultaneous SMART/NVMe alerts must accumulate cleanly with explicit separators and without overwriting or hiding warnings.
+        var multiAlertPage = (byte[])conflictPage.Clone();
+        multiAlertPage[49] = 0; multiAlertPage[50] = 0; // invalid temperature
+        multiAlertPage[51] = 3; // available spare 3%
+        multiAlertPage[52] = 10; // threshold 10%
+        multiAlertPage[53] = 85; // nvme wear 85%
+        Buffer.BlockCopy(BitConverter.GetBytes(100000000000000000L), 0, multiAlertPage, 176, 8); // overflowing hours
+        Buffer.BlockCopy(BitConverter.GetBytes(4UL), 0, multiAlertPage, 48 + 160, 8); // media errors 4
+        var multiAlertDisk = new DiskHealthInfo
+        {
+            DeviceId = "12", FriendlyName = "Multi-Alert NVMe", BusType = "NVMe", MediaType = "SSD",
+            WearPercent = 95, TemperatureCelsius = 70
+        };
+        Require(NvmeHealth.Parse(multiAlertPage, 560, multiAlertDisk) &&
+            multiAlertDisk.TelemetryWarnings.Count == 4 &&
+            multiAlertDisk.TelemetryWarning.Contains("NVMe 温度或备用空间数据无效") &&
+            multiAlertDisk.TelemetryWarning.Contains("NVMe 可用备用空间 3% 低于阈值 10%") &&
+            multiAlertDisk.TelemetryWarning.Contains("NVMe 通电时间异常，已忽略") &&
+            multiAlertDisk.TelemetryWarning.Contains("WMI 磨损度已达 95%") &&
+            multiAlertDisk.TelemetryWarning.Contains("；") &&
+            !multiAlertDisk.TelemetryWarning.Contains("。NVMe"),
+            "Simultaneous NVMe/WMI telemetry warnings must all be preserved with clear separators.");
+        // Now also trigger WMI wear cross-limit (>= 90% vs 85%) using valid temperature + low spare + bad hours.
+        multiAlertPage[49] = 52; multiAlertPage[50] = 1; // 35C valid
+        var multiCrossDisk = new DiskHealthInfo
+        {
+            DeviceId = "13", FriendlyName = "Multi-Cross NVMe", BusType = "NVMe", MediaType = "SSD",
+            WearPercent = 95, TemperatureCelsius = 70
+        };
+        Require(NvmeHealth.Parse(multiAlertPage, 560, multiCrossDisk) &&
+            multiCrossDisk.TelemetryWarnings.Count == 4 &&
+            multiCrossDisk.TelemetryWarning.Contains("WMI 磨损度已达 95%") &&
+            multiCrossDisk.TelemetryWarning.Contains("WMI 温度达到 70°C") &&
+            multiCrossDisk.TelemetryWarning.Contains("NVMe 可用备用空间 3% 低于阈值 10%") &&
+            multiCrossDisk.TelemetryWarning.Contains("NVMe 通电时间异常，已忽略"),
+            "All four concurrent NVMe/WMI threshold and telemetry warnings must accumulate without overwrite or string gluing.");
+        DiskHealthMonitor.Evaluate(multiCrossDisk);
+        Require(multiCrossDisk.Level == DiskHealthLevel.Warning &&
+            multiCrossDisk.RiskReasons.Count == 5 &&
+            multiCrossDisk.RiskReasons.Any(r => r.Contains("介质与数据完整性错误") && r.Contains("4")),
+            "Evaluate must expose every concurrent warning reason individually.");
+        multiCrossDisk.NvmeWarning = 4;
+        DiskHealthMonitor.Evaluate(multiCrossDisk);
+        Require(multiCrossDisk.Level == DiskHealthLevel.Critical &&
+            multiCrossDisk.RiskReasons.Any(r => r.Contains("NVMe 关键警告标志 0x04")) &&
+            multiCrossDisk.RiskReasons.Any(r => r.Contains("NVMe 可用备用空间 3%")) &&
+            multiCrossDisk.RiskReasons.Any(r => r.Contains("介质与数据完整性错误")),
+            "Critical SMART alert must preserve concurrent warning reasons alongside critical failures.");
+
+        // Registry PagingFiles fallback parser check.
+        Require(DiskLayout.ParseConfiguredPagingFromRegistryValues(new[] { @"C:\pagefile.sys 4096 8192" }, new[] { @"C:\" }) == true &&
+            DiskLayout.ParseConfiguredPagingFromRegistryValues(new[] { @"C:\pagefile.sys 4096 8192" }, new[] { @"D:\" }) == false &&
+            DiskLayout.ParseConfiguredPagingFromRegistryValues(new[] { @"?:\pagefile.sys" }, new[] { @"C:\" }) == null,
+            "Registry PagingFiles parser must match explicit volumes and treat auto-managed ?: as unknown.");
         var mediaPage = new byte[560];
         mediaPage[0] = mediaPage[4] = 48;
         mediaPage[8] = 3;
