@@ -600,6 +600,14 @@ namespace DiskDesk
                 (!hasCurrent || String.Equals(current, plan.ExpectedEnvValue, StringComparison.Ordinal));
         }
 
+        internal static void ValidateImport(Stream stream, string fileName)
+        {
+            var receipt = (DevCacheMigrationReceipt)new DataContractJsonSerializer(typeof(DevCacheMigrationReceipt)).ReadObject(stream);
+            DevCacheSpec matched;
+            if (!TryMatchWhitelistedSpec(receipt, fileName, out matched))
+                throw new IOException("开发缓存迁移记录未通过校验。");
+        }
+
         private static bool TryMatchWhitelistedSpec(DevCacheMigrationReceipt receipt, string filePath, out DevCacheSpec matchedSpec)
         {
             matchedSpec = null;

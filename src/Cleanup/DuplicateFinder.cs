@@ -200,24 +200,6 @@ namespace DiskDesk
             return normalized;
         }
 
-        internal static DirectoryProtection ReadVerifiedProtection(Func<DirectoryProtection> protection)
-        {
-            if (protection == null) return new DirectoryProtection();
-            DirectoryProtection guarded;
-            try
-            {
-                guarded = protection();
-            }
-            catch (Exception error)
-            {
-                throw new IOException("迁移保护记录无法核实（文件被占用或已损坏），已暂停删除操作以防误删软件文件：" + error.Message, error);
-            }
-            if (guarded == null)
-                throw new IOException("迁移保护记录无法核实（保护状态为空），已暂停删除操作以防误删软件文件。");
-            guarded.RequireVerified();
-            return guarded;
-        }
-
         public static DuplicateScanResult Scan(string folderPath, long minBytes, CancellationToken token,
             Action<string> progress = null, DuplicatePathEnvironment env = null, Func<DirectoryProtection> protection = null)
         {
@@ -225,7 +207,7 @@ namespace DiskDesk
             if (minBytes <= 0) throw new ArgumentOutOfRangeException("minBytes", "最小文件阈值必须大于 0 字节。");
             var activeEnv = env ?? DuplicatePathEnvironment.FromSystem();
             var root = ValidateScanRoot(folderPath, activeEnv);
-            var guarded = ReadVerifiedProtection(protection);
+            var guarded = DirectoryProtection.ReadVerified(protection);
             if (guarded.Contains(root)) throw new IOException("迁移或回滚目录禁止查重。");
             var result = new DuplicateScanResult
             {
@@ -455,7 +437,7 @@ namespace DiskDesk
         {
             if (scan == null) throw new ArgumentNullException("scan");
             if (selected == null) throw new ArgumentNullException("selected");
-            var guarded = ReadVerifiedProtection(scan.Protection);
+            var guarded = DirectoryProtection.ReadVerified(scan.Protection);
 
             var list = selected.Where(entry => entry != null).ToList();
             if (list.Count == 0)
@@ -504,7 +486,7 @@ namespace DiskDesk
         public static DuplicateDeleteOutcome Execute(DuplicatePlan plan, CancellationToken token, Action<string> progress = null, CleanupAuditLog auditLog = null)
         {
             if (plan == null) throw new ArgumentNullException("plan");
-            ReadVerifiedProtection(plan.Scan.Protection);
+            DirectoryProtection.ReadVerified(plan.Scan.Protection);
             plan.Consume();
             var outcome = new DuplicateDeleteOutcome { FreeBefore = ReadFreeSpace(plan.Scan.DriveRoot) };
             try
@@ -550,7 +532,7 @@ namespace DiskDesk
             Action<string> progress, Action<DuplicateFileEntry, string> record)
         {
             token.ThrowIfCancellationRequested();
-            var guarded = ReadVerifiedProtection(plan.Scan.Protection);
+            var guarded = DirectoryProtection.ReadVerified(plan.Scan.Protection);
             var selected = new HashSet<DuplicateFileEntry>(plan.Files);
             EnforceKeepOnePerGroup(plan.Scan, selected);
             var groups = plan.Scan.Groups.ToDictionary(g => g.HashHex, StringComparer.Ordinal);
@@ -579,7 +561,8 @@ namespace DiskDesk
                         }
                         if (progress != null) progress("正在安全删除重复副本  " + file.Path);
                         record(file, delete
-                            ? FileIdentity.DeleteVerified(file.Path, file.Identity, digest, token)
+                            ? FileIdentity.DeleteVerified(file.Path, file.Identity, digest, token,
+                                () => DirectoryProtection.BeforeDelete(plan.Scan.Protection, file.Path))
                             : FileIdentity.VerifyUnchanged(file.Path, file.Identity, digest, token));
                     }
                 }

@@ -186,26 +186,9 @@ namespace DiskDesk
             return new CleanupEngine(scanner, drive, DirectoryProtection.StandardSources(local), true, local, null, roaming, protection, auditLog);
         }
 
-        private DirectoryProtection ReadVerifiedProtection()
-        {
-            DirectoryProtection guarded;
-            try
-            {
-                guarded = protection();
-            }
-            catch (Exception error)
-            {
-                throw new IOException("迁移保护记录无法核实（文件被占用或已损坏），已暂停清理操作以防误删软件文件：" + error.Message, error);
-            }
-            if (guarded == null)
-                throw new IOException("迁移保护记录无法核实（保护状态为空），已暂停清理操作以防误删软件文件。");
-            guarded.RequireVerified();
-            return guarded;
-        }
-
         public CleanupPreview Preview(CancellationToken token)
         {
-            var protectedPaths = ReadVerifiedProtection();
+            var protectedPaths = DirectoryProtection.ReadVerified(protection);
             var preview = new CleanupPreview();
             var cutoff = DateTime.UtcNow.AddDays(-7);
             foreach (var source in sources)
@@ -293,7 +276,7 @@ namespace DiskDesk
 
         public CleanupPlan Prepare(IEnumerable<string> selected, CancellationToken token)
         {
-            var protectedPaths = ReadVerifiedProtection();
+            var protectedPaths = DirectoryProtection.ReadVerified(protection);
             var wanted = new HashSet<string>(selected, StringComparer.Ordinal);
             var files = new List<CleanupFile>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -351,7 +334,7 @@ namespace DiskDesk
         {
             var files = ApprovedFiles(plan, approved);
             token.ThrowIfCancellationRequested();
-            var protectedPaths = ReadVerifiedProtection();
+            var protectedPaths = DirectoryProtection.ReadVerified(protection);
             var caches = CurrentCaches(files, token);
             var details = new List<string>();
             int eligible = 0;
@@ -379,13 +362,12 @@ namespace DiskDesk
         public CleanupOutcome Execute(CleanupPlan plan, CancellationToken token, Action<int, int> progress, IEnumerable<CleanupFile> approved)
         {
             var files = ApprovedFiles(plan, approved);
-            var initialProtected = ReadVerifiedProtection();
+            DirectoryProtection.ReadVerified(protection);
             plan.Consume();
             var result = new CleanupOutcome { FreeBefore = FreeSpace() };
             try
             {
-                var protectedPaths = ReadVerifiedProtection();
-                if (protectedPaths == null) protectedPaths = initialProtected;
+                var protectedPaths = DirectoryProtection.ReadVerified(protection);
                 var caches = CurrentCaches(files, token);
                 for (int i = 0; i < files.Count; i++)
                 {
@@ -446,7 +428,8 @@ namespace DiskDesk
             CacheFormat format;
             var reason = CheckScope(file, caches, protectedPaths, out format);
             if (reason != null) return reason;
-            return file.RecycleId != null ? RecycleItems.Delete(file) : FileIdentity.Delete(file, format);
+            Func<string> check = () => DirectoryProtection.BeforeDelete(protection, file.Path);
+            return file.RecycleId != null ? (check() ?? RecycleItems.Delete(file)) : FileIdentity.Delete(file, format, check);
         }
 
         private string CheckScope(CleanupFile file, List<CleanupSource> caches, DirectoryProtection protectedPaths, out CacheFormat format)
@@ -607,7 +590,7 @@ namespace DiskDesk
             }
         }
 
-        public static string DeleteArtifactVerified(string path, FileIdentity expected, out long deletedBytes)
+        public static string DeleteArtifactVerified(string path, FileIdentity expected, out long deletedBytes, Func<string> check)
         {
             deletedBytes = 0;
             using (var handle = CreateFile(NativePath(path), ReadAttributes | DeleteAccess, 0, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
@@ -617,6 +600,8 @@ namespace DiskDesk
                 uint links;
                 if (!InspectWithLinks(handle, path, true, out current, out links, true) || !current.Matches(expected))
                     return "文件自预览后已变化或存在多处硬链接，已安全跳过";
+                var block = check();
+                if (block != null) return block;
                 deletedBytes = current.Bytes;
                 if ((current.attributes & (uint)FileAttributes.ReadOnly) != 0)
                 {
@@ -689,7 +674,7 @@ namespace DiskDesk
             return null;
         }
 
-        public static string DeleteVerified(string path, FileIdentity expected, byte[] expectedSha256, CancellationToken token)
+        public static string DeleteVerified(string path, FileIdentity expected, byte[] expectedSha256, CancellationToken token, Func<string> check)
         {
             token.ThrowIfCancellationRequested();
             uint access = ReadAttributes | DeleteAccess | (expectedSha256 != null ? ReadData : 0);
@@ -702,6 +687,8 @@ namespace DiskDesk
                 if (expectedSha256 != null && !VerifyHandleSha256(handle, expectedSha256, token))
                     return "文件内容已变化或读取失败";
                 token.ThrowIfCancellationRequested();
+                var stop = check();
+                if (stop != null) return stop;
                 byte delete = 1;
                 if (!SetFileInformationByHandle(handle, 4, ref delete, 1))
                     return Reason(Marshal.GetLastWin32Error());
@@ -709,7 +696,7 @@ namespace DiskDesk
             return null;
         }
 
-        public static string Delete(CleanupFile file, CacheFormat format = CacheFormat.None)
+        public static string Delete(CleanupFile file, CacheFormat format, Func<string> check)
         {
             uint access = ReadAttributes | DeleteAccess | (format == CacheFormat.None ? 0 : ReadData);
             using (var handle = CreateFile(NativePath(file.Path), access, 0, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
@@ -721,6 +708,8 @@ namespace DiskDesk
                 if (!SingleStream(handle)) return "存在附加数据流或无法确认文件流";
                 if (!IsCacheFile(handle, format, file.Path, current.Bytes))
                     return "文件头已变化或无法确认是缓存";
+                var stop = check();
+                if (stop != null) return stop;
                 byte delete = 1;
                 if (!SetFileInformationByHandle(handle, 4, ref delete, 1))
                     return Reason(Marshal.GetLastWin32Error());

@@ -399,7 +399,7 @@ namespace DiskDesk
                 selectedSummary.Text = (artifactGroupView
                     ? "项目视图命中 " + filteredGroups.Count + " 个项目（已展示前 " + shownCount + " 个项目 / " + visibleArtifacts.Count + " 项产物）"
                     : "列表视图命中 " + filteredFlat.Count + " 项（已展示前 " + shownCount + " 项）") +
-                    " · 已勾选 " + selectedItems.Count + " 项 · 预计释放 " + Units.Size(selectedBytes) +
+                    " · 已勾选 " + selectedItems.Count + " 项 · 预计释放 " + Units.Size(hasValidPlan ? artifactPlan.ActiveLockedBytes : selectedBytes) +
                     (selectedItems.Count > 0 && !hasValidPlan ? " · 请先点击「仅预演」锁定文件清单" : "") +
                     exclusionNote;
                 dryRunBtn.IsEnabled = NativeIdle && selectedItems.Count > 0;
@@ -608,7 +608,7 @@ namespace DiskDesk
             var body = new StackPanel();
             body.Children.Add(ui.Pill("只读演练结果", "BadgeInfo"));
             ui.LabelIn(body, "复核选中 " + dry.Selected + " 项产物 · 迁移保护与特征校验通过 " + dry.Eligible +
-                " 项（预计可释放 " + Units.Size(dry.EligibleBytes) + "）· 跳过 " + dry.Skipped + " 项（未删任何文件）",
+                " 项 · 跳过 " + dry.Skipped + " 项（未删任何文件）",
                 14, ui.Ink, new Thickness(0, 8, 0, 0), true);
             if (dry.Details.Count > 0)
             {
@@ -917,7 +917,7 @@ namespace DiskDesk
                 artifactDryRun = result;
                 artifactStatusDanger = false;
                 artifactStatus = "只读演练完成（未删除任何文件）：已锁定 " + preparedPlan.LockedFileCount.ToString("N0") +
-                    " 个文件（预计释放 " + Units.Size(result.EligibleBytes) + "），通过 " + result.Eligible + " 项，跳过 " + result.Skipped + " 项。";
+                    " 个文件，通过 " + result.Eligible + " 项，跳过 " + result.Skipped + " 项。";
             }
             catch (OperationCanceledException)
             {
@@ -977,7 +977,7 @@ namespace DiskDesk
                 "\n本次将删除：" + activeFiles.ToString("N0") + " 个已锁定文件（预计释放 " + Units.Size(activeBytes) + "）" +
                 (excludedFiles > 0 ? "\n已排除保留：" + excludedFiles.ToString("N0") + " 个文件及其所在目录将完好保留" : "") +
                 (plan.KeepRustRelease ? "\nRust 保护：已开启保留 target\\release 与交叉编译 release 产物" : "") +
-                "\n\n安全约束：本次将严格仅删除上述未排除的 " + activeFiles.ToString("N0") + " 个已锁定文件，绝不删除已排除文件及预演后新建的文件；项目源码、.git、.env 与 .ssh 目录及文件、内部重解析点/联接点（如 npm/pnpm link）与多硬链接文件均会自动跳过。";
+                "\n\n安全约束：本次将严格仅删除上述未排除的 " + activeFiles.ToString("N0") + " 个已锁定文件，绝不删除已排除文件及预演后新建的文件；已识别的 Git 跟踪目录、嵌套仓库、.git、.env 与 .ssh 目录及文件、内部重解析点/联接点（如 npm/pnpm link）与多硬链接文件均会自动跳过。";
             if (!ui.ConfirmCommand("确认删除所选构建产物", "将永久移除预演已锁定且未排除的构建产物文件（不经过回收站），后续可通过包管理器或重新编译恢复。", summary, "确认安全删除"))
                 return;
 

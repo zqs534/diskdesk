@@ -88,11 +88,27 @@ namespace DiskDesk
                     continue;
                 }
 
+                // Publish status markers only for receipts accepted in this import.
+                Array.Sort(srcFiles, StringComparer.OrdinalIgnoreCase);
                 foreach (var srcFile in srcFiles)
                 {
                     var name = Path.GetFileName(srcFile);
                     if (ShouldSkipTransientFile(name)) continue;
-                    CopyPlainFileIfAbsent(srcFile, Path.Combine(dstSub, name), subName + "\\" + name, result);
+                    var label = subName + "\\" + name;
+                    bool migration = subName != "snapshots";
+                    if (migration && !name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var extension = Path.GetExtension(name).ToLowerInvariant();
+                        if ((extension != ".cleaned" && extension != ".restored") ||
+                            !result.ImportedItems.Contains(Path.ChangeExtension(label, null)))
+                        {
+                            result.SkippedUnsafe++;
+                            result.Details.Add("已跳过无对应新记录的标记或未知文件：" + label);
+                            continue;
+                        }
+                    }
+                    CopyPlainFileIfAbsent(srcFile, Path.Combine(dstSub, name), label, result,
+                        migration && name.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
                 }
             }
 
@@ -128,7 +144,7 @@ namespace DiskDesk
             return File.Exists(Path.Combine(dataDir, "cleanup-audit.json"));
         }
 
-        private static void CopyPlainFileIfAbsent(string srcFile, string dstFile, string relativeLabel, PortableDataImportResult result)
+        private static void CopyPlainFileIfAbsent(string srcFile, string dstFile, string relativeLabel, PortableDataImportResult result, bool receipt = false)
         {
             if (!IsSafeRegularFile(srcFile))
             {
@@ -145,7 +161,8 @@ namespace DiskDesk
             }
             try
             {
-                File.Copy(srcFile, dstFile, false);
+                if (receipt) ImportReceipt(srcFile, dstFile);
+                else File.Copy(srcFile, dstFile, false);
                 result.CopiedFiles++;
                 result.ImportedItems.Add(relativeLabel);
             }
@@ -156,6 +173,48 @@ namespace DiskDesk
             catch (UnauthorizedAccessException ex)
             {
                 result.FailedItems.Add(relativeLabel + "：" + ex.Message);
+            }
+        }
+
+        private static void ImportReceipt(string source, string target)
+        {
+            var folder = Path.GetDirectoryName(target);
+            var temp = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".tmp");
+            using (var input = File.OpenRead(source))
+            {
+                CopyObject.ReadStream(input, source);
+                Guid id;
+                if (input.Length > 65536 || !Guid.TryParseExact(Path.GetFileNameWithoutExtension(target), "N", out id))
+                    throw new IOException("迁移记录大小或文件名无效。");
+                try
+                {
+                    if (Path.GetFileName(folder) == "win32-migrations")
+                        new Win32Migration(folder, Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData))
+                            .ReadReceipt(id, input);
+                    else DevCacheMigration.ValidateImport(input, target);
+                }
+                catch (Exception error)
+                {
+                    throw new IOException("迁移记录未通过校验：" + error.Message, error);
+                }
+                // Copy from the same pinned handle that was validated.
+                input.Position = 0;
+                using (var output = new FileStream(temp, FileMode.CreateNew,
+                    System.Security.AccessControl.FileSystemRights.Modify,
+                    FileShare.None, 4096, FileOptions.None))
+                {
+                    try
+                    {
+                        input.CopyTo(output);
+                        output.Flush(true);
+                        CopyObject.PublishReceipt(output, temp, target);
+                    }
+                    catch
+                    {
+                        CopyObject.DiscardStagedReceipt(output, temp);
+                        throw;
+                    }
+                }
             }
         }
 

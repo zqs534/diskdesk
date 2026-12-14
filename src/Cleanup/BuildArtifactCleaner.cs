@@ -159,6 +159,8 @@ namespace DiskDesk
         public BuildArtifactEntry Entry;
         public bool PreserveRustRelease;
         public readonly List<LockedArtifactFile> Files = new List<LockedArtifactFile>();
+        public readonly Dictionary<string, CopyObject> Markers = new Dictionary<string, CopyObject>();
+        public readonly Dictionary<string, string> DirectoryKeys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public readonly List<string> DirectoriesBottomUp = new List<string>();
         public readonly List<string> PreservedReleaseDirs = new List<string>();
         public readonly HashSet<string> PreservedAncestors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -498,7 +500,7 @@ namespace DiskDesk
             token.ThrowIfCancellationRequested();
             var activeEnv = env ?? DuplicatePathEnvironment.FromSystem();
             var root = ValidateScanRoot(folderPath, activeEnv);
-            var guarded = DuplicateFinder.ReadVerifiedProtection(protection);
+            var guarded = DirectoryProtection.ReadVerified(protection);
             if (guarded.Contains(root))
                 throw new IOException("迁移或回滚目录禁止扫描构建产物。");
 
@@ -754,7 +756,7 @@ namespace DiskDesk
             if (scan == null) throw new ArgumentNullException("scan");
             if (selected == null) throw new ArgumentNullException("selected");
             token.ThrowIfCancellationRequested();
-            var guarded = DuplicateFinder.ReadVerifiedProtection(scan.Protection);
+            var guarded = DirectoryProtection.ReadVerified(scan.Protection);
             bool effectiveKeepRelease = keepRustRelease.HasValue ? keepRustRelease.Value : scan.KeepRustRelease;
 
             var list = selected.Where(item => item != null).ToList();
@@ -788,7 +790,7 @@ namespace DiskDesk
         {
             if (plan == null) throw new ArgumentNullException("plan");
             token.ThrowIfCancellationRequested();
-            var guarded = DuplicateFinder.ReadVerifiedProtection(plan.Scan.Protection);
+            var guarded = DirectoryProtection.ReadVerified(plan.Scan.Protection);
             var gitCache = new Dictionary<string, GitIndexSnapshot>(StringComparer.OrdinalIgnoreCase);
 
             int eligible = 0;
@@ -807,7 +809,10 @@ namespace DiskDesk
                     {
                         token.ThrowIfCancellationRequested();
                         var file = locked.Files[i];
-                        var reason = FileIdentity.VerifyArtifactUnchanged(file.Path, file.Identity);
+                        if (file.Excluded) continue;
+                        var reason = guarded.Contains(file.Path) ? "迁移或回滚目录受保护" :
+                            CheckAncestors(locked, Path.GetDirectoryName(file.Path)) ??
+                            FileIdentity.VerifyArtifactUnchanged(file.Path, file.Identity);
                         if (reason == null)
                             unchangedBytes += file.Identity.Bytes;
                         else
@@ -818,7 +823,7 @@ namespace DiskDesk
                         }
                     }
 
-                    eligible++;
+                    if (locked.Files.Count == 0 || locked.Files.Any(f => !f.Excluded)) eligible++;
                     eligibleBytes += unchangedBytes;
                     if (locked.PreserveRustRelease && locked.PreservedReleaseDirs.Count > 0 && details.Count < 100)
                         details.Add("已设置保留 Rust release（" + locked.PreservedReleaseDirs.Count + " 处，约 " + item.RustReleaseSize + "） · " + item.Path);
@@ -837,7 +842,7 @@ namespace DiskDesk
             Action<string> progress = null, CleanupAuditLog auditLog = null)
         {
             if (plan == null) throw new ArgumentNullException("plan");
-            var guarded = DuplicateFinder.ReadVerifiedProtection(plan.Scan.Protection);
+            var guarded = DirectoryProtection.ReadVerified(plan.Scan.Protection);
             plan.Consume();
 
             var outcome = new BuildArtifactDeleteOutcome { FreeBefore = ReadFreeSpace(plan.Scan.DriveRoot) };
@@ -854,7 +859,7 @@ namespace DiskDesk
                 try
                 {
                     token.ThrowIfCancellationRequested();
-                    guarded = DuplicateFinder.ReadVerifiedProtection(plan.Scan.Protection);
+                    guarded = DirectoryProtection.ReadVerified(plan.Scan.Protection);
                     var locked = plan.LockedItems[i];
                     var item = locked.Entry;
                     var gitCache = new Dictionary<string, GitIndexSnapshot>(StringComparer.OrdinalIgnoreCase);
@@ -868,7 +873,17 @@ namespace DiskDesk
 
                     if (progress != null) progress("正在安全清理构建产物  " + item.Path);
                     token.ThrowIfCancellationRequested();
-                    DeleteLockedArtifactItem(locked, guarded, plan.Scan.Env, outcome, token);
+                    // A callback may have changed the project, Git index or migration records.
+                    guarded = DirectoryProtection.ReadVerified(plan.Scan.Protection);
+                    var revision = GitRevision(item.ProjectDir);
+                    block = ValidateEntryStillSafe(item, guarded, plan.Scan.Env, null);
+                    if (revision == null || block != null)
+                    {
+                        outcome.SkippedItems++;
+                        AddDetail(outcome.Details, (block ?? "无法核实 Git 索引") + " · " + item.Path);
+                        continue;
+                    }
+                    DeleteLockedArtifactItem(locked, guarded, plan.Scan, revision, outcome, token);
                 }
                 catch (OperationCanceledException)
                 {
@@ -1062,6 +1077,8 @@ namespace DiskDesk
             {
                 return "无权访问构建产物目录";
             }
+            if (item.HasGitRepo && GitIndexReader.FindEnclosingRepoRoot(item.ProjectDir) == null)
+                return "无法再定位原 Git 仓库";
             if (!VerifyParentMarker(item.ProjectDir, item.Name))
                 return "父目录不再存在对应的项目特征文件";
             if (IsVirtualEnvName(item.Name) && !HasPlainPyvenvCfg(item.Path))
@@ -1274,6 +1291,7 @@ namespace DiskDesk
             {
                 token.ThrowIfCancellationRequested();
                 var current = stack.Pop();
+                if (HasRepositoryOrUnknown(current)) { result.SkippedProtected++; continue; }
                 bool isRoot = EqualsIgnoreCase(current, artifactPath);
                 if (!isRoot)
                 {
@@ -1377,6 +1395,13 @@ namespace DiskDesk
             };
             var activeEnv = env ?? DuplicatePathEnvironment.FromSystem();
             var rootPath = item.Path.TrimEnd('\\');
+            string[] markerNames = item.MarkerFile == "Cargo.toml + pom.xml"
+                ? new[] { "Cargo.toml", "pom.xml" } : new[] { item.MarkerFile };
+            foreach (var name in markerNames)
+            {
+                string markerPath = Path.Combine(item.ProjectDir, name);
+                locked.Markers.Add(markerPath, CopyObject.ReadPath(markerPath, false));
+            }
             var stack = new Stack<SnapshotDirFrame>();
             stack.Push(new SnapshotDirFrame { Path = rootPath });
 
@@ -1387,14 +1412,15 @@ namespace DiskDesk
                 if (!frame.Expanded)
                 {
                     frame.Expanded = true;
-                    if (!PlainDirectoryExists(frame.Path))
+                    if (!PlainDirectoryExists(frame.Path) || HasRepositoryOrUnknown(frame.Path))
                     {
                         locked.SkippedAtPrepare++;
-                        AddDetail(locked.PrepareNotes, "跳过重解析点或不可访问目录 · " + frame.Path);
+                        AddDetail(locked.PrepareNotes, "跳过嵌套仓库、重解析点或不可访问目录 · " + frame.Path);
                         stack.Pop();
                         continue;
                     }
 
+                    locked.DirectoryKeys.Add(frame.Path, CopyObject.ReadPath(frame.Path, true).Key);
                     var prefix = frame.Path.EndsWith("\\", StringComparison.Ordinal) ? frame.Path : frame.Path + "\\";
                     FindData entry;
                     var handle = FindFirstFileEx(@"\\?\" + prefix + "*", 1, out entry, 0, IntPtr.Zero, 2);
@@ -1486,6 +1512,12 @@ namespace DiskDesk
                 locked.DirectoriesBottomUp.Add(frame.Path);
             }
 
+            // Keep the virtual environment marker until other files have been processed.
+            if (IsVirtualEnvName(item.Name))
+            {
+                var cfg = locked.Files.Find(f => EqualsIgnoreCase(f.Path, Path.Combine(rootPath, "pyvenv.cfg")));
+                if (cfg != null) { locked.Files.Remove(cfg); locked.Files.Add(cfg); }
+            }
             return locked;
         }
 
@@ -1503,9 +1535,65 @@ namespace DiskDesk
             }
         }
 
-        private static void DeleteLockedArtifactItem(LockedArtifactItem locked, DirectoryProtection guarded,
-            DuplicatePathEnvironment env, BuildArtifactDeleteOutcome outcome, CancellationToken token)
+        private static bool HasRepositoryOrUnknown(string path)
         {
+            uint attrs = GetFileAttributes(@"\\?\" + Path.Combine(path, ".git"));
+            return attrs != UInt32.MaxValue || Marshal.GetLastWin32Error() != 2;
+        }
+
+        // Read the full index once per item. Reject replacement or mutation during deletion.
+        private static Func<bool> GitRevision(string project)
+        {
+            var repo = GitIndexReader.FindEnclosingRepoRoot(project);
+            if (repo == null) return () => GitIndexReader.FindEnclosingRepoRoot(project) == null;
+            string git, error;
+            if (!GitIndexReader.TryResolveGitDirectory(repo, out git, out error)) return null;
+            string index = Path.Combine(git, "index");
+            bool absent = GetFileAttributes(@"\\?\" + index) == UInt32.MaxValue && Marshal.GetLastWin32Error() == 2;
+            var original = absent ? default(CopyObject) : CopyObject.ReadPath(index, false);
+            return () =>
+            {
+                string current, reason;
+                if (!EqualsIgnoreCase(repo, GitIndexReader.FindEnclosingRepoRoot(project)) ||
+                    !GitIndexReader.TryResolveGitDirectory(repo, out current, out reason) ||
+                    !EqualsIgnoreCase(git, current)) return false;
+                return absent ? GetFileAttributes(@"\\?\" + index) == UInt32.MaxValue && Marshal.GetLastWin32Error() == 2
+                    : original.SameRevision(CopyObject.ReadPath(index, false));
+            };
+        }
+
+        private static string CheckAncestors(LockedArtifactItem item, string parent)
+        {
+            while (parent != null && item.DirectoryKeys.ContainsKey(parent))
+            {
+                if (HasRepositoryOrUnknown(parent) || CopyObject.ReadPath(parent, true).Key != item.DirectoryKeys[parent])
+                    return "目录已变化或存在嵌套 Git 仓库";
+                parent = Path.GetDirectoryName(parent);
+            }
+            return null;
+        }
+
+        private static string CheckFinal(LockedArtifactItem item, BuildArtifactScanResult scan, Func<bool> revision,
+            string path, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var entry = item.Entry;
+            bool directory = item.DirectoryKeys.ContainsKey(path);
+            var problem = CheckAncestors(item, Path.GetDirectoryName(path));
+            if (problem != null) return problem;
+            if ((directory && HasRepositoryOrUnknown(path)) || !revision()) return "Git 状态已变化";
+            foreach (var marker in item.Markers)
+                if (!marker.Value.SameRevision(CopyObject.ReadPath(marker.Key, false)))
+                    return "项目标识在预演后已变化";
+            if (!directory && IsVirtualEnvName(entry.Name) && !HasPlainPyvenvCfg(entry.Path))
+                return "虚拟环境标识已变化";
+            return DirectoryProtection.BeforeDelete(scan.Protection, path);
+        }
+
+        private static void DeleteLockedArtifactItem(LockedArtifactItem locked, DirectoryProtection guarded,
+            BuildArtifactScanResult scan, Func<bool> revision, BuildArtifactDeleteOutcome outcome, CancellationToken token)
+        {
+            var env = scan.Env;
             var rootPath = locked.Entry.Path.TrimEnd('\\');
             var activeEnv = env ?? DuplicatePathEnvironment.FromSystem();
             bool hadSkipped = locked.SkippedAtPrepare > 0;
@@ -1528,7 +1616,8 @@ namespace DiskDesk
                     continue;
                 }
                 long deletedBytes;
-                string reason = FileIdentity.DeleteArtifactVerified(lockedFile.Path, lockedFile.Identity, out deletedBytes);
+                string reason = FileIdentity.DeleteArtifactVerified(lockedFile.Path, lockedFile.Identity, out deletedBytes,
+                    () => CheckFinal(locked, scan, revision, lockedFile.Path, token));
                 if (reason == null)
                 {
                     outcome.DeletedFiles++;
@@ -1552,7 +1641,8 @@ namespace DiskDesk
                     continue;
 
                 string dirReason;
-                if (DeleteEmptyPlainDirectoryByHandle(dirPath, out dirReason))
+                if (DeleteEmptyPlainDirectoryByHandle(dirPath, locked.DirectoryKeys[dirPath],
+                    () => CheckFinal(locked, scan, revision, dirPath, token), out dirReason))
                 {
                     if (EqualsIgnoreCase(dirPath, rootPath)) rootDeleted = true;
                     else outcome.DeletedDirectories++;
@@ -1600,7 +1690,7 @@ namespace DiskDesk
             }
         }
 
-        private static bool DeleteEmptyPlainDirectoryByHandle(string path, out string reason)
+        private static bool DeleteEmptyPlainDirectoryByHandle(string path, string expectedKey, Func<string> check, out string reason)
         {
             reason = null;
             using (var handle = CreateFile(@"\\?\" + path, ReadAttributes | DeleteAccess, 0,
@@ -1624,6 +1714,14 @@ namespace DiskDesk
                     reason = "目录句柄最终路径与目标不一致，已保留";
                     return false;
                 }
+                CopyObject current;
+                if (!CopyObject.ReadHandle(handle, true, out current) || current.Key != expectedKey)
+                {
+                    reason = "目录已被替换，已保留";
+                    return false;
+                }
+                reason = check();
+                if (reason != null) return false;
                 if (!DeleteByHandleDisposition(handle, data.Attributes))
                 {
                     reason = Reason(Marshal.GetLastWin32Error());

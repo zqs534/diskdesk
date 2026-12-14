@@ -135,6 +135,15 @@ internal static class ExpansionChecks
         var win32Plan = Win32MigrationPlan.Create(appsArray, app.Key, "", target, CancellationToken.None);
         var win32Receipt = win32.Execute(win32Plan, apps, CancellationToken.None, null);
         var receiptJson = Path.Combine(journal, win32Receipt.Id.ToString("N") + ".json");
+        var portable = Directory.CreateDirectory(Path.Combine(fixture, "portable", "win32-migrations")).FullName;
+        var name = Path.GetFileName(receiptJson);
+        File.Copy(receiptJson, Path.Combine(portable, name));
+        File.WriteAllText(Path.Combine(portable, name + ".cleaned"), "");
+        var imported = PortableDataImporter.Import(Path.GetDirectoryName(portable), snapshotDir);
+        Require(imported.CopiedFiles == 2 && imported.FailedItems.Count == 0 &&
+            File.Exists(Path.Combine(snapshotDir, "win32-migrations", name + ".cleaned")) &&
+            new Win32Migration(Path.Combine(snapshotDir, "win32-migrations"), scope).ReadProtectedReceipts().Count == 1,
+            "Valid migration receipt and its marker must import together.");
         var migratedAppFile = Path.Combine(win32Receipt.Destination, "app.dat");
         var backupAppFile = Path.Combine(win32Receipt.Backup, "app.dat");
         File.SetLastWriteTimeUtc(migratedAppFile, DateTime.UtcNow.AddDays(-12));

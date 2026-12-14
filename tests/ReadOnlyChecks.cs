@@ -949,6 +949,28 @@ internal static class ReadOnlyChecks
             "Ambiguous multiple WMI instances for the same disk must remain unmatched.");
 
         // 3. NVMe Media and Data Integrity Errors (offset 160..175): MediaErrors = 9 triggers Warning (not Critical), plus saturation.
+        var sensorPage = (byte[])conflictPage.Clone();
+        sensorPage[48] = 4;
+        sensorPage[49] = sensorPage[50] = 0;
+        var sensor = new DiskHealthInfo { PredictFailure = false };
+        Require(NvmeHealth.Parse(sensorPage, 560, sensor) && !sensor.TemperatureCelsius.HasValue &&
+            sensor.NvmeWarning == 4, "Invalid temperature must not suppress critical warnings.");
+        DiskHealthMonitor.Evaluate(sensor);
+        Require(sensor.Level == DiskHealthLevel.Critical, "Critical warning outranks fallback status.");
+        var wearPage = (byte[])conflictPage.Clone();
+        wearPage[53] = 85;
+        var crossing = new DiskHealthInfo { WearPercent = 95 };
+        Require(NvmeHealth.Parse(wearPage, 560, crossing), "Wear crossing log.");
+        DiskHealthMonitor.Evaluate(crossing);
+        Require(crossing.Level == DiskHealthLevel.Warning && crossing.WearPercent == 85 &&
+            crossing.DataSourceNote.Contains("95%"), "Threshold conflict must remain visible.");
+        wearPage[51] = 2;
+        wearPage[52] = 10;
+        var spare = new DiskHealthInfo();
+        Require(NvmeHealth.Parse(wearPage, 560, spare), "Spare log.");
+        DiskHealthMonitor.Evaluate(spare);
+        Require(spare.Level == DiskHealthLevel.Warning, "Low spare without critical bit.");
+        Console.WriteLine("PASS: independent NVMe sensor, critical bit, threshold disagreement and low spare.");
         var mediaPage = new byte[560];
         mediaPage[0] = mediaPage[4] = 48;
         mediaPage[8] = 3;
@@ -1194,18 +1216,22 @@ internal static class ReadOnlyChecks
         var conflictPath = Path.Combine(dstSnap, "s1.json");
         File.WriteAllText(conflictPath, "existing-keep");
 
+        var broken = Path.Combine(oldWin32, Guid.NewGuid().ToString("N") + ".json");
+        File.WriteAllText(broken, "{");
         var imported = PortableDataImporter.Import(oldPortable, installedData);
-        Require(imported.CopiedFiles == 6 && imported.SkippedConflicts == 1 && imported.SkippedUnsafe == 0 &&
-            imported.ImportedItems.Count == 6 && imported.FailedItems.Count == 0 &&
+        Require(!File.Exists(Path.Combine(installedData, "win32-migrations", Path.GetFileName(broken))) &&
+            File.Exists(broken), "A malformed receipt must not be published.");
+        Require(imported.CopiedFiles == 2 && imported.SkippedConflicts == 1 && imported.SkippedUnsafe == 2 &&
+            imported.ImportedItems.Count == 2 && imported.FailedItems.Count == 3 &&
             imported.ConflictItems.Count == 1 && imported.ConflictItems[0] == @"snapshots\s1.json" &&
             File.ReadAllText(conflictPath) == "existing-keep" &&
             File.ReadAllText(Path.Combine(dstSnap, "s2.json")) == "old-s2" &&
-            File.Exists(Path.Combine(installedData, "win32-migrations", "r1.json.cleaned")) &&
+            !File.Exists(Path.Combine(installedData, "win32-migrations", "r1.json.cleaned")) &&
             !File.Exists(Path.Combine(installedData, "win32-migrations", "r1.json.lock")) &&
-            File.Exists(Path.Combine(installedData, "dev-cache-migrations", "d1.json.restored")) &&
+            !File.Exists(Path.Combine(installedData, "dev-cache-migrations", "d1.json.restored")) &&
             File.Exists(Path.Combine(installedData, "cleanup-audit.json")) &&
             File.Exists(Path.Combine(oldSnap, "s2.json")),
-            "PortableDataImporter must copy non-conflicting records/markers, skip transient locks, preserve existing target conflicts, and leave source intact.");
+            "PortableDataImporter must reject invalid receipts and orphan markers, skip transient locks, preserve existing target conflicts, and leave source intact.");
 
         var outside = Directory.CreateDirectory(Path.Combine(sandbox, "OutsideTarget")).FullName;
         var linkSrc = Path.Combine(sandbox, "LinkedOldData");

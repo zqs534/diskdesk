@@ -34,6 +34,24 @@ namespace DiskDesk
             if (IsUnverifiable) throw new IOException(UnverifiableReason);
         }
 
+        internal static DirectoryProtection ReadVerified(Func<DirectoryProtection> protection)
+        {
+            if (protection == null) return new DirectoryProtection();
+            DirectoryProtection guarded;
+            try
+            {
+                guarded = protection();
+            }
+            catch (Exception error)
+            {
+                throw new IOException("迁移保护记录无法核实（文件被占用或已损坏），已暂停删除操作以防误删软件文件：" + error.Message, error);
+            }
+            if (guarded == null)
+                throw new IOException("迁移保护记录无法核实（保护状态为空），已暂停删除操作以防误删软件文件。");
+            guarded.RequireVerified();
+            return guarded;
+        }
+
         internal static DirectoryProtection Read(Win32Migration win32, DevCacheMigration caches, string data)
         {
             try
@@ -55,6 +73,12 @@ namespace DiskDesk
             {
                 return Unverifiable("迁移保护记录无法核实（文件被占用或已损坏），已暂停删除操作以防误删软件文件：" + error.Message);
             }
+        }
+
+        // Run after progress callbacks and expensive identity/hash checks, while the delete handle is held.
+        internal static string BeforeDelete(Func<DirectoryProtection> read, string path)
+        {
+            return ReadVerified(read).Contains(path) ? "迁移或回滚目录受保护" : null;
         }
 
         internal bool Contains(string path)

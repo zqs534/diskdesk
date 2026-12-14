@@ -441,17 +441,19 @@ namespace DiskDesk
             var record = RecordPath(id);
             if ((File.GetAttributes(record) & FileAttributes.ReparsePoint) != 0)
                 throw new IOException("迁移记录路径不安全。");
-            using (var file = File.OpenRead(record))
-            {
-                if (file.Length > 65536) throw new IOException("迁移记录无效。");
-                var receipt = (Win32MigrationReceipt)new DataContractJsonSerializer(typeof(Win32MigrationReceipt)).ReadObject(file);
-                if (receipt == null || receipt.Id != id || !IsCurrentUser(receipt.AppKey) || !InSourceScope(receipt.Source)
-                    || !SamePath(Win32MigrationPlan.Normalize(receipt.Source), receipt.Source)
-                    || String.IsNullOrEmpty(receipt.Destination) || !SamePath(Win32MigrationPlan.Normalize(receipt.Destination), receipt.Destination)
-                    || !ValidKey(receipt.SourceKey) || !ValidKey(receipt.DestinationKey) || !ValidKey(receipt.LinkKey))
-                    throw new IOException("迁移记录无效。");
-                return receipt;
-            }
+            using (var file = File.OpenRead(record)) return ReadReceipt(id, file);
+        }
+
+        internal Win32MigrationReceipt ReadReceipt(Guid id, Stream file)
+        {
+            if (file.Length > 65536) throw new IOException("迁移记录无效。");
+            var receipt = (Win32MigrationReceipt)new DataContractJsonSerializer(typeof(Win32MigrationReceipt)).ReadObject(file);
+            if (receipt == null || receipt.Id != id || !IsCurrentUser(receipt.AppKey) || !InSourceScope(receipt.Source)
+                || !SamePath(Win32MigrationPlan.Normalize(receipt.Source), receipt.Source)
+                || String.IsNullOrEmpty(receipt.Destination) || !SamePath(Win32MigrationPlan.Normalize(receipt.Destination), receipt.Destination)
+                || !ValidKey(receipt.SourceKey) || !ValidKey(receipt.DestinationKey) || !ValidKey(receipt.LinkKey))
+                throw new IOException("迁移记录无效。");
+            return receipt;
         }
 
         private string RecordPath(Guid id) { return Path.Combine(journal, id.ToString("N") + ".json"); }

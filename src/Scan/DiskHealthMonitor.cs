@@ -35,6 +35,7 @@ namespace DiskDesk
         public long? MediaErrors { get; set; }
         public bool HasReliabilityCounter { get; set; }
         public string DegradedReason { get; set; }
+        internal string TelemetryWarning { get; set; }
         public string DataSourceNote { get; set; }
 
         public DiskHealthLevel Level { get; set; }
@@ -579,6 +580,7 @@ namespace DiskDesk
             }
 
             var warningReasons = new List<string>();
+            if (!String.IsNullOrEmpty(info.TelemetryWarning)) warningReasons.Add(info.TelemetryWarning);
             if (info.PhysicalHealthStatus == 1)
                 warningReasons.Add("Windows 存储子系统报告磁盘状态警告（Warning）");
             if (info.WearPercent.HasValue && info.WearPercent.Value >= 90)

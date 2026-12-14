@@ -125,6 +125,7 @@ internal static class CleanupChecks
         BuildArtifactCleanerChecks(root);
         RepoSlimEnhancementChecks(root);
         BuildArtifactV121Checks(root);
+        FinalGuardChecks(root);
         Console.WriteLine("PASS: dry run keeps all files, ignores unapproved files, reports changed files, and leaves the plan usable.");
         Console.WriteLine("PASS: immutable selection, no preview writes, replacements, modified/locked files, exact deletion counts, free-space readings, cancellation, plan single use.");
     }
@@ -576,7 +577,7 @@ internal static class CleanupChecks
             {
                 midBatchBlocked = true;
             }
-            Require(midBatchBlocked && !Directory.Exists(venvDir) && File.Exists(gradleJar),
+            Require(midBatchBlocked && File.Exists(venvFile) && File.Exists(venvCfg) && File.Exists(gradleJar),
                 "Mid-batch protection failure must throw IOException and preserve subsequent artifact directories.");
 
             Console.WriteLine("PASS: build artifact cleaner enforces Fail-Closed guards, marker checks, freshness, junction/hardlink isolation, DryRun, cancellation, and safe deletion.");
@@ -1242,6 +1243,53 @@ internal static class CleanupChecks
             }
         }
         Console.WriteLine("PASS: keeper loss, mutation, replacement, late loss, writer exclusion, fallback and pinning.");
+    }
+
+    private static void FinalGuardChecks(string root)
+    {
+        var env = new DuplicatePathEnvironment { BlockGenericUsersAppData = false };
+        var token = CancellationToken.None;
+        foreach (var mode in new[] { "repo", "worktree", "lateRepo", "lateGit", "marker", "newMarker", "protect", "swap", "exclude" })
+        {
+            var workspace = Directory.CreateDirectory(Path.Combine(root, "guard-" + mode)).FullName;
+            var project = Directory.CreateDirectory(Path.Combine(workspace, "app")).FullName;
+            var mods = Directory.CreateDirectory(Path.Combine(project, "node_modules")).FullName;
+            var pkg = Directory.CreateDirectory(Path.Combine(mods, "pkg")).FullName;
+            var file = Path.Combine(pkg, "source.js");
+            var marker = Path.Combine(project, "package.json");
+            File.WriteAllText(marker, "{}");
+            File.WriteAllText(file, "source");
+            File.WriteAllText(Path.Combine(mods, "clean.js"), "abc");
+            var git = Path.Combine(pkg, ".git");
+            if (mode == "repo") WriteGitIndexV2(Path.Combine(Directory.CreateDirectory(git).FullName, "index"), "source.js");
+            if (mode == "worktree") File.WriteAllText(git, "gitdir: ../unavailable");
+            var policy = new DirectoryProtection();
+            var scan = BuildArtifactCleaner.Scan(workspace, token, null, env, () => policy);
+            var plan = BuildArtifactCleaner.Prepare(scan, new[] { scan.Items.Single(i => i.Path == mods) });
+            if (mode == "exclude") plan.LockedItems.Single().Files.Single(f => f.Path == file).Excluded = true;
+            if (mode == "repo" || mode == "worktree" || mode == "exclude")
+                Require(BuildArtifactCleaner.DryRun(plan, token).EligibleBytes == 3, "Incorrect preview " + mode);
+            if (mode == "protect") policy = new DirectoryProtection(new[] { pkg });
+            if (mode == "swap") { Directory.Move(pkg, pkg + "-old"); Directory.CreateDirectory(pkg); }
+            BuildArtifactCleaner.Execute(plan, token, message =>
+            {
+                if (mode == "lateRepo") Directory.CreateDirectory(git);
+                if (mode == "lateGit") WriteGitIndexV2(Path.Combine(Directory.CreateDirectory(Path.Combine(project, ".git")).FullName, "index"), "node_modules/pkg/source.js");
+                if (mode == "marker") File.Delete(marker);
+                if (mode == "newMarker") File.WriteAllText(marker, "changed");
+            });
+            Require(Directory.Exists(pkg) && (mode == "swap" ? File.Exists(Path.Combine(pkg + "-old", "source.js")) :
+                File.Exists(file)), "Deleted protected data " + mode);
+        }
+        var dup = Directory.CreateDirectory(Path.Combine(root, "late-dup")).FullName;
+        foreach (var f in new[] { "a", "b", "c" }) File.WriteAllBytes(Path.Combine(dup, f), new byte[4096]);
+        var current = new DirectoryProtection();
+        var found = DuplicateFinder.Scan(dup, 512, token, null, env, () => current);
+        var selected = found.Groups.Single().Entries.Take(2).ToList();
+        var result = DuplicateFinder.Execute(DuplicateFinder.Prepare(found, selected), token,
+            msg => current = new DirectoryProtection(new[] { dup }));
+        Require(result.Deleted == 0 && Directory.GetFiles(dup).Length == 3, "Must refresh protection after progress.");
+        Console.WriteLine("PASS: nested Git, late tracking, project marker, migration changes, directory replacement and exclusions.");
     }
 
     private static void BuildArtifactV121Checks(string root)

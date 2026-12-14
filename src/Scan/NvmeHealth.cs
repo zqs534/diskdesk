@@ -62,14 +62,25 @@ namespace DiskDesk
 
             // Validate core NVMe SMART/Health spec bounds and require non-zero core telemetry fields
             // so logs with zeroed telemetry + non-zero trailing reserved bytes are rejected.
-            if (kelvin < 200 || kelvin > 450) return false;
-            if (availableSpare > 100 || availableSpareThreshold > 100) return false;
+            bool temperatureValid = kelvin >= 200 && kelvin <= 450;
+            bool spareValid = availableSpare <= 100 && availableSpareThreshold <= 100;
             bool hasActiveIndicator = criticalWarning != 0 || availableSpare != 0 || nvmeWear != 0 ||
                 AnyNonZero(data, start + 32, 16) || AnyNonZero(data, start + 48, 16) ||
                 AnyNonZero(data, start + 112, 16) || AnyNonZero(data, start + 128, 16) ||
                 AnyNonZero(data, start + 160, 16);
             if (!hasActiveIndicator) return false;
 
+            // A missing sensor must not discard independent failure signals.
+            bool lowSpare = spareValid && availableSpare < availableSpareThreshold;
+            if (!temperatureValid || !spareValid)
+            {
+                disk.TelemetryWarning = "NVMe 温度或备用空间数据无效，请复核硬盘健康状态。";
+                if (criticalWarning == 0 && nvmeWear < 90 && !lowSpare &&
+                    !AnyNonZero(data, start + 160, 16)) return false;
+            }
+            else disk.TelemetryWarning = null;
+            if (lowSpare)
+                disk.TelemetryWarning = "NVMe 可用备用空间 " + availableSpare + "% 低于阈值 " + availableSpareThreshold + "%。";
             int celsius = kelvin - 273;
             // Power On Hours is an unsigned 128-bit counter. Never truncate or wrap it.
             ulong hoursLow = BitConverter.ToUInt64(data, start + 128);
@@ -86,7 +97,10 @@ namespace DiskDesk
             int? wmiWear = disk.WearPercent;
 
             var conflicts = new List<string>();
-            if (wmiWear.HasValue && ((wmiWear.Value == 0 && nvmeWear >= 10) || Math.Abs(nvmeWear - wmiWear.Value) >= 20))
+            bool crossesLimit = wmiWear.HasValue && (wmiWear.Value >= 90) != (nvmeWear >= 90);
+            if (crossesLimit && wmiWear.Value >= 90)
+                disk.TelemetryWarning += "WMI 磨损度已达 " + wmiWear.Value + "%，与 NVMe 警戒状态不一致。";
+            if (wmiWear.HasValue && (crossesLimit || (wmiWear.Value == 0 && nvmeWear >= 10) || Math.Abs(nvmeWear - wmiWear.Value) >= 20))
             {
                 conflicts.Add("磨损度 WMI " + wmiWear.Value.ToString(CultureInfo.InvariantCulture) +
                     "% vs NVMe " + nvmeWear.ToString(CultureInfo.InvariantCulture) + "%");
@@ -99,14 +113,14 @@ namespace DiskDesk
                 conflicts.Add("通电时长 WMI " + wmiHours.Value.ToString("N0", CultureInfo.InvariantCulture) +
                     "h vs NVMe " + nvmeHours.Value.ToString("N0", CultureInfo.InvariantCulture) + "h");
             }
-            if (wmiTemp.HasValue && Math.Abs(celsius - wmiTemp.Value) >= 15)
+            if (temperatureValid && wmiTemp.HasValue && Math.Abs(celsius - wmiTemp.Value) >= 15)
             {
                 conflicts.Add("温度 WMI " + wmiTemp.Value.ToString(CultureInfo.InvariantCulture) +
                     "°C vs NVMe " + celsius.ToString(CultureInfo.InvariantCulture) + "°C");
             }
 
             // Prefer validated NVMe raw telemetry over WMI counters when both exist.
-            disk.TemperatureCelsius = celsius;
+            if (temperatureValid) disk.TemperatureCelsius = celsius;
             if (nvmeHours.HasValue) disk.PowerOnHours = nvmeHours.Value;
             disk.WearPercent = nvmeWear;
             disk.MediaErrors = nvmeMediaErrors;

@@ -150,15 +150,36 @@ namespace DiskDesk
                 ReadOwnedDirectory(parentHandle, parent, null);
                 if (ReadOwnedDirectory(handle, source, junctionTarget).Key != key)
                     throw new IOException("待切换的目录身份已改变：" + source);
-                var name = Encoding.Unicode.GetBytes(@"\\?\" + destination);
-                int lengthOffset = 2 * IntPtr.Size;
-                int nameOffset = lengthOffset + sizeof(uint);
-                var info = new byte[nameOffset + name.Length];
-                Buffer.BlockCopy(BitConverter.GetBytes(name.Length), 0, info, lengthOffset, sizeof(uint));
-                Buffer.BlockCopy(name, 0, info, nameOffset, name.Length);
-                if (!RenameByHandle(handle, 3, info, (uint)info.Length))
-                    throw new IOException("无法切换目录 " + source + " · " + new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()).Message);
+                RenameHandle(handle, source, destination);
             }
+        }
+
+        internal static void DiscardStagedReceipt(FileStream stream, string path)
+        {
+            CopyObject current;
+            var handle = stream.SafeFileHandle;
+            if (ReadHandle(handle, false, out current) && HasPath(handle, path) && current.links == 1)
+                DeleteOnClose(handle, current.attributes);
+        }
+
+        internal static void PublishReceipt(FileStream stream, string source, string destination)
+        {
+            ReadStream(stream, source);
+            if (!String.Equals(Path.GetDirectoryName(source), Path.GetDirectoryName(destination), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("迁移记录目录发生变化。");
+            RenameHandle(stream.SafeFileHandle, source, destination);
+        }
+
+        private static void RenameHandle(SafeFileHandle handle, string source, string destination)
+        {
+            var name = Encoding.Unicode.GetBytes(@"\\?\" + destination);
+            int lengthOffset = 2 * IntPtr.Size;
+            int nameOffset = lengthOffset + sizeof(uint);
+            var info = new byte[nameOffset + name.Length];
+            Buffer.BlockCopy(BitConverter.GetBytes(name.Length), 0, info, lengthOffset, sizeof(uint));
+            Buffer.BlockCopy(name, 0, info, nameOffset, name.Length);
+            if (!RenameByHandle(handle, 3, info, (uint)info.Length))
+                throw new IOException("无法重命名 " + source + " · " + new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()).Message);
         }
 
         private static CopyObject ReadOwnedDirectory(SafeFileHandle handle, string path, string junctionTarget)
