@@ -573,6 +573,11 @@ namespace DiskDesk
                     reason = "存在多处硬链接，安全保留";
                     return false;
                 }
+                if (!SingleStream(handle))
+                {
+                    reason = "存在附加数据流或无法确认文件流";
+                    return false;
+                }
                 return true;
             }
         }
@@ -586,6 +591,7 @@ namespace DiskDesk
                 uint links;
                 if (!InspectWithLinks(handle, path, true, out current, out links, true) || !current.Matches(expected))
                     return "文件身份或内容在预览后已发生变化";
+                if (!SingleStream(handle)) return "存在附加数据流或无法确认文件流";
                 return null;
             }
         }
@@ -602,6 +608,7 @@ namespace DiskDesk
                     return "文件自预览后已变化或存在多处硬链接，已安全跳过";
                 var block = check();
                 if (block != null) return block;
+                if (!SingleStream(handle)) return "存在附加数据流或无法确认文件流";
                 deletedBytes = current.Bytes;
                 if ((current.attributes & (uint)FileAttributes.ReadOnly) != 0)
                 {

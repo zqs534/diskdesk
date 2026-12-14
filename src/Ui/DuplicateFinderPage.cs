@@ -342,7 +342,8 @@ namespace DiskDesk
         private Border DuplicateOutcomeCard(DuplicateDeleteOutcome outcome)
         {
             var body = new StackPanel();
-            body.Children.Add(ui.Pill(outcome.Cancelled ? "去重已停止" : "安全去重完成", outcome.Cancelled ? "BadgeWarning" : "BadgeSuccess"));
+            bool stopped = outcome.Cancelled || outcome.Failure != null;
+            body.Children.Add(ui.Pill(stopped ? "去重已停止" : "安全去重完成", stopped ? "BadgeWarning" : "BadgeSuccess"));
             ui.LabelIn(body, "实际删除 " + outcome.Deleted + " 个重复副本，释放逻辑空间 " + Units.Size(outcome.DeletedBytes) +
                 " · 跳过 " + outcome.Skipped + " 个" + (outcome.NotProcessed > 0 ? " · 未处理 " + outcome.NotProcessed + " 个" : ""),
                 14, ui.Ink, new Thickness(0, 8, 0, 0), true);
@@ -532,8 +533,8 @@ namespace DiskDesk
                 if (duplicateOperation != operation) return;
                 duplicateOutcome = outcome;
                 RemoveDeletedEntriesFromScan(plan, outcome);
-                duplicateStatusDanger = false;
-                duplicateStatus = outcome.Cancelled
+                duplicateStatusDanger = outcome.Failure != null;
+                duplicateStatus = outcome.Failure != null ? "去重已中断，已删除 " + outcome.Deleted + " 个文件。" + outcome.Failure : outcome.Cancelled
                     ? "已停止删除：已删除 " + outcome.Deleted + " 个，未处理 " + outcome.NotProcessed + " 个。"
                     : "安全去重完成：已删除 " + outcome.Deleted + " 个副本，释放 " + Units.Size(outcome.DeletedBytes) + "。";
             }

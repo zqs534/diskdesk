@@ -135,6 +135,17 @@ internal static class ExpansionChecks
         var win32Plan = Win32MigrationPlan.Create(appsArray, app.Key, "", target, CancellationToken.None);
         var win32Receipt = win32.Execute(win32Plan, apps, CancellationToken.None, null);
         var receiptJson = Path.Combine(journal, win32Receipt.Id.ToString("N") + ".json");
+        var originalRecord = File.ReadAllBytes(receiptJson);
+        bool collision = false;
+        try
+        {
+            typeof(Win32Migration).GetMethod("Save", System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic).Invoke(win32, new object[] { win32Receipt });
+        }
+        catch (System.Reflection.TargetInvocationException ex) { collision = ex.InnerException is IOException; }
+        Require(collision && File.ReadAllBytes(receiptJson).SequenceEqual(originalRecord) &&
+            Directory.GetFiles(journal, "*.tmp").Length == 0, "Atomic receipt publication overwrote a record or leaked staging.");
+        Console.WriteLine("PASS: 08 Win32 receipt collision and staged cleanup.");
         var portable = Directory.CreateDirectory(Path.Combine(fixture, "portable", "win32-migrations")).FullName;
         var name = Path.GetFileName(receiptJson);
         File.Copy(receiptJson, Path.Combine(portable, name));
@@ -291,6 +302,28 @@ internal static class ExpansionChecks
         Require(File.Exists(dup1) && File.Exists(dup2) && File.Exists(staleFile) &&
             File.Exists(artifactLib) && File.Exists(migratedAppFile) && File.Exists(backupAppFile),
             "All fail-closed blocks must preserve software files, cleanup files, build artifacts, and duplicate candidates.");
+        win32.Rollback(win32Receipt, apps, CancellationToken.None);
+        var retryRoot = Directory.CreateDirectory(Path.Combine(fixture, "retry-import")).FullName;
+        var retryJournal = Directory.CreateDirectory(Path.Combine(retryRoot, "win32-migrations")).FullName;
+        var retryData = Path.Combine(fixture, "retry-data");
+        var retryRecord = Path.Combine(retryJournal, name);
+        var localRecord = Path.Combine(retryData, "win32-migrations", name);
+        File.Copy(receiptJson, retryRecord);
+        File.WriteAllText(retryRecord + ".restored", "");
+        using (File.Open(retryRecord + ".restored", FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var incomplete = PortableDataImporter.Import(retryRoot, retryData);
+            Require(incomplete.CopiedFiles == 1 && incomplete.FailedItems.Count == 1, "Expected incomplete marker import.");
+        }
+        File.WriteAllText(localRecord + ".cleaned", "");
+        Require(PortableDataImporter.Import(retryRoot, retryData).CopiedFiles == 0, "Mutually exclusive marker accepted.");
+        File.Delete(localRecord + ".cleaned");
+        File.AppendAllText(localRecord, " ");
+        Require(PortableDataImporter.Import(retryRoot, retryData).CopiedFiles == 0, "Different receipt accepted.");
+        File.WriteAllBytes(localRecord, originalRecord);
+        Require(PortableDataImporter.Import(retryRoot, retryData).CopiedFiles == 1 && File.Exists(localRecord + ".restored") &&
+            PortableDataImporter.Import(retryRoot, retryData).CopiedFiles == 0, "Matching marker retry not idempotent.");
+        Console.WriteLine("PASS: 07 matching receipt marker retry and conflicts.");
         Console.WriteLine("PASS: fail-closed migration protection blocks locked or corrupted records across scan, preview, dry-run, and execution.");
     }
 
@@ -650,6 +683,7 @@ function New-Partition {
         throw 'Incorrect new-partition parameters'
     }
     $script:steps += 'create'
+    if ($script:mode -eq 'create-error') { throw 'create failed after submission' }
     $script:fresh = [pscustomobject]@{ Guid='{32580d0a-702e-4b52-bb29-6dd8b737fb2b}'; DiskId='\\?\SCSI#device-fixture'; Offset=$Offset; Size=$Size; GptType=$GptType; DriveLetter='G' }
     $script:currentVolume = [pscustomobject]@{ DriveLetter='G'; FileSystem=''; FileSystemType='Unknown' }
     if ($script:mode -eq 'already-formatted') { $script:currentVolume.FileSystem = 'NTFS' }
@@ -658,6 +692,7 @@ function New-Partition {
 function Get-Volume {
     param($Partition)
     if ($Partition.Guid -ne '{32580d0a-702e-4b52-bb29-6dd8b737fb2b}') { throw 'Queried an existing volume' }
+    if ($script:mode -eq 'query-error' -and $script:currentVolume.FileSystem -eq 'NTFS') { throw 'query failed' }
     $script:currentVolume
 }
 function Format-Volume {
@@ -668,6 +703,7 @@ function Format-Volume {
         throw 'Formatting was not limited to the expected new raw volume'
     }
     $script:steps += 'format'
+    if ($script:mode -eq 'format-error') { throw 'format error' }
     $script:currentVolume.FileSystem = 'NTFS'
 }
 function Get-CimInstance {
@@ -701,10 +737,20 @@ function Set-Partition {
         var unconfirmed = PartitionCommands.InterpretCreateFailure('G', "[DISKDESK_STAGE:UNCONFIRMED] Windows 未返回可核对的格式化结果。");
         Require(notCreated.Stage == PartitionCreateStage.NotCreated && notCreated.StageLabel == "未创建" &&
             createdUnformatted.Stage == PartitionCreateStage.CreatedUnformatted && createdUnformatted.StageLabel == "已创建、未格式化" &&
-            unconfirmed.Stage == PartitionCreateStage.Unconfirmed && unconfirmed.StageLabel == "结果未确认" &&
+            unconfirmed.Stage == PartitionCreateStage.Unconfirmed && unconfirmed.StageLabel == "创建结果未确认" &&
             unconfirmed.Message.Contains("切勿直接重复创建") &&
             PartitionCommands.CreationScript.Contains("[DISKDESK_STAGE:UNCONFIRMED]"),
             "Partition creation failures must clearly distinguish NotCreated, CreatedUnformatted, and Unconfirmed.");
+        foreach (var mode in new[] { "create-error", "already-formatted", "format-error", "query-error" })
+        {
+            string message = WindowsPowerShell.Run(fakeStorage.Replace("SCENARIO", mode) + "\ntry {\n" +
+                PartitionCommands.CreationScript + "\n} catch { [Console]::Write($_.Exception.Message) }", 10000, creating);
+            var expectedStage = mode == "create-error" ? PartitionCreateStage.Unconfirmed :
+                mode == "already-formatted" ? PartitionCreateStage.CreatedUnformatted : PartitionCreateStage.FormatUnconfirmed;
+            Require(PartitionCommands.InterpretCreateFailure('G', message).Stage == expectedStage,
+                "Incorrect simulated partition failure stage: " + mode + " " + message);
+        }
+        Console.WriteLine("PASS: 10 partition submission and post-format read failures.");
         CheckPartitionScript(fakeStorage, "normal", PartitionCommands.LetterScript, changing, "ok:change");
         CheckPartitionScript(fakeStorage, "paging", PartitionCommands.LetterScript, changing, "blocked:");
         CheckPartitionScript(fakeStorage, "encrypted", PartitionCommands.LetterScript, changing, "blocked:");
@@ -916,12 +962,14 @@ function Set-Partition {
 
     private sealed class MemoryEnvironmentStore : IUserEnvironmentStore
     {
+        public bool RejectRead;
         public Action<string, string> BeforeSet;
         public readonly System.Collections.Generic.Dictionary<string, string> Values =
             new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         public string Get(string name)
         {
+            if (RejectRead) throw new IOException("fixture read failed");
             string value;
             return Values.TryGetValue(name, out value) ? value : null;
         }
@@ -1268,6 +1316,50 @@ function Set-Partition {
         Require(damaged.Restored && !damaged.CanRollback && damaged.RestoredAtUtc == null,
             "A damaged timestamp must not hide the record or permit repeat rollback.");
 
+        foreach (string mode in new[] { "restored", "unchanged", "external", "unknown" })
+        {
+            var work = Directory.CreateDirectory(Path.Combine(fixture, "rollback-" + mode)).FullName;
+            var srcCache = Directory.CreateDirectory(Path.Combine(work, "source")).FullName;
+            var dstCache = Directory.CreateDirectory(Path.Combine(work, "target")).FullName;
+            File.WriteAllText(Path.Combine(srcCache, "payload"), "data");
+            var store = new MemoryEnvironmentStore();
+            store.Set("PIP_CACHE_DIR", srcCache);
+            var instance = new DevCacheMigration(Path.Combine(work, "receipts"), store, paths);
+            var moved = instance.Execute(instance.Prepare("pip", dstCache, CancellationToken.None), CancellationToken.None);
+            store.BeforeSet = (key, value) =>
+            {
+                if (mode == "restored") store.Values[key] = value;
+                if (mode == "external") store.Values[key] = work;
+                if (mode == "unknown") store.RejectRead = true;
+                throw new IOException("fixture late failure");
+            };
+            if (mode == "restored")
+            {
+                Require(instance.Rollback(moved.Id, moved).Restored && instance.History().Single().Restored,
+                    "Committed rollback lost marker.");
+                var from = Directory.CreateDirectory(Path.Combine(work, "portable", "dev-cache-migrations")).FullName;
+                var destination = Path.Combine(work, "installed");
+                string receiptName = Path.GetFileName(moved.ReceiptPath);
+                File.Copy(moved.ReceiptPath, Path.Combine(from, receiptName));
+                Require(PortableDataImporter.Import(Path.GetDirectoryName(from), destination, store).CopiedFiles == 1,
+                    "Dev receipt fixture import.");
+                File.Copy(moved.ReceiptPath + ".restored", Path.Combine(from, receiptName + ".restored"));
+                store.Values[moved.EnvVar] = moved.Destination;
+                Require(PortableDataImporter.Import(Path.GetDirectoryName(from), destination, store).CopiedFiles == 0,
+                    "Active cache must not receive a restored marker.");
+                store.Values[moved.EnvVar] = srcCache;
+                Require(PortableDataImporter.Import(Path.GetDirectoryName(from), destination, store).CopiedFiles == 1,
+                    "Verified restored cache marker must be recoverable.");
+            }
+            else
+            {
+                var failure = ExpectAndReturn<IOException>(() => instance.Rollback(moved.Id, moved), "Must surface failure.");
+                store.RejectRead = false;
+                Require(failure.Message.Contains(mode == "external" ? "外部" : mode == "unknown" ? "无法回读" : "迁移值") &&
+                    !instance.History().Single().Restored, "Incorrect rollback status: " + mode);
+            }
+        }
+        Console.WriteLine("PASS: 09 rollback late errors and four readback states.");
         DevCachePublishFailureChecks(fixture, paths);
 
         // 10. Rollback when original directory was moved/deleted emits a clear warning while still restoring env var.

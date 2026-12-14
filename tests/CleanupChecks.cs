@@ -26,6 +26,17 @@ internal static class CleanupChecks
         var streams = DuplicateFinder.Scan(Path.Combine(root, "stream-check"), 512, CancellationToken.None,
             null, new DuplicatePathEnvironment { BlockGenericUsersAppData = false });
         Require(streams.ScannedFiles == 2 && streams.Groups.Count == 0, "Named streams must prevent duplicate deletion.");
+        FileIdentity observed;
+        uint links;
+        string why;
+        Require(!FileIdentity.TryReadArtifact(Path.Combine(root, "stream-check", "annotated.bin"), out observed, out links, out why)
+            && why.Contains("数据流"), "Artifact ADS must be rejected.");
+        var adsFile = Path.Combine(root, "stream-check", "annotated.bin");
+        long removedBytes;
+        Require(FileIdentity.VerifyArtifactUnchanged(adsFile, observed).Contains("数据流") &&
+            FileIdentity.DeleteArtifactVerified(adsFile, observed, out removedBytes, () => null).Contains("数据流") &&
+            removedBytes == 0 && File.Exists(adsFile), "Dry-run and handle deletion must independently reject ADS.");
+        Console.WriteLine("PASS: 01 artifact named stream protection.");
         Console.WriteLine("PASS: duplicate scan excludes files with independent named streams.");
         var guardedEngine = new CleanupEngine(new DiskScanner(), Path.GetPathRoot(root),
             new[] { new CleanupSource("temp", "Mock", Path.Combine(root, "D3DSCache")) }, false, root, name => false);
@@ -125,6 +136,7 @@ internal static class CleanupChecks
         BuildArtifactCleanerChecks(root);
         RepoSlimEnhancementChecks(root);
         BuildArtifactV121Checks(root);
+        AuditRegressionChecks(root);
         FinalGuardChecks(root);
         Console.WriteLine("PASS: dry run keeps all files, ignores unapproved files, reports changed files, and leaves the plan usable.");
         Console.WriteLine("PASS: immutable selection, no preview writes, replacements, modified/locked files, exact deletion counts, free-space readings, cancellation, plan single use.");
@@ -565,20 +577,11 @@ internal static class CleanupChecks
 
             // 6. Mid-batch Fail-Closed re-check halts before deleting the next artifact if protection becomes unverifiable.
             var midPlan = BuildArtifactCleaner.Prepare(scan, new[] { venvEntry, gitGradleEntry });
-            bool midBatchBlocked = false;
-            try
-            {
-                BuildArtifactCleaner.Execute(midPlan, CancellationToken.None, msg =>
-                {
-                    policy = DirectoryProtection.Unverifiable("模拟批量清理期间迁移记录被占用");
-                });
-            }
-            catch (IOException)
-            {
-                midBatchBlocked = true;
-            }
-            Require(midBatchBlocked && File.Exists(venvFile) && File.Exists(venvCfg) && File.Exists(gradleJar),
-                "Mid-batch protection failure must throw IOException and preserve subsequent artifact directories.");
+            var halted = BuildArtifactCleaner.Execute(midPlan, CancellationToken.None, msg =>
+                policy = DirectoryProtection.Unverifiable("模拟批量清理期间迁移记录被占用"));
+            Require(halted.Failure != null && halted.DeletedFiles == 0 && halted.NotProcessed == 2 &&
+                File.Exists(venvFile) && File.Exists(venvCfg) && File.Exists(gradleJar),
+                "Mid-batch protection failure must stop immediately and preserve both artifacts.");
 
             Console.WriteLine("PASS: build artifact cleaner enforces Fail-Closed guards, marker checks, freshness, junction/hardlink isolation, DryRun, cancellation, and safe deletion.");
         }
@@ -696,6 +699,8 @@ internal static class CleanupChecks
         // Assert aggregation (monoA and monoB each collapse to 1 group).
         var groupA = scan.Projects.Single(g => g.ProjectRoot == monoA);
         var groupB = scan.Projects.Single(g => g.ProjectRoot == monoB);
+        Require(groupA.Artifacts.All(a => !a.CanDelete), "Missing index must block every monorepo artifact.");
+        Console.WriteLine("PASS: 02 missing Git index blocks cleanup.");
         Require(groupA.Artifacts.Count == 2 && groupA.TotalBytes == 2048 &&
             groupB.Artifacts.Count == 2 && groupB.TotalBytes == 1536,
             "Monorepo sub-artifacts must aggregate to a single BuildArtifactProjectGroup.");
@@ -1245,6 +1250,73 @@ internal static class CleanupChecks
         Console.WriteLine("PASS: keeper loss, mutation, replacement, late loss, writer exclusion, fallback and pinning.");
     }
 
+    private static void AuditRegressionChecks(string root)
+    {
+        var env = new DuplicatePathEnvironment { BlockGenericUsersAppData = false };
+        var token = CancellationToken.None;
+        foreach (string mode in new[] { "late", "exclude", "changed", "complete", "partial" })
+        {
+            var folder = Directory.CreateDirectory(Path.Combine(root, "venv-" + mode)).FullName;
+            File.WriteAllText(Path.Combine(folder, "pyproject.toml"), "[project]");
+            var venv = Directory.CreateDirectory(Path.Combine(folder, ".venv")).FullName;
+            var lib = Directory.CreateDirectory(Path.Combine(venv, "Lib")).FullName;
+            var cfg = Path.Combine(venv, "pyvenv.cfg");
+            var first = Path.Combine(lib, "first.py");
+            var other = Path.Combine(lib, "other.py");
+            File.WriteAllText(cfg, "home=fixture");
+            File.WriteAllText(first, "old");
+            File.WriteAllText(other, "data");
+            var scan = BuildArtifactCleaner.Scan(folder, token, null, env, () =>
+                mode == "partial" && Directory.GetFiles(lib).Length == 1 ?
+                DirectoryProtection.Unverifiable("fixture stop") : new DirectoryProtection());
+            var plan = BuildArtifactCleaner.Prepare(scan, scan.Items);
+            if (mode == "changed") File.WriteAllText(first, "replacement");
+            var dry = BuildArtifactCleaner.DryRun(plan, token);
+            if (mode == "late") File.WriteAllText(Path.Combine(lib, "new.py"), "keep");
+            if (mode == "exclude") plan.LockedItems.Single().Files.Single(f => f.Path == first).Excluded = true;
+            if (mode == "changed" || mode == "exclude")
+                Require(plan.ActiveLockedFileCount == 1 && plan.ActiveLockedBytes == 4 &&
+                    (mode != "changed" || dry.EligibleBytes == 4), "Exclude invalid files and retained cfg from totals.");
+            var log = new CleanupAuditLog(Path.Combine(folder, "audit.json"));
+            var outcome = BuildArtifactCleaner.Execute(plan, token, null, log);
+            if (mode == "complete") Require(!Directory.Exists(venv), "Complete cleanup must remove cfg last.");
+            else Require(File.Exists(cfg), "Must preserve pyvenv.cfg: " + mode);
+            if (mode == "late") Require(File.Exists(Path.Combine(lib, "new.py")), "Late file deleted.");
+            if (mode == "partial")
+            {
+                string warning;
+                var audit = log.TryRead(out warning).Single();
+                Require(outcome.DeletedFiles == 1 && outcome.Failure != null && audit.DeletedCount == 1 &&
+                    audit.Details.Any(d => d.Contains("fixture stop")) && outcome.RemainingItems.ContainsKey(venv),
+                    "Interrupted artifact cleanup must retain the audit and remaining tree.");
+            }
+        }
+        Console.WriteLine("PASS: 04 late venv additions and complete cleanup.");
+        Console.WriteLine("PASS: 05 eligibility and marker accounting.");
+        var dup = Directory.CreateDirectory(Path.Combine(root, "audit-dup")).FullName;
+        foreach (var name in new[] { "a", "b", "c" }) File.WriteAllBytes(Path.Combine(dup, name), new byte[4096]);
+        var duplicates = DuplicateFinder.Scan(dup, 512, token, null, env, () =>
+            Directory.GetFiles(dup).Length < 3 ? DirectoryProtection.Unverifiable("dup stop") : new DirectoryProtection());
+        var dupLog = new CleanupAuditLog(Path.Combine(root, "dup-audit.json"));
+        var deleted = DuplicateFinder.Execute(DuplicateFinder.Prepare(duplicates, duplicates.Groups.Single().Entries.Take(2)),
+            token, null, dupLog);
+        string note;
+        var entry = dupLog.TryRead(out note).Single();
+        Require(deleted.Deleted == 1 && deleted.NotProcessed == 1 && deleted.Failure != null &&
+            entry.DeletedCount == 1 && entry.Details.Any(d => d.Contains("dup stop")), "Lost interrupted duplicate audit.");
+        Console.WriteLine("PASS: 06 both cleaners audit partial deletion and stop.");
+        var path = Path.Combine(root, "broken-audit.json");
+        var broken = new CleanupAuditLog(path);
+        File.WriteAllText(path, "{broken");
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            Require(broken.TryAppend(new CleanupAuditEntry { Module = "blocked" }) != null &&
+                File.ReadAllText(path) == "{broken", "Failed archive must not overwrite.");
+        Require(broken.TryAppend(new CleanupAuditEntry { Module = "new" }) != null &&
+            File.ReadAllText(Directory.GetFiles(root, "broken-audit.json.corrupt-*.bak").Single()) == "{broken" &&
+            broken.TryRead(out note).Single().Module == "new", "Corrupt archive missing.");
+        Console.WriteLine("PASS: 12 atomic audit archive and blocked archive.");
+    }
+
     private static void FinalGuardChecks(string root)
     {
         var env = new DuplicatePathEnvironment { BlockGenericUsersAppData = false };
@@ -1313,6 +1385,12 @@ internal static class CleanupChecks
         var gitRepo = Directory.CreateDirectory(Path.Combine(ws, "tracked-repo")).FullName;
         var gitDotDir = Directory.CreateDirectory(Path.Combine(gitRepo, ".git")).FullName;
         WriteGitIndexV2(Path.Combine(gitDotDir, "index"), "dist/app.js", "sub/bin/run.sh");
+        var corrupt = File.ReadAllBytes(Path.Combine(gitDotDir, "index"));
+        corrupt[74] ^= 1;
+        Require(GitIndexReader.ParseIndexBytes(gitRepo, gitDotDir, corrupt).IsUnverifiable, "Damaged index accepted.");
+        Require(GitIndexReader.ParseIndexBytes(gitRepo, gitDotDir, corrupt.Concat(new byte[12]).ToArray()).IsUnverifiable,
+            "Unknown digest accepted.");
+        Console.WriteLine("PASS: 03 Git checksum mismatch and unsupported digest.");
         File.WriteAllText(Path.Combine(gitRepo, "package.json"), "{}");
         var trackedDist = Directory.CreateDirectory(Path.Combine(gitRepo, "dist")).FullName;
         var trackedAppJs = Path.Combine(trackedDist, "app.js");
@@ -1345,7 +1423,7 @@ internal static class CleanupChecks
             bw.Write(new byte[] { (byte)'D', (byte)'I', (byte)'R', (byte)'C' });
             WriteUInt32BigEndian(bw, 4);
             WriteUInt32BigEndian(bw, 0);
-            bw.Write(new byte[20]);
+            using (var sha = System.Security.Cryptography.SHA1.Create()) bw.Write(sha.ComputeHash(ms.ToArray()));
             File.WriteAllBytes(Path.Combine(v4Git, "index"), ms.ToArray());
         }
         File.WriteAllText(Path.Combine(v4Repo, "package.json"), "{}");
@@ -1659,6 +1737,10 @@ internal static class CleanupChecks
         mixHits[0].Excluded = true;
         Require(mixPlan.ActiveLockedFileCount == 0 && mixPlan.HasAnyActionableItem,
             "Mixed plan with empty dir and all-excluded non-empty dir must remain actionable.");
+        Require(mixPlan.EmptyDirectories.SequenceEqual(new[] { mixEmptyMods }) &&
+            mixPlan.EmptySummary.Contains(mixEmptyMods) && !mixPlan.EmptySummary.Contains(mixNonEmptyMods) &&
+            !allExPlan.HasAnyActionableItem, "Only actionable empty directories may be listed.");
+        Console.WriteLine("PASS: 13 empty-only confirmation list and action state.");
         var mixOutcome = BuildArtifactCleaner.Execute(mixPlan, CancellationToken.None);
         Require(File.Exists(mixKeepJs) && Directory.Exists(mixNonEmptyMods) && !Directory.Exists(mixEmptyMods) &&
             mixOutcome.DeletedFiles == 0 && mixOutcome.DeletedItems == 1 && mixOutcome.SkippedItems == 1,
@@ -1705,7 +1787,7 @@ internal static class CleanupChecks
                 WriteUInt32BigEndian(bw, (uint)payload.Length);
                 if (payload.Length > 0) bw.Write(payload);
             }
-            bw.Write(new byte[20]);
+            using (var sha = System.Security.Cryptography.SHA1.Create()) bw.Write(sha.ComputeHash(ms.ToArray()));
             File.WriteAllBytes(indexPath, ms.ToArray());
         }
     }

@@ -390,7 +390,7 @@ namespace DiskDesk
                 if (hasValidPlan && artifactPlan != null)
                 {
                     if (artifactPlan.LockedFileCount > 0 && artifactPlan.ActiveLockedFileCount == 0)
-                        exclusionNote = " · 已排除全部锁定文件（已禁用删除）";
+                        exclusionNote = artifactPlan.HasAnyActionableItem ? " · 仅清理空目录" : " · 无可执行项目（已禁用删除）";
                     else if (artifactPlan.ExcludedLockedFileCount > 0)
                         exclusionNote = " · 预演待删 " + artifactPlan.ActiveLockedFileCount.ToString("N0") +
                             " 个文件（" + Units.Size(artifactPlan.ActiveLockedBytes) + "，已排除 " +
@@ -615,6 +615,8 @@ namespace DiskDesk
                 ui.LabelIn(body, "说明或跳过明细：", 12, ui.Muted, new Thickness(0, 6, 0, 4));
                 body.Children.Add(ui.List(dry.Details, 120));
             }
+            if (plan != null && plan.EmptyDirectories.Length > 0)
+                ui.LabelIn(body, plan.EmptySummary, 12, ui.Ink, new Thickness(0, 4, 0, 4), true);
             if (plan != null && plan.LockedFileCount > 0)
             {
                 var activeSummary = ui.Text("", 12, ui.Ink, true);
@@ -689,9 +691,9 @@ namespace DiskDesk
                     int excludedFiles = plan.ExcludedLockedFileCount;
                     if (activeFiles == 0)
                     {
-                        activeSummary.Foreground = ui.Brush("Danger");
-                        activeSummary.Text = "已锁定 " + plan.LockedFileCount.ToString("N0") +
-                            " 个文件，当前已全部排除保留（待删 0 个文件 / 0 B，已禁用删除按钮）。";
+                        activeSummary.Foreground = plan.HasAnyActionableItem ? ui.BlueInk : ui.Brush("Danger");
+                        activeSummary.Text = plan.HasAnyActionableItem ? "仅清理上列空目录，不删除任何文件。"
+                            : "没有可删除的文件或空目录，已禁用删除按钮。";
                     }
                     else
                     {
@@ -720,14 +722,17 @@ namespace DiskDesk
                             var itemFile = matched[i];
                             var rowLabel = new TextBlock
                             {
-                                Text = itemFile.SizeDisplay + "  ·  " + itemFile.RelativePath,
-                                Foreground = itemFile.Excluded ? ui.Muted : ui.Ink,
+                                Text = itemFile.SizeDisplay + "  ·  " + itemFile.RelativePath +
+                                    (!itemFile.EligibleAtDryRun ? "（校验未通过）" :
+                                    itemFile.MarkerOwner != null && !itemFile.Active && !itemFile.Excluded ? "（自动保留）" : ""),
+                                Foreground = itemFile.Active ? ui.Ink : ui.Muted,
                                 TextWrapping = TextWrapping.NoWrap
                             };
                             var cb = new CheckBox
                             {
-                                IsChecked = !itemFile.Excluded,
-                                IsEnabled = NativeIdle,
+                                IsChecked = itemFile.Active,
+                                IsEnabled = NativeIdle && itemFile.EligibleAtDryRun &&
+                                    (itemFile.MarkerOwner == null || itemFile.Active || itemFile.Excluded),
                                 Margin = new Thickness(2, 3, 2, 3),
                                 ToolTip = itemFile.Path,
                                 Content = rowLabel
@@ -737,12 +742,14 @@ namespace DiskDesk
                                 itemFile.Excluded = false;
                                 rowLabel.Foreground = ui.Ink;
                                 updateHeader();
+                                rebuildList();
                             };
                             cb.Unchecked += (sender, args) =>
                             {
                                 itemFile.Excluded = true;
                                 rowLabel.Foreground = ui.Muted;
                                 updateHeader();
+                                rebuildList();
                             };
                             listHost.Children.Add(cb);
                         }
@@ -788,8 +795,9 @@ namespace DiskDesk
         private Border BuildArtifactOutcomeCard(BuildArtifactDeleteOutcome outcome)
         {
             var body = new StackPanel();
-            body.Children.Add(ui.Pill(outcome.Cancelled ? "产物清理已停止" : "构建产物清理完成",
-                outcome.Cancelled ? "BadgeWarning" : "BadgeSuccess"));
+            bool stopped = outcome.Cancelled || outcome.Failure != null;
+            body.Children.Add(ui.Pill(stopped ? "产物清理已停止" : "构建产物清理完成",
+                stopped ? "BadgeWarning" : "BadgeSuccess"));
             ui.LabelIn(body, "已清理产物目录 " + outcome.DeletedItems + " 项（删除 " + outcome.DeletedFiles.ToString("N0") +
                 " 个文件 / " + outcome.DeletedDirectories.ToString("N0") + " 个子目录，释放逻辑空间 " +
                 Units.Size(outcome.DeletedBytes) + "）· 跳过产物项 " + outcome.SkippedItems +
@@ -964,7 +972,7 @@ namespace DiskDesk
             if (!plan.HasAnyActionableItem)
             {
                 artifactStatusDanger = true;
-                artifactStatus = "所有已锁定文件均已取消勾选（已排除保留），未执行任何删除。";
+                artifactStatus = "没有可删除的文件或空目录。";
                 Render();
                 return;
             }
@@ -974,6 +982,7 @@ namespace DiskDesk
             int excludedFiles = plan.ExcludedLockedFileCount;
             var summary = "工作区目录：" + artifactScan.Root +
                 "\n涉及产物目录：" + plan.Items.Count + " 项" +
+                (plan.EmptyDirectories.Length == 0 ? "" : "\n" + plan.EmptySummary) +
                 "\n本次将删除：" + activeFiles.ToString("N0") + " 个已锁定文件（预计释放 " + Units.Size(activeBytes) + "）" +
                 (excludedFiles > 0 ? "\n已排除保留：" + excludedFiles.ToString("N0") + " 个文件及其所在目录将完好保留" : "") +
                 (plan.KeepRustRelease ? "\nRust 保护：已开启保留 target\\release 与交叉编译 release 产物" : "") +
@@ -1010,8 +1019,8 @@ namespace DiskDesk
                 if (artifactOperation != operation) return;
                 artifactOutcome = outcome;
                 RemoveDeletedArtifactsFromScan(outcome);
-                artifactStatusDanger = false;
-                artifactStatus = outcome.Cancelled
+                artifactStatusDanger = outcome.Failure != null;
+                artifactStatus = outcome.Failure != null ? "清理已中断，已删除 " + outcome.DeletedFiles + " 个文件。" + outcome.Failure : outcome.Cancelled
                     ? "已停止清理：已删除 " + outcome.DeletedItems + " 项产物（" + outcome.DeletedFiles + " 个文件），未处理 " + outcome.NotProcessed + " 项。"
                     : "构建产物清理完成：已清理 " + outcome.DeletedItems + " 项（" + outcome.DeletedFiles + " 个文件），释放 " + Units.Size(outcome.DeletedBytes) + "。";
                 if (page == "清理审计") LoadCleanupAudit(render: false);

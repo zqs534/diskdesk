@@ -145,6 +145,7 @@ namespace DiskDesk
         NotCreated,
         CreatedUnformatted,
         Unconfirmed,
+        FormatUnconfirmed,
         Completed
     }
 
@@ -177,6 +178,7 @@ namespace DiskDesk
         }
 
         private const string CreatedUnformattedMarker = "[DISKDESK_STAGE:CREATED_UNFORMATTED]";
+        private const string FormatMarker = "[DISKDESK_STAGE:FORMAT_UNCONFIRMED]";
         private const string UnconfirmedMarker = "[DISKDESK_STAGE:UNCONFIRMED]";
 
         public static void Create(NewDataPartitionPlan plan)
@@ -188,12 +190,18 @@ namespace DiskDesk
 
         public static PartitionCreateResult CreateWithResult(NewDataPartitionPlan plan)
         {
+            bool dispatched = false;
             try
             {
                 EnsureElevated();
                 var disks = DiskLayout.ReadDisks(CancellationToken.None);
                 plan.Verify(disks, AvailableLetters(disks));
-                WindowsPowerShell.Run(StorageModule + CreationScript, parameters: CreationParameters(plan));
+                var parameters = CreationParameters(plan);
+                dispatched = true;
+                var result = WindowsPowerShell.Run(StorageModule + CreationScript +
+                    "\n[Console]::Write('DISKDESK_CREATE_CONFIRMED')", parameters: parameters);
+                if (result != "DISKDESK_CREATE_CONFIRMED")
+                    return InterpretCreateFailure(plan.Letter, UnconfirmedMarker + "未收到最终确认。");
                 return new PartitionCreateResult
                 {
                     Stage = PartitionCreateStage.Completed,
@@ -203,13 +211,25 @@ namespace DiskDesk
             }
             catch (Exception error)
             {
-                return InterpretCreateFailure(plan.Letter, error.Message);
+                string message = error.Message;
+                if (dispatched && message.IndexOf("[DISKDESK_STAGE:", StringComparison.Ordinal) < 0)
+                    message = UnconfirmedMarker + message;
+                return InterpretCreateFailure(plan.Letter, message);
             }
         }
 
         internal static PartitionCreateResult InterpretCreateFailure(char letter, string errorMessage)
         {
-            var raw = errorMessage ?? "";
+            var raw = (errorMessage ?? "").Replace("[DISKDESK_STAGE:NOT_CREATED]", "");
+            int formatIdx = raw.IndexOf(FormatMarker, StringComparison.Ordinal);
+            if (formatIdx >= 0)
+                return new PartitionCreateResult
+                {
+                    Stage = PartitionCreateStage.FormatUnconfirmed,
+                    StageLabel = "格式化结果未确认",
+                    Message = "格式化结果未确认，请刷新卷状态，切勿重复创建或格式化。" +
+                        raw.Substring(formatIdx + FormatMarker.Length).Trim()
+                };
             int unconfirmedIdx = raw.IndexOf(UnconfirmedMarker, StringComparison.Ordinal);
             if (unconfirmedIdx >= 0)
             {
@@ -217,7 +237,7 @@ namespace DiskDesk
                 return new PartitionCreateResult
                 {
                     Stage = PartitionCreateStage.Unconfirmed,
-                    StageLabel = "结果未确认",
+                    StageLabel = "创建结果未确认",
                     Message = "状态：结果未确认 — 操作可能已部分生效但结果未确认，请先刷新磁盘布局核对，切勿直接重复创建" +
                         (detail.Length > 0 ? "（" + detail + "）" : "") + "。"
                 };
@@ -336,17 +356,21 @@ function Assert-FreeLetter {
 Assert-FreeLetter
 ";
 
-        internal const string CreationScript = Header + @"
+        internal const string CreationScript = "try {\n" + Header + @"
 $end = $start + $length
 $prior = @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)
 if ($prior.Count -ne $disk.NumberOfPartitions -or $disk.LargestFreeExtent -lt $length -or $end -gt ($disk.Size - 1MB) -or
     @($prior | Where-Object { $_.Offset -lt $end -and ($_.Offset + $_.Size) -gt $start }).Count -ne 0) {
     throw '所选区域已不满足新建分区条件。'
 }
-$created = @(New-Partition -InputObject $disk -Offset $start -Alignment 1MB -Size $length -GptType $basicData -DriveLetter $letter)
+} catch { throw ('[DISKDESK_STAGE:NOT_CREATED] ' + $_.Exception.Message) }
+try {
+    $created = @(New-Partition -InputObject $disk -Offset $start -Alignment 1MB -Size $length -GptType $basicData -DriveLetter $letter)
+} catch { throw ('[DISKDESK_STAGE:UNCONFIRMED] ' + $_.Exception.Message) }
 if ($created.Count -ne 1 -or -not $created[0].Guid -or @($prior.Guid) -contains $created[0].Guid) {
     throw '[DISKDESK_STAGE:UNCONFIRMED] 无法核对 Windows 新建的分区。请刷新磁盘布局核对。'
 }
+$formatSubmitted = $false
 try {
     $newPartition = @(Get-Partition -DiskNumber $disk.Number | Where-Object Guid -eq $created[0].Guid)
     if ($newPartition.Count -ne 1 -or $newPartition[0].DiskId -ne $devicePath -or $newPartition[0].Offset -ne $start -or
@@ -359,14 +383,15 @@ try {
         [string]$newVolume[0].FileSystemType -notin @('', 'RAW', 'Unknown')) {
         throw '无法确认新建分区仍为空白，已停止格式化。'
     }
+    $formatSubmitted = $true
     Format-Volume -InputObject $newVolume[0] -FileSystem NTFS -NewFileSystemLabel $env:DISKDESK_VOLUME_LABEL -Confirm:$false | Out-Null
     $formatted = @(Get-Volume -Partition $newPartition[0])
     if ($formatted.Count -ne 1 -or $formatted[0].DriveLetter -ne $letter -or $formatted[0].FileSystem -ne 'NTFS') {
-        throw '[DISKDESK_STAGE:UNCONFIRMED] Windows 未返回可核对的格式化结果。请刷新磁盘布局。'
+        throw 'Windows 未返回可核对的格式化结果。请刷新磁盘布局。'
     }
 } catch {
     $msg = $_.Exception.Message
-    if ($msg.IndexOf('[DISKDESK_STAGE:', [StringComparison]::Ordinal) -ge 0) { throw $msg }
+    if ($formatSubmitted) { throw ('[DISKDESK_STAGE:FORMAT_UNCONFIRMED] ' + $msg) }
     throw ('[DISKDESK_STAGE:CREATED_UNFORMATTED] ' + $msg)
 }
 ";

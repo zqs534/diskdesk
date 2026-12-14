@@ -49,6 +49,7 @@ namespace DiskDesk
         {
             get
             {
+                if (NotProcessedCount > 0 && !Cancelled) return "已中断";
                 if (Cancelled) return "已中途停止";
                 if (SkippedCount > 0) return "部分跳过";
                 return "已完成";
@@ -104,12 +105,25 @@ namespace DiskDesk
                 using (AcquireLock())
                 {
                     var normalized = NormalizeEntry(entry);
-                    var list = ReadCore(true);
+                    string archive = null;
+                    List<CleanupAuditEntry> list;
+                    try { list = ReadCore(FileShare.Read); }
+                    catch (Exception error)
+                    {
+                        if (!(error is SerializationException || error is System.Xml.XmlException ||
+                            error is InvalidDataContractException)) throw;
+                        EnsureSafeTargetPath();
+                        archive = FilePath + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture)
+                            + "-" + Guid.NewGuid().ToString("N") + ".bak";
+                        File.Move(FilePath, archive);
+                        list = new List<CleanupAuditEntry>();
+                    }
                     list.Insert(0, normalized);
                     list.Sort((a, b) => String.Compare(b.TimestampUtc ?? "", a.TimestampUtc ?? "", StringComparison.Ordinal));
                     if (list.Count > MaxEntries)
                         list.RemoveRange(MaxEntries, list.Count - MaxEntries);
                     WriteAtomicCore(list);
+                    if (archive != null) return "原清理日志损坏，已归档至 " + archive;
                 }
                 return null;
             }
@@ -146,12 +160,12 @@ namespace DiskDesk
                 {
                     using (lockStream)
                     {
-                        list = ReadCore(false, FileShare.Read);
+                        list = ReadCore(FileShare.Read);
                     }
                 }
                 else
                 {
-                    list = ReadCore(false, FileShare.ReadWrite);
+                    list = ReadCore(FileShare.ReadWrite);
                 }
                 list.Sort((a, b) => String.Compare(b.TimestampUtc ?? "", a.TimestampUtc ?? "", StringComparison.Ordinal));
                 if (list.Count > MaxEntries)
@@ -225,46 +239,23 @@ namespace DiskDesk
             return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         }
 
-        private List<CleanupAuditEntry> ReadCore(bool tolerateCorruption)
-        {
-            return ReadCore(tolerateCorruption, FileShare.Read);
-        }
-
-        private List<CleanupAuditEntry> ReadCore(bool tolerateCorruption, FileShare share)
+        private List<CleanupAuditEntry> ReadCore(FileShare share)
         {
             if (!File.Exists(FilePath)) return new List<CleanupAuditEntry>();
-            try
+            using (var stream = new FileStream(FilePath, FileMode.Open, FileAccess.Read, share))
             {
-                using (var stream = new FileStream(FilePath, FileMode.Open, FileAccess.Read, share))
+                if (stream.Length == 0) throw new SerializationException("清理日志为空。");
+                var serializer = new DataContractJsonSerializer(typeof(CleanupAuditDocument));
+                var doc = (CleanupAuditDocument)serializer.ReadObject(stream);
+                if (doc == null || doc.Entries == null) throw new SerializationException("清理日志缺少记录。");
+                var clean = new List<CleanupAuditEntry>(doc.Entries.Count);
+                foreach (var item in doc.Entries)
                 {
-                    if (stream.Length == 0) return new List<CleanupAuditEntry>();
-                    var serializer = new DataContractJsonSerializer(typeof(CleanupAuditDocument));
-                    var doc = (CleanupAuditDocument)serializer.ReadObject(stream);
-                    if (doc == null || doc.Entries == null) return new List<CleanupAuditEntry>();
-                    var clean = new List<CleanupAuditEntry>(doc.Entries.Count);
-                    foreach (var item in doc.Entries)
-                    {
-                        if (item == null) continue;
-                        if (item.Details == null) item.Details = new List<string>();
-                        clean.Add(item);
-                    }
-                    return clean;
+                    if (item == null) continue;
+                    if (item.Details == null) item.Details = new List<string>();
+                    clean.Add(item);
                 }
-            }
-            catch (SerializationException)
-            {
-                if (!tolerateCorruption) throw;
-                return new List<CleanupAuditEntry>();
-            }
-            catch (System.Xml.XmlException)
-            {
-                if (!tolerateCorruption) throw;
-                return new List<CleanupAuditEntry>();
-            }
-            catch (InvalidDataContractException)
-            {
-                if (!tolerateCorruption) throw;
-                return new List<CleanupAuditEntry>();
+                return clean;
             }
         }
 

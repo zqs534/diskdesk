@@ -44,6 +44,12 @@ namespace DiskDesk
             }
         }
 
+        // A century of continuous operation is already beyond the age of any supported drive.
+        internal static long? ValidHours(long? value)
+        {
+            return value.HasValue && value.Value >= 0 && value.Value <= 100L * 366 * 24 ? value : null;
+        }
+
         internal static bool Parse(byte[] data, int count, DiskHealthInfo disk)
         {
             if (data == null || count < Header + Page || count > data.Length ||
@@ -85,7 +91,8 @@ namespace DiskDesk
             // Power On Hours is an unsigned 128-bit counter. Never truncate or wrap it.
             ulong hoursLow = BitConverter.ToUInt64(data, start + 128);
             ulong hoursHigh = BitConverter.ToUInt64(data, start + 136);
-            long? nvmeHours = (hoursHigh == 0 && hoursLow <= (ulong)Int64.MaxValue) ? (long?)hoursLow : null;
+            long? nvmeHours = hoursHigh == 0 && hoursLow <= (ulong)Int64.MaxValue ? ValidHours((long)hoursLow) : null;
+            if (!nvmeHours.HasValue) disk.TelemetryWarning += "NVMe 通电时间异常，已忽略。";
 
             // Media and Data Integrity Errors is an unsigned 128-bit counter at bytes 160..175.
             ulong mediaLow = BitConverter.ToUInt64(data, start + 160);
@@ -93,7 +100,8 @@ namespace DiskDesk
             long nvmeMediaErrors = (mediaHigh != 0 || mediaLow > (ulong)Int64.MaxValue) ? Int64.MaxValue : (long)mediaLow;
 
             int? wmiTemp = disk.TemperatureCelsius;
-            long? wmiHours = disk.PowerOnHours;
+            long? wmiHours = ValidHours(disk.PowerOnHours);
+            disk.PowerOnHours = wmiHours;
             int? wmiWear = disk.WearPercent;
 
             var conflicts = new List<string>();
@@ -107,13 +115,16 @@ namespace DiskDesk
             }
             if (wmiHours.HasValue && nvmeHours.HasValue &&
                 ((wmiHours.Value == 0 && nvmeHours.Value >= 24) ||
-                 (Math.Abs(nvmeHours.Value - wmiHours.Value) >= 100 &&
-                  Math.Abs(nvmeHours.Value - wmiHours.Value) * 100 >= Math.Max(wmiHours.Value, nvmeHours.Value) * 20)))
+                 (Math.Abs((decimal)nvmeHours.Value - wmiHours.Value) >= 100m &&
+                  Math.Abs((decimal)nvmeHours.Value - wmiHours.Value) * 100m >= Math.Max(wmiHours.Value, nvmeHours.Value) * 20m)))
             {
                 conflicts.Add("通电时长 WMI " + wmiHours.Value.ToString("N0", CultureInfo.InvariantCulture) +
                     "h vs NVMe " + nvmeHours.Value.ToString("N0", CultureInfo.InvariantCulture) + "h");
             }
-            if (temperatureValid && wmiTemp.HasValue && Math.Abs(celsius - wmiTemp.Value) >= 15)
+            bool temperatureCrossing = temperatureValid && wmiTemp.HasValue && (celsius >= 65) != (wmiTemp.Value >= 65);
+            if (temperatureCrossing && wmiTemp.Value >= 65)
+                disk.TelemetryWarning += "WMI 温度达到 " + wmiTemp.Value + "°C，与 NVMe 高温警戒状态不一致。";
+            if (temperatureValid && wmiTemp.HasValue && (temperatureCrossing || Math.Abs((long)celsius - wmiTemp.Value) >= 15))
             {
                 conflicts.Add("温度 WMI " + wmiTemp.Value.ToString(CultureInfo.InvariantCulture) +
                     "°C vs NVMe " + celsius.ToString(CultureInfo.InvariantCulture) + "°C");

@@ -429,10 +429,29 @@ namespace DiskDesk
 
         private void Save(Win32MigrationReceipt receipt)
         {
-            using (var file = new FileStream(RecordPath(receipt.Id), FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            string final = RecordPath(receipt.Id);
+            string temp = final + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            using (var file = new FileStream(temp, FileMode.CreateNew,
+                FileSystemRights.Modify, FileShare.None, 4096, FileOptions.None))
             {
-                new DataContractJsonSerializer(typeof(Win32MigrationReceipt)).WriteObject(file, receipt);
-                file.Flush(true);
+                try
+                {
+                    new DataContractJsonSerializer(typeof(Win32MigrationReceipt)).WriteObject(file, receipt);
+                    file.Flush(true);
+                    file.Position = 0;
+                    var check = ReadReceipt(receipt.Id, file);
+                    if (check.AppKey != receipt.AppKey || check.Fingerprint != receipt.Fingerprint ||
+                        check.Source != receipt.Source || check.Destination != receipt.Destination ||
+                        check.SourceKey != receipt.SourceKey || check.DestinationKey != receipt.DestinationKey ||
+                        check.LinkKey != receipt.LinkKey)
+                        throw new IOException("迁移记录回读不一致。");
+                    CopyObject.PublishReceipt(file, temp, final);
+                }
+                catch
+                {
+                    CopyObject.DiscardStagedReceipt(file, temp);
+                    throw;
+                }
             }
         }
 
@@ -467,6 +486,15 @@ namespace DiskDesk
         private static bool IsCurrentUser(string key) { return key != null && key.StartsWith("CurrentUser|", StringComparison.OrdinalIgnoreCase); }
         private static bool ValidKey(string key) { return key != null && key.Length == 48 && key.All(Uri.IsHexDigit); }
         private static bool SamePath(string left, string right) { return String.Equals(left, right, StringComparison.OrdinalIgnoreCase); }
+
+        internal static bool MatchesImportedOutcome(Win32MigrationReceipt item, bool cleaned)
+        {
+            if (Exists(item.Backup) || Exists(item.CleaningBackup) || Exists(item.ParkedLink)) return false;
+            if (!Exists(item.Source) || (cleaned && !Exists(item.Destination))) return false;
+            if (!cleaned) return CopyObject.ReadPath(item.Source, true).Key == item.SourceKey;
+            return CopyObject.ReadJunctionKey(item.Source, item.Destination) == item.LinkKey &&
+                CopyObject.ReadPath(item.Destination, true).Key == item.DestinationKey;
+        }
 
         private static bool Exists(string path)
         {

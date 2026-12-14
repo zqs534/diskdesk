@@ -36,7 +36,8 @@ namespace DiskDesk
             "dev-cache-migrations"
         };
 
-        public static PortableDataImportResult Import(string selectedFolder, string targetDataDirectory)
+        public static PortableDataImportResult Import(string selectedFolder, string targetDataDirectory,
+            IUserEnvironmentStore environment = null)
         {
             if (String.IsNullOrWhiteSpace(selectedFolder))
                 throw new IOException("请选择包含旧便携版数据目录（data\\）的文件夹。");
@@ -122,6 +123,8 @@ namespace DiskDesk
                         }
                         if (conflictSet.Contains(baseLabel))
                         {
+                            if (TryCompleteMarker(srcFile, Path.Combine(dstSub, name), extension, environment, result, label))
+                                continue;
                             result.SkippedConflicts++;
                             result.ConflictItems.Add(label);
                             conflictSet.Add(label);
@@ -243,7 +246,66 @@ namespace DiskDesk
             }
         }
 
-        private static void CopySafePlainFile(string source, string target)
+        private static bool Absent(string path)
+        {
+            try { File.GetAttributes(path); return false; }
+            catch (FileNotFoundException) { return true; }
+        }
+
+        private static bool TryCompleteMarker(string source, string target, string extension,
+            IUserEnvironmentStore environment, PortableDataImportResult result, string label)
+        {
+            string oldRecord = Path.ChangeExtension(source, null);
+            string localRecord = Path.ChangeExtension(target, null);
+            string opposite = extension == ".cleaned" ? ".restored" : ".cleaned";
+            try
+            {
+                if (!IsSafeRegularFile(source) || !IsSafeRegularFile(oldRecord) || !IsSafeRegularFile(localRecord) ||
+                    !Absent(target) || !Absent(oldRecord + opposite) || !Absent(localRecord + opposite)) return false;
+                using (var original = OpenPlainReadStream(oldRecord))
+                using (var local = OpenPlainReadStream(localRecord))
+                {
+                    if (original.Length == 0 || original.Length > 65536 || original.Length != local.Length) return false;
+                    for (long i = 0; i < original.Length; i++)
+                        if (original.ReadByte() != local.ReadByte()) return false;
+                    local.Position = 0;
+                    Guid id;
+                    if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(localRecord), "N", out id)) return false;
+                    string folder = Path.GetDirectoryName(localRecord);
+                    Func<bool> matches;
+                    if (Path.GetFileName(folder) == "win32-migrations")
+                    {
+                        var item = new Win32Migration(folder, Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData))
+                            .ReadReceipt(id, local);
+                        matches = () => Win32Migration.MatchesImportedOutcome(item, extension == ".cleaned");
+                    }
+                    else
+                    {
+                        if (extension != ".restored") return false;
+                        var item = DevCacheMigration.ValidateImport(local, localRecord);
+                        var store = environment ?? new WindowsUserEnvironmentStore();
+                        matches = () => String.Equals(store.Get(item.EnvVar),
+                            item.HadPreviousValue ? item.PreviousValue : null, StringComparison.Ordinal);
+                    }
+                    if (!matches()) return false;
+                    CopySafePlainFile(source, target, () =>
+                    {
+                        if (!Absent(oldRecord + opposite) || !Absent(localRecord + opposite) || !matches())
+                            throw new IOException("回执状态已变化，未补写标记。");
+                    });
+                }
+                result.CopiedFiles++;
+                result.ImportedItems.Add(label);
+                return true;
+            }
+            catch (Exception error)
+            {
+                result.FailedItems.Add(label + "：无法核实或补齐状态标记：" + error.Message);
+                return true;
+            }
+        }
+
+        private static void CopySafePlainFile(string source, string target, Action beforePublish = null)
         {
             var folder = Path.GetDirectoryName(target);
             EnsureSafeDirectory(folder, "目标目录");
@@ -259,6 +321,7 @@ namespace DiskDesk
                     {
                         input.CopyTo(output);
                         output.Flush(true);
+                        if (beforePublish != null) beforePublish();
                         CopyObject.PublishReceipt(output, temp, target);
                     }
                     catch

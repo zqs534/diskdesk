@@ -277,7 +277,7 @@ namespace DiskDesk
                                 var temp = NullableInt(counter, "Temperature");
                                 if (temp.HasValue && temp.Value > 0 && temp.Value < 150)
                                     info.TemperatureCelsius = temp.Value;
-                                info.PowerOnHours = NullableLong(counter, "PowerOnHours");
+                                info.PowerOnHours = NvmeHealth.ValidHours(NullableLong(counter, "PowerOnHours"));
                                 var wear = NullableInt(counter, "Wear");
                                 if (wear.HasValue && wear.Value >= 0 && wear.Value <= 100)
                                     info.WearPercent = wear.Value;

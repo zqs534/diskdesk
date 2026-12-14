@@ -248,7 +248,7 @@ namespace DiskDesk
             {
                 int err = Marshal.GetLastWin32Error();
                 if (err == 2 || err == 3)
-                    return GitIndexSnapshot.EmptyVerified(normalizedRepo, gitDir);
+                    return GitIndexSnapshot.Unverifiable(normalizedRepo, "Git 索引缺失，无法确认受跟踪文件，已禁止删除");
                 return GitIndexSnapshot.Unverifiable(normalizedRepo,
                     "无法检查 .git/index（错误 " + err + "），为防止误删受版本控制文件已禁止删除");
             }
@@ -293,6 +293,20 @@ namespace DiskDesk
 
             uint entryCount = ReadUInt32BigEndian(data, 8);
             int entriesEnd = data.Length - 20;
+            try
+            {
+                using (var sha = System.Security.Cryptography.SHA1.Create())
+                {
+                    var digest = sha.ComputeHash(data, 0, entriesEnd);
+                    for (int i = 0; i < digest.Length; i++)
+                        if (digest[i] != data[entriesEnd + i])
+                            return GitIndexSnapshot.Unverifiable(repoRoot, "Git 索引校验失败或摘要格式不支持，已禁止删除");
+                }
+            }
+            catch (System.Security.Cryptography.CryptographicException)
+            {
+                return GitIndexSnapshot.Unverifiable(repoRoot, "无法校验 Git 索引，已禁止删除");
+            }
             if ((long)entryCount * 64L > entriesEnd - 12L)
                 return GitIndexSnapshot.Unverifiable(repoRoot, ".git/index 条目数量异常或文件已截断，已禁止删除");
 

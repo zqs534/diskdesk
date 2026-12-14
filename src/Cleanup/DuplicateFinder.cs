@@ -155,6 +155,7 @@ namespace DiskDesk
         public int NotProcessed;
         public bool Cancelled;
         public long DeletedBytes;
+        public string Failure;
         public string AuditWarning;
         public readonly List<string> Details = new List<string>();
     }
@@ -510,20 +511,30 @@ namespace DiskDesk
                 outcome.Cancelled = true;
                 outcome.NotProcessed = plan.Files.Count - outcome.Deleted - outcome.Skipped;
             }
-            outcome.FreeAfter = ReadFreeSpace(plan.Scan.DriveRoot);
-            if (auditLog != null)
+            catch (IOException error) { outcome.Failure = error.Message; }
+            catch (UnauthorizedAccessException error) { outcome.Failure = error.Message; }
+            finally
             {
-                outcome.AuditWarning = auditLog.TryAppend(new CleanupAuditEntry
+                if (outcome.Failure != null)
                 {
-                    Module = "重复文件去重",
-                    Target = plan.Scan.Root,
-                    DeletedCount = outcome.Deleted,
-                    SkippedCount = outcome.Skipped,
-                    NotProcessedCount = outcome.NotProcessed,
-                    FreedBytes = outcome.DeletedBytes,
-                    Cancelled = outcome.Cancelled,
-                    Details = outcome.Details
-                });
+                    outcome.NotProcessed = plan.Files.Count - outcome.Deleted - outcome.Skipped;
+                    outcome.Details.Insert(0, "已停止：" + outcome.Failure);
+                }
+                outcome.FreeAfter = ReadFreeSpace(plan.Scan.DriveRoot);
+                if (auditLog != null)
+                {
+                    outcome.AuditWarning = auditLog.TryAppend(new CleanupAuditEntry
+                    {
+                        Module = "重复文件去重",
+                        Target = plan.Scan.Root,
+                        DeletedCount = outcome.Deleted,
+                        SkippedCount = outcome.Skipped,
+                        NotProcessedCount = outcome.NotProcessed,
+                        FreedBytes = outcome.DeletedBytes,
+                        Cancelled = outcome.Cancelled,
+                        Details = outcome.Details
+                    });
+                }
             }
             return outcome;
         }

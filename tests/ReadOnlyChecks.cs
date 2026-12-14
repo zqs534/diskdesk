@@ -971,6 +971,22 @@ internal static class ReadOnlyChecks
         DiskHealthMonitor.Evaluate(spare);
         Require(spare.Level == DiskHealthLevel.Warning, "Low spare without critical bit.");
         Console.WriteLine("PASS: independent NVMe sensor, critical bit, threshold disagreement and low spare.");
+        var tempPage = (byte[])conflictPage.Clone();
+        tempPage[53] = 1;
+        Buffer.BlockCopy(BitConverter.GetBytes((ushort)333), 0, tempPage, 49, 2);
+        var hot = new DiskHealthInfo { TemperatureCelsius = 70 };
+        Require(NvmeHealth.Parse(tempPage, 560, hot), "Temperature log");
+        DiskHealthMonitor.Evaluate(hot);
+        Require(hot.Level == DiskHealthLevel.Warning && hot.DataSourceNote.Contains("70"), "Temperature crossing missed.");
+        Console.WriteLine("PASS: 11 temperature threshold conflict.");
+        var invalidHours = new DiskHealthInfo { PowerOnHours = -1 };
+        Buffer.BlockCopy(BitConverter.GetBytes(100000000000000000L), 0, tempPage, 176, 8);
+        Require(NvmeHealth.Parse(tempPage, 560, invalidHours) && !invalidHours.PowerOnHours.HasValue &&
+            invalidHours.TelemetryWarning.Contains("通电"), "Implausible hours survived.");
+        var validHours = new DiskHealthInfo { PowerOnHours = 1000 };
+        Buffer.BlockCopy(BitConverter.GetBytes(1250L), 0, tempPage, 176, 8);
+        Require(NvmeHealth.Parse(tempPage, 560, validHours) && validHours.DataSourceNote.Contains("通电"), "20 percent boundary.");
+        Console.WriteLine("PASS: 14 invalid hours and decimal comparison.");
         var mediaPage = new byte[560];
         mediaPage[0] = mediaPage[4] = 48;
         mediaPage[8] = 3;

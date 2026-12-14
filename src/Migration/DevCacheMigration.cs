@@ -520,7 +520,21 @@ namespace DiskDesk
                 {
                     if (!MatchesCurrentEnv(receipt))
                         throw new InvalidOperationException("环境变量已变化，请刷新迁移历史。");
-                    envStore.Set(matchedSpec.EnvVar, previous);
+                    try { envStore.Set(matchedSpec.EnvVar, previous); }
+                    catch (Exception writeError)
+                    {
+                        string actual;
+                        try { actual = envStore.Get(matchedSpec.EnvVar); }
+                        catch (Exception readError)
+                        {
+                            throw new IOException("环境变量回滚结果未确认，无法回读：" + readError.Message, writeError);
+                        }
+                        if (!String.Equals(actual, previous, StringComparison.Ordinal))
+                            throw new IOException(String.Equals(actual, receipt.Destination, StringComparison.OrdinalIgnoreCase)
+                                ? "环境变量仍为迁移值，未回滚，可重试。"
+                                : "环境变量已被外部修改，回滚结果未确认，已保留当前配置。", writeError);
+                        // The store reported an error after committing. Finish the normal marker transaction.
+                    }
                 }
                 catch
                 {
@@ -600,12 +614,13 @@ namespace DiskDesk
                 (!hasCurrent || String.Equals(current, plan.ExpectedEnvValue, StringComparison.Ordinal));
         }
 
-        internal static void ValidateImport(Stream stream, string fileName)
+        internal static DevCacheMigrationReceipt ValidateImport(Stream stream, string fileName)
         {
             var receipt = (DevCacheMigrationReceipt)new DataContractJsonSerializer(typeof(DevCacheMigrationReceipt)).ReadObject(stream);
             DevCacheSpec matched;
             if (!TryMatchWhitelistedSpec(receipt, fileName, out matched))
                 throw new IOException("开发缓存迁移记录未通过校验。");
+            return receipt;
         }
 
         private static bool TryMatchWhitelistedSpec(DevCacheMigrationReceipt receipt, string filePath, out DevCacheSpec matchedSpec)

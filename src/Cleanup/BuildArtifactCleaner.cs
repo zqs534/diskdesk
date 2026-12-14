@@ -151,6 +151,17 @@ namespace DiskDesk
         public string RelativePath;
         public FileIdentity Identity;
         public bool Excluded;
+        public bool EligibleAtDryRun = true;
+        internal LockedArtifactItem MarkerOwner;
+        public bool Active
+        {
+            get
+            {
+                if (Excluded || !EligibleAtDryRun) return false;
+                return MarkerOwner == null || (MarkerOwner.SkippedAtPrepare == 0 &&
+                    MarkerOwner.Files.All(f => !f.Excluded && f.EligibleAtDryRun));
+            }
+        }
         public string SizeDisplay { get { return Units.Size(Identity.Bytes); } }
     }
 
@@ -165,6 +176,13 @@ namespace DiskDesk
         public readonly List<string> PreservedReleaseDirs = new List<string>();
         public readonly HashSet<string> PreservedAncestors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public int SkippedAtPrepare;
+        public bool EligibleAtDryRun = true;
+        public bool EmptyOnly
+        {
+            get { return EligibleAtDryRun && Files.Count == 0 && SkippedAtPrepare == 0 &&
+                PreservedReleaseDirs.Count == 0 && DirectoriesBottomUp.Count > 0; }
+        }
+        public bool Actionable { get { return EmptyOnly || (EligibleAtDryRun && Files.Any(f => f.Active)); } }
         public readonly List<string> PrepareNotes = new List<string>();
     }
 
@@ -186,7 +204,7 @@ namespace DiskDesk
                 int count = 0;
                 for (int i = 0; i < sortedLockedFiles.Count; i++)
                 {
-                    if (!sortedLockedFiles[i].Excluded) count++;
+                    if (sortedLockedFiles[i].Active) count++;
                 }
                 return count;
             }
@@ -199,7 +217,7 @@ namespace DiskDesk
                 long total = 0;
                 for (int i = 0; i < sortedLockedFiles.Count; i++)
                 {
-                    if (!sortedLockedFiles[i].Excluded) total += sortedLockedFiles[i].Identity.Bytes;
+                    if (sortedLockedFiles[i].Active) total += sortedLockedFiles[i].Identity.Bytes;
                 }
                 return total;
             }
@@ -207,7 +225,21 @@ namespace DiskDesk
 
         public int ExcludedLockedFileCount
         {
-            get { return LockedFileCount - ActiveLockedFileCount; }
+            get { return sortedLockedFiles.Count(f => f.Excluded); }
+        }
+
+        public string[] EmptyDirectories
+        {
+            get { return LockedItems.Where(i => i.EmptyOnly).SelectMany(i => i.DirectoriesBottomUp).ToArray(); }
+        }
+        public string EmptySummary
+        {
+            get
+            {
+                var paths = EmptyDirectories;
+                return paths.Length == 0 ? "" : "待删空目录 " + paths.Length + " 个：" + Environment.NewLine +
+                    String.Join(Environment.NewLine, paths);
+            }
         }
 
         public bool HasAnyActionableItem
@@ -217,7 +249,7 @@ namespace DiskDesk
                 for (int i = 0; i < LockedItems.Count; i++)
                 {
                     var item = LockedItems[i];
-                    if (item.Files.Count == 0 || item.Files.Any(f => !f.Excluded))
+                    if (item.Actionable)
                         return true;
                 }
                 return false;
@@ -355,6 +387,7 @@ namespace DiskDesk
         public int DeletedDirectories;
         public int PreservedRustReleaseCount;
         public bool Cancelled;
+        public string Failure;
         public long DeletedBytes;
         public string AuditWarning;
         public readonly List<string> DeletedItemPaths = new List<string>();
@@ -815,21 +848,22 @@ namespace DiskDesk
                 token.ThrowIfCancellationRequested();
                 var item = locked.Entry;
                 var block = ValidateEntryStillSafe(item, guarded, plan.Scan.Env, gitCache);
+                locked.EligibleAtDryRun = block == null;
+                foreach (var f in locked.Files) f.EligibleAtDryRun = block == null;
                 if (block == null)
                 {
-                    long unchangedBytes = 0;
                     int changedFiles = 0;
                     for (int i = 0; i < locked.Files.Count; i++)
                     {
                         token.ThrowIfCancellationRequested();
                         var file = locked.Files[i];
-                        if (file.Excluded) continue;
                         var reason = guarded.Contains(file.Path) ? "迁移或回滚目录受保护" :
                             CheckAncestors(locked, Path.GetDirectoryName(file.Path)) ??
                             FileIdentity.VerifyArtifactUnchanged(file.Path, file.Identity);
-                        if (reason == null)
-                            unchangedBytes += file.Identity.Bytes;
-                        else
+                        if (reason == null && file.MarkerOwner != null && HasUnplannedEntries(locked))
+                            reason = "虚拟环境出现未预演的内容，保留标识";
+                        file.EligibleAtDryRun = reason == null;
+                        if (reason != null)
                         {
                             changedFiles++;
                             if (details.Count < 100)
@@ -837,8 +871,8 @@ namespace DiskDesk
                         }
                     }
 
-                    if (locked.Files.Count == 0 || locked.Files.Any(f => !f.Excluded)) eligible++;
-                    eligibleBytes += unchangedBytes;
+                    if (locked.Actionable) eligible++;
+                    eligibleBytes += locked.Files.Where(f => f.Active).Sum(f => f.Identity.Bytes);
                     if (locked.PreserveRustRelease && locked.PreservedReleaseDirs.Count > 0 && details.Count < 100)
                         details.Add("已设置保留 Rust release（" + locked.PreservedReleaseDirs.Count + " 处，约 " + item.RustReleaseSize + "） · " + item.Path);
                     if (changedFiles > 0 && details.Count < 100)
@@ -861,73 +895,98 @@ namespace DiskDesk
 
             var outcome = new BuildArtifactDeleteOutcome { FreeBefore = ReadFreeSpace(plan.Scan.DriveRoot) };
 
-            for (int i = 0; i < plan.LockedItems.Count; i++)
+            int i = 0;
+            try
             {
-                try
+                for (; i < plan.LockedItems.Count; i++)
                 {
-                    token.ThrowIfCancellationRequested();
-                    guarded = DirectoryProtection.ReadVerified(plan.Scan.Protection);
-                    var locked = plan.LockedItems[i];
-                    var item = locked.Entry;
-                    if (locked.Files.Count > 0 && locked.Files.All(f => f.Excluded))
+                    try
                     {
-                        outcome.SkippedItems++;
-                        var remExcluded = TryMeasureRemainingSnapshot(item.Path, item.IsRustCargoTarget, guarded, plan.Scan.Env);
-                        if (remExcluded != null) outcome.RemainingItems[item.Path] = remExcluded;
-                        AddDetail(outcome.Details, "该产物内所有已锁定文件均已被用户排除，已跳过 · " + item.Path);
-                        continue;
-                    }
-                    var gitCache = new Dictionary<string, GitIndexSnapshot>(StringComparer.OrdinalIgnoreCase);
-                    var block = ValidateEntryStillSafe(item, guarded, plan.Scan.Env, gitCache);
-                    if (block != null)
-                    {
-                        outcome.SkippedItems++;
-                        AddDetail(outcome.Details, block + " · " + item.Path);
-                        continue;
-                    }
+                        token.ThrowIfCancellationRequested();
+                        guarded = DirectoryProtection.ReadVerified(plan.Scan.Protection);
+                        var locked = plan.LockedItems[i];
+                        var item = locked.Entry;
+                        if (!locked.Actionable)
+                        {
+                            outcome.SkippedItems++;
+                            var remExcluded = TryMeasureRemainingSnapshot(item.Path, item.IsRustCargoTarget, guarded, plan.Scan.Env);
+                            if (remExcluded != null) outcome.RemainingItems[item.Path] = remExcluded;
+                            AddDetail(outcome.Details, "没有可执行的文件或空目录，已跳过 · " + item.Path);
+                            continue;
+                        }
+                        var gitCache = new Dictionary<string, GitIndexSnapshot>(StringComparer.OrdinalIgnoreCase);
+                        var block = ValidateEntryStillSafe(item, guarded, plan.Scan.Env, gitCache);
+                        if (block != null)
+                        {
+                            outcome.SkippedItems++;
+                            AddDetail(outcome.Details, block + " · " + item.Path);
+                            continue;
+                        }
 
-                    if (progress != null) progress("正在安全清理构建产物  " + item.Path);
-                    token.ThrowIfCancellationRequested();
-                    // A callback may have changed the project, Git index or migration records.
-                    guarded = DirectoryProtection.ReadVerified(plan.Scan.Protection);
-                    var revision = GitRevision(item.ProjectDir);
-                    block = ValidateEntryStillSafe(item, guarded, plan.Scan.Env, null);
-                    if (revision == null || block != null)
-                    {
-                        outcome.SkippedItems++;
-                        AddDetail(outcome.Details, (block ?? "无法核实 Git 索引") + " · " + item.Path);
-                        continue;
+                        if (progress != null) progress("正在安全清理构建产物  " + item.Path);
+                        token.ThrowIfCancellationRequested();
+                        // A callback may have changed the project, Git index or migration records.
+                        guarded = DirectoryProtection.ReadVerified(plan.Scan.Protection);
+                        var revision = GitRevision(item.ProjectDir);
+                        block = ValidateEntryStillSafe(item, guarded, plan.Scan.Env, null);
+                        if (revision == null || block != null)
+                        {
+                            outcome.SkippedItems++;
+                            AddDetail(outcome.Details, (block ?? "无法核实 Git 索引") + " · " + item.Path);
+                            continue;
+                        }
+                        DeleteLockedArtifactItem(locked, guarded, plan.Scan, revision, outcome, token);
                     }
-                    DeleteLockedArtifactItem(locked, guarded, plan.Scan, revision, outcome, token);
-                }
-                catch (OperationCanceledException)
-                {
-                    outcome.Cancelled = true;
-                    outcome.NotProcessed = plan.LockedItems.Count - i;
-                    if (i < plan.LockedItems.Count)
+                    catch (OperationCanceledException)
                     {
-                        var cancelledItem = plan.LockedItems[i].Entry;
-                        var partial = TryMeasureRemainingSnapshot(cancelledItem.Path, cancelledItem.IsRustCargoTarget, guarded, plan.Scan.Env);
-                        if (partial != null) outcome.RemainingItems[cancelledItem.Path] = partial;
+                        outcome.Cancelled = true;
+                        outcome.NotProcessed = plan.LockedItems.Count - i;
+                        if (i < plan.LockedItems.Count)
+                        {
+                            var cancelledItem = plan.LockedItems[i].Entry;
+                            var partial = TryMeasureRemainingSnapshot(cancelledItem.Path, cancelledItem.IsRustCargoTarget, guarded, plan.Scan.Env);
+                            if (partial != null) outcome.RemainingItems[cancelledItem.Path] = partial;
+                        }
+                        break;
                     }
-                    break;
                 }
             }
-
-            outcome.FreeAfter = ReadFreeSpace(plan.Scan.DriveRoot);
-            if (auditLog != null)
+            catch (IOException error)
             {
-                outcome.AuditWarning = auditLog.TryAppend(new CleanupAuditEntry
+                outcome.Failure = error.Message;
+            }
+            catch (UnauthorizedAccessException error)
+            {
+                outcome.Failure = error.Message;
+            }
+            finally
+            {
+                if (outcome.Failure != null)
                 {
-                    Module = "构建产物安全清理",
-                    Target = plan.Scan.Root,
-                    DeletedCount = outcome.DeletedItems,
-                    SkippedCount = outcome.SkippedItems,
-                    NotProcessedCount = outcome.NotProcessed,
-                    FreedBytes = outcome.DeletedBytes,
-                    Cancelled = outcome.Cancelled,
-                    Details = outcome.Details
-                });
+                    outcome.NotProcessed = plan.LockedItems.Count - i;
+                    outcome.Details.Insert(0, "已停止：" + outcome.Failure);
+                    if (i < plan.LockedItems.Count)
+                    {
+                        var item = plan.LockedItems[i].Entry;
+                        var rem = TryMeasureRemainingSnapshot(item.Path, item.IsRustCargoTarget, guarded, plan.Scan.Env);
+                        if (rem != null) outcome.RemainingItems[item.Path] = rem;
+                    }
+                }
+                outcome.FreeAfter = ReadFreeSpace(plan.Scan.DriveRoot);
+                if (auditLog != null)
+                {
+                    outcome.AuditWarning = auditLog.TryAppend(new CleanupAuditEntry
+                    {
+                        Module = "构建产物安全清理",
+                        Target = plan.Scan.Root,
+                        DeletedCount = outcome.DeletedFiles,
+                        SkippedCount = outcome.SkippedItems,
+                        NotProcessedCount = outcome.NotProcessed,
+                        FreedBytes = outcome.DeletedBytes,
+                        Cancelled = outcome.Cancelled,
+                        Details = outcome.Details
+                    });
+                }
             }
             return outcome;
         }
@@ -1531,7 +1590,7 @@ namespace DiskDesk
             if (IsVirtualEnvName(item.Name))
             {
                 var cfg = locked.Files.Find(f => EqualsIgnoreCase(f.Path, Path.Combine(rootPath, "pyvenv.cfg")));
-                if (cfg != null) { locked.Files.Remove(cfg); locked.Files.Add(cfg); }
+                if (cfg != null) cfg.MarkerOwner = locked;
             }
             return locked;
         }
@@ -1564,16 +1623,15 @@ namespace DiskDesk
             string git, error;
             if (!GitIndexReader.TryResolveGitDirectory(repo, out git, out error)) return null;
             string index = Path.Combine(git, "index");
-            bool absent = GetFileAttributes(@"\\?\" + index) == UInt32.MaxValue && Marshal.GetLastWin32Error() == 2;
-            var original = absent ? default(CopyObject) : CopyObject.ReadPath(index, false);
+            if (!File.Exists(index)) return null;
+            var original = CopyObject.ReadPath(index, false);
             return () =>
             {
                 string current, reason;
                 if (!EqualsIgnoreCase(repo, GitIndexReader.FindEnclosingRepoRoot(project)) ||
                     !GitIndexReader.TryResolveGitDirectory(repo, out current, out reason) ||
                     !EqualsIgnoreCase(git, current)) return false;
-                return absent ? GetFileAttributes(@"\\?\" + index) == UInt32.MaxValue && Marshal.GetLastWin32Error() == 2
-                    : original.SameRevision(CopyObject.ReadPath(index, false));
+                return File.Exists(index) && original.SameRevision(CopyObject.ReadPath(index, false));
             };
         }
 
@@ -1605,6 +1663,35 @@ namespace DiskDesk
             return DirectoryProtection.BeforeDelete(scan.Protection, path);
         }
 
+        private static bool HasUnplannedEntries(LockedArtifactItem item)
+        {
+            var known = new HashSet<string>(item.Files.Select(f => f.Path), StringComparer.Ordinal);
+            known.UnionWith(item.DirectoryKeys.Keys);
+            try
+            {
+                foreach (var dir in item.DirectoriesBottomUp)
+                {
+                    if (CopyObject.ReadPath(dir, true).Key != item.DirectoryKeys[dir] ||
+                        Directory.EnumerateFileSystemEntries(dir).Any(p => !known.Contains(p))) return true;
+                }
+                return false;
+            }
+            catch (IOException) { return true; }
+            catch (UnauthorizedAccessException) { return true; }
+        }
+
+        private static string VerifyLastMarker(string root, string marker)
+        {
+            try
+            {
+                var entries = Directory.GetFileSystemEntries(root);
+                if (entries.Length == 1 && String.Equals(entries[0], marker, StringComparison.Ordinal)) return null;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return "虚拟环境仍有内容或无法核实，保留 pyvenv.cfg";
+        }
+
         private static void DeleteLockedArtifactItem(LockedArtifactItem locked, DirectoryProtection guarded,
             BuildArtifactScanResult scan, Func<bool> revision, BuildArtifactDeleteOutcome outcome, CancellationToken token)
         {
@@ -1613,7 +1700,7 @@ namespace DiskDesk
             var activeEnv = env ?? DuplicatePathEnvironment.FromSystem();
             bool hadSkipped = locked.SkippedAtPrepare > 0;
             int excludedFiles = 0;
-            var venvCfgPath = IsVirtualEnvName(locked.Entry.Name) ? Path.Combine(rootPath, "pyvenv.cfg") : null;
+            LockedArtifactFile marker = null;
             var effectivePreservedAncestors = new HashSet<string>(locked.PreservedAncestors, StringComparer.OrdinalIgnoreCase);
             outcome.SkippedFiles += locked.SkippedAtPrepare;
             for (int i = 0; i < locked.PrepareNotes.Count; i++)
@@ -1631,12 +1718,16 @@ namespace DiskDesk
                     AddDetail(outcome.Details, "已按用户排除保留文件 · " + lockedFile.Path);
                     continue;
                 }
-                if (venvCfgPath != null && EqualsIgnoreCase(lockedFile.Path, venvCfgPath) && (hadSkipped || excludedFiles > 0))
+                if (!lockedFile.Active)
                 {
                     hadSkipped = true;
-                    AddPreservedAncestors(effectivePreservedAncestors, rootPath, Path.GetDirectoryName(lockedFile.Path));
                     outcome.SkippedFiles++;
-                    AddDetail(outcome.Details, "虚拟环境存在跳过或排除文件，已保留 pyvenv.cfg 标识 · " + lockedFile.Path);
+                    AddDetail(outcome.Details, "预演未通过或标识受保护，已保留 · " + lockedFile.Path);
+                    continue;
+                }
+                if (lockedFile.MarkerOwner != null)
+                {
+                    marker = lockedFile;
                     continue;
                 }
                 long deletedBytes;
@@ -1664,6 +1755,23 @@ namespace DiskDesk
                 if (effectivePreservedAncestors.Contains(dirPath))
                     continue;
 
+                if (marker != null && EqualsIgnoreCase(dirPath, rootPath))
+                {
+                    long bytes = 0;
+                    string problem = hadSkipped || hadUnremovedNonRelease || excludedFiles > 0
+                        ? "虚拟环境清理不完整，保留标识"
+                        : FileIdentity.DeleteArtifactVerified(marker.Path, marker.Identity, out bytes,
+                            () => CheckFinal(locked, scan, revision, marker.Path, token) ?? VerifyLastMarker(rootPath, marker.Path));
+                    if (problem != null)
+                    {
+                        hadSkipped = true;
+                        outcome.SkippedFiles++;
+                        AddDetail(outcome.Details, problem + " · " + marker.Path);
+                        continue;
+                    }
+                    outcome.DeletedFiles++;
+                    outcome.DeletedBytes += bytes;
+                }
                 string dirReason;
                 if (DeleteEmptyPlainDirectoryByHandle(dirPath, locked.DirectoryKeys[dirPath],
                     () => CheckFinal(locked, scan, revision, dirPath, token), out dirReason))
