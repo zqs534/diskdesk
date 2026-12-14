@@ -101,6 +101,7 @@ namespace DiskDesk
                 runtimeBadgeText.Text = "●  本机数据 · " + (this.installedMode ? "安装版" : "便携版");
             if (sidebarSubtitle != null)
                 sidebarSubtitle.Text = this.installedMode ? "Windows 安装版" : "Windows 便携版";
+            ApplyWindowAndSidebarIcons();
             InitializeWindowChrome();
             window.Closing += CancelCopyBeforeClosing;
             window.Closing += CancelCleanupBeforeClosing;
@@ -127,6 +128,21 @@ namespace DiskDesk
                 catch (Exception ex) { scanStatus = "读取容量失败：" + ex.Message; }
                 if (!closed) Render();
             };
+        }
+
+        private void ApplyWindowAndSidebarIcons()
+        {
+            var appIcon = UiComponents.LoadAppIcon();
+            if (appIcon == null) return;
+            window.Icon = appIcon;
+            var logoImage = window.FindName("SidebarLogoImage") as Image;
+            if (logoImage != null)
+            {
+                logoImage.Source = appIcon;
+                logoImage.Visibility = Visibility.Visible;
+                var fallback = window.FindName("SidebarLogoFallback") as Border;
+                if (fallback != null) fallback.Visibility = Visibility.Collapsed;
+            }
         }
 
         private void InitializeWindowChrome()

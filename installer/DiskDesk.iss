@@ -38,6 +38,7 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64
 UninstallDisplayName=磁盘管家 (DiskDesk)
+SetupIconFile=..\assets\DiskDesk.ico
 UninstallDisplayIcon={app}\磁盘管家.exe
 LicenseFile=..\LICENSE
 

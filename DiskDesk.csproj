@@ -13,12 +13,15 @@
     <EnableDefaultPageItems>false</EnableDefaultPageItems>
     <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <ApplicationIcon>assets\DiskDesk.ico</ApplicationIcon>
     <ApplicationManifest>src\Core\app.manifest</ApplicationManifest>
   </PropertyGroup>
 
   <ItemGroup>
     <Compile Include="src\**\*.cs" />
     <EmbeddedResource Include="src\Ui\Window.xaml" LogicalName="DiskDesk.Window.xaml" />
+    <EmbeddedResource Include="assets\DiskDesk.png" LogicalName="DiskDesk.Assets.DiskDesk.png" />
+    <None Include="assets\DiskDesk.ico" />
     <None Include="src\Core\app.manifest" />
   </ItemGroup>
 

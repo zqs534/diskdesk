@@ -22,12 +22,16 @@ $references += 'PresentationFramework.dll', 'PresentationCore.dll', 'WindowsBase
 $sources = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.cs' -Recurse -File | Sort-Object FullName | Select-Object -ExpandProperty FullName
 $view = Join-Path $PSScriptRoot 'src/Ui/Window.xaml'
 $manifest = Join-Path $PSScriptRoot 'src/Core/app.manifest'
+$icon = Join-Path $PSScriptRoot 'assets/DiskDesk.ico'
+$iconPng = Join-Path $PSScriptRoot 'assets/DiskDesk.png'
+if (-not (Test-Path -LiteralPath $icon)) { throw "Icon not found: $icon" }
+if (-not (Test-Path -LiteralPath $iconPng)) { throw "Icon PNG not found: $iconPng" }
 $entryPoint = @()
 if ($CleanupUiHost) {
     $program = Join-Path $output 'CleanupUiHost.exe'
     $sources += Join-Path $PSScriptRoot 'tests/CleanupUiHost.cs'
     $entryPoint = @('/main:CleanupUiHost')
 }
-& $compiler /nologo /codepage:65001 /utf8output /target:winexe /platform:anycpu /optimize+ "/out:$program" "/resource:$view,DiskDesk.Window.xaml" "/win32manifest:$manifest" $entryPoint $references $sources
+& $compiler /nologo /codepage:65001 /utf8output /target:winexe /platform:anycpu /optimize+ "/out:$program" "/win32icon:$icon" "/resource:$view,DiskDesk.Window.xaml" "/resource:$iconPng,DiskDesk.Assets.DiskDesk.png" "/win32manifest:$manifest" $entryPoint $references $sources
 if ($LASTEXITCODE) { throw "Compilation failed (exit $LASTEXITCODE)." }
 Get-Item -LiteralPath $program

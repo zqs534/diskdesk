@@ -1,18 +1,43 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 
 namespace DiskDesk
 {
     internal sealed class UiComponents
     {
+        private static bool appIconLoaded;
+        private static ImageSource cachedAppIcon;
         private readonly Window window;
         public readonly Brush Ink, Muted, White, Line, Blue, BlueInk, Pale;
+
+        public static ImageSource LoadAppIcon()
+        {
+            if (appIconLoaded) return cachedAppIcon;
+            appIconLoaded = true;
+            try
+            {
+                using (var stream = typeof(UiComponents).Assembly.GetManifestResourceStream("DiskDesk.Assets.DiskDesk.png"))
+                {
+                    if (stream == null) return null;
+                    var frame = BitmapFrame.Create(stream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+                    if (frame != null && frame.CanFreeze) frame.Freeze();
+                    cachedAppIcon = frame;
+                }
+            }
+            catch (Exception)
+            {
+                cachedAppIcon = null;
+            }
+            return cachedAppIcon;
+        }
 
         public UiComponents(Window window)
         {
@@ -60,6 +85,8 @@ namespace DiskDesk
                 WindowStartupLocation = WindowStartupLocation.CenterOwner, ResizeMode = ResizeMode.NoResize,
                 ShowInTaskbar = false, FontFamily = window.FontFamily, Background = window.Background, Foreground = Ink
             };
+            var dialogIcon = LoadAppIcon();
+            if (dialogIcon != null) dialog.Icon = dialogIcon;
             var panel = new StackPanel { Margin = new Thickness(22) };
             panel.Children.Add(Text(description, 14, Ink));
             const string label = "将要执行的命令 / 变更摘要";

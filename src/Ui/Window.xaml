@@ -602,10 +602,14 @@
         <DockPanel Margin="14,16,14,16">
           <Border DockPanel.Dock="Top" Padding="6,2,0,22">
             <StackPanel Orientation="Horizontal">
-              <Border Width="34" Height="34" Background="{StaticResource Blue}" CornerRadius="9" Margin="0,0,10,0">
-                <TextBlock Text="&#xEDA2;" FontFamily="Segoe MDL2 Assets" FontSize="16"
-                           Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-              </Border>
+              <Grid Width="34" Height="34" Margin="0,0,10,0" VerticalAlignment="Center">
+                <Border x:Name="SidebarLogoFallback" Width="34" Height="34" Background="{StaticResource Blue}" CornerRadius="9">
+                  <TextBlock Text="&#xEDA2;" FontFamily="Segoe MDL2 Assets" FontSize="16"
+                             Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Border>
+                <Image x:Name="SidebarLogoImage" Width="34" Height="34" Stretch="Uniform"
+                       RenderOptions.BitmapScalingMode="HighQuality" Visibility="Collapsed"/>
+              </Grid>
               <StackPanel VerticalAlignment="Center">
                 <TextBlock Text="磁盘管家" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource Ink}"/>
                 <TextBlock x:Name="SidebarSubtitle" Text="Windows 便携版" Foreground="{StaticResource Muted}" FontSize="11" Margin="0,2,0,0"/>
