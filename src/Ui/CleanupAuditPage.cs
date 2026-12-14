@@ -71,13 +71,13 @@ namespace DiskDesk
                 if (entry == null) return;
                 selectedAuditEntryId = entry.Id;
                 detailPanel.Children.Add(ui.Text(entry.Module + " · " + entry.LocalTimeText + " · " + entry.StatusText, 14, ui.BlueInk, true));
-                ui.LabelIn(detailPanel, "目标范围：" + entry.Target + "  ·  删除 " + entry.DeletedCount +
-                    "  ·  跳过 " + entry.SkippedCount + "  ·  未处理 " + entry.NotProcessedCount +
+                ui.LabelIn(detailPanel, "目标范围：" + entry.Target + "  ·  " + entry.SummaryCounts +
+                    "  ·  未处理 " + entry.NotProcessedCount +
                     "  ·  释放 " + entry.FreedSize,
                     12, ui.Ink, new Thickness(0, 4, 0, 0));
                 if (entry.Details != null && entry.Details.Count > 0)
                 {
-                    ui.LabelIn(detailPanel, "记录明细（跳过 / 保留 / 失败原因）：", 12, ui.Muted, new Thickness(0, 8, 0, 4));
+                    ui.LabelIn(detailPanel, "记录明细（删除 / 跳过 / 保留 / 失败原因）：", 12, ui.Muted, new Thickness(0, 8, 0, 4));
                     detailPanel.Children.Add(ui.List(entry.Details, 160));
                 }
                 else

@@ -33,6 +33,11 @@ internal static class ReadOnlyChecks
         Require(complete.LinkCount == 1, "A junction must be reported and skipped.");
         var quick = scanner.Scan(root, new[] { Path.Combine(root, "Temp") }, CancellationToken.None, null);
         Require(quick.Rows.Count == 1 && quick.Rows[0].Bytes == 22, "Quick scan must honor the chosen scope.");
+        var overlap = scanner.Scan(root, new[] { Path.Combine(root, "Temp", "Nested"), Path.Combine(root, "Temp") },
+            CancellationToken.None, null);
+        Require(overlap.FileCount == quick.FileCount && overlap.Tree.TotalBytes == 22 && overlap.Rows.Count == 1,
+            "Nested quick roots counted twice.");
+        Console.WriteLine("PASS: overlapping quick scan roots.");
         var candidate = scanner.MeasureCandidate(root, Path.Combine(root, "Temp"), DateTime.UtcNow.AddDays(-7), CancellationToken.None);
         Require(candidate.Bytes == 17 && candidate.Count == 1, "Preview must only include stale files.");
         Require(File.Exists(Path.Combine(root, "Temp", "Nested", "old.bin")), "Preview must leave files intact.");
@@ -50,6 +55,22 @@ internal static class ReadOnlyChecks
         var after = new Snapshot { CapturedAt = DateTime.UtcNow, Windows = "Windows", Apps = { new InstalledApp { Key = "test1", Name = "测试应用", Version = "2" } } };
         var store = new SnapshotStore(settings);
         var path = store.Save(before);
+        var invalid = Path.Combine(root, "invalid-snapshot.json");
+        foreach (var sample in new[] {
+            new Snapshot { Volumes = { null } }, new Snapshot { Apps = { null } },
+            new Snapshot { Disks = { null } }, new Snapshot { Disks = { new PhysicalDisk { Partitions = null } } },
+            new Snapshot { Disks = { new PhysicalDisk { Partitions = { null } } } },
+            new Snapshot { Volumes = { new VolumeInfo { Root = "D:" }, new VolumeInfo { Root = "d:" } } },
+            new Snapshot { Apps = { new InstalledApp { Key = "abc" }, new InstalledApp { Key = "ABC" } } },
+            new Snapshot { Disks = { new PhysicalDisk(), new PhysicalDisk() } } })
+        {
+            sample.CapturedAt = DateTime.UtcNow;
+            using (var output = File.Create(invalid))
+                new System.Runtime.Serialization.Json.DataContractJsonSerializer(typeof(Snapshot)).WriteObject(output, sample);
+            try { store.Load(invalid); throw new Exception("Broken snapshot reached UI."); }
+            catch (InvalidDataException) { }
+        }
+        Console.WriteLine("PASS: invalid snapshot rows, partitions and duplicate comparison keys.");
         Require(store.Load(path).Apps[0].Name == "测试应用", "Snapshot round trip must preserve Unicode data.");
         Require(SnapshotStore.Compare(before, after).Any(s => s.Contains("1 → 2")), "Comparison must report software version changes.");
         var previousDisk = SnapshotWithPartition(4096);
@@ -705,7 +726,7 @@ internal static class ReadOnlyChecks
         Require(redactedMd.IndexOf("AliceDev", StringComparison.OrdinalIgnoreCase) < 0 &&
             redactedMd.Contains(@"C:\Users\<USER>\Projects") &&
             redactedMd.Contains(@"c:\users\<USER>\Downloads") &&
-            redactedMd.Contains("NVMe <Disk> & Test") &&
+            redactedMd.Contains(@"NVMe \<Disk\> & Test") &&
             redactedMd.Contains("pip cache purge") &&
             redactedMd.Contains(@"C:\Users\<USER>\AppData\Local\Temp") &&
             redactedMd.Contains("新增软件"),
@@ -767,10 +788,18 @@ internal static class ReadOnlyChecks
             SnapshotAfter = noticeAfter,
             SnapshotDiff = noticeDiff
         };
+        var edgeScan = new ScanResult { Root = @"C:\Users\Alice Smith", Tree = new DirectoryNode() };
+        edgeScan.LargeFiles.Add(new SizeRow { Name = "sample[1](x).txt", Path = @"D:\test\sample[1](x).txt", Bytes = 90000000 });
+        var edgeReport = new DiagnosticReportData { Scan = edgeScan };
+        var edgeMd = DiagnosticReportExporter.ToMarkdown(edgeReport, noticeOpts);
+        Require(edgeMd.Contains(@"C:\Users\<USER>") && !edgeMd.Contains("Smith") &&
+            !DiagnosticReportExporter.ToHtml(edgeReport, noticeOpts).Contains("Smith") &&
+            edgeMd.Contains(@"sample\[1\](x).txt"), "Profile leaf leaked or Markdown label not escaped.");
+        Console.WriteLine("PASS: spaced profile leaf in both exports and literal Markdown file labels.");
         var noticeMd = DiagnosticReportExporter.ToMarkdown(noticeReport, noticeOpts);
         var noticeHtml = DiagnosticReportExporter.ToHtml(noticeReport, noticeOpts);
         Require(noticeMd.Contains("- 目录对比提示：") &&
-            noticeMd.Contains(@"D:\Profiles\<USER>\Desktop") &&
+            noticeMd.Contains(@"D:\\Profiles\\\<USER\>\\Desktop") &&
             noticeMd.IndexOf("ExampleUser", StringComparison.OrdinalIgnoreCase) < 0,
             "Markdown report must output redacted DirectoryNotice when HasDirectorySummaries is true.");
         Require(!noticeHtml.Contains("<script>") &&
@@ -1330,13 +1359,13 @@ internal static class ReadOnlyChecks
         File.WriteAllText(Path.Combine(caseDstWin32, guidB.ToString("N") + ".json"), receiptBJson);
 
         var caseResult = PortableDataImporter.Import(caseSrcRoot, caseDstData);
-        Require(caseResult.CopiedFiles == 2 && caseResult.SkippedConflicts == 2 && caseResult.SkippedUnsafe == 0 &&
+        Require(caseResult.CopiedFiles == 1 && caseResult.SkippedConflicts == 3 && caseResult.SkippedUnsafe == 0 &&
             caseResult.FailedItems.Count == 0 &&
             File.Exists(Path.Combine(caseDstWin32, guidA.ToString("N") + ".json")) &&
-            File.Exists(Path.Combine(caseDstWin32, guidA.ToString("N") + ".JSON.cleaned")) &&
+            !File.Exists(Path.Combine(caseDstWin32, guidA.ToString("N") + ".JSON.cleaned")) &&
             caseResult.ConflictItems.Any(x => String.Equals(x, @"win32-migrations\" + guidB.ToString("N") + ".json", StringComparison.OrdinalIgnoreCase)) &&
             caseResult.ConflictItems.Any(x => String.Equals(x, @"win32-migrations\" + guidB.ToString("N") + ".json.cleaned", StringComparison.OrdinalIgnoreCase)),
-            "PortableDataImporter must accept case-mismatched companion markers and classify conflicted receipt markers as SkippedConflicts instead of SkippedUnsafe.");
+            "Case variants must not bypass current-state validation of a new receipt marker.");
 
         var ancestorReal = Directory.CreateDirectory(Path.Combine(sandbox, "AncestorReal")).FullName;
         Directory.CreateDirectory(Path.Combine(ancestorReal, "snapshots"));

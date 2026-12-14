@@ -848,6 +848,19 @@ namespace DiskDesk
                 token.ThrowIfCancellationRequested();
                 var item = locked.Entry;
                 var block = ValidateEntryStillSafe(item, guarded, plan.Scan.Env, gitCache);
+                foreach (var note in locked.PrepareNotes.Take(100 - details.Count)) details.Add(note);
+                if (block == null && locked.Files.Count != 0 && !locked.Files.Any(f => f.MarkerOwner != null))
+                {
+                    foreach (var dir in locked.DirectoriesBottomUp)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (DirectoryStreamsSafe(dir)) continue;
+                        block = "目录含附加数据流或无法核实，已保留";
+                        break;
+                    }
+                }
+                if (block == null && locked.Files.Count == 0 && HasUnplannedEntries(locked, guarded, token))
+                    block = "目录内容、保护状态或数据流已变化，请重新扫描";
                 locked.EligibleAtDryRun = block == null;
                 foreach (var f in locked.Files) f.EligibleAtDryRun = block == null;
                 if (block == null)
@@ -860,7 +873,7 @@ namespace DiskDesk
                         var reason = guarded.Contains(file.Path) ? "迁移或回滚目录受保护" :
                             CheckAncestors(locked, Path.GetDirectoryName(file.Path)) ??
                             FileIdentity.VerifyArtifactUnchanged(file.Path, file.Identity);
-                        if (reason == null && file.MarkerOwner != null && HasUnplannedEntries(locked))
+                        if (reason == null && file.MarkerOwner != null && HasUnplannedEntries(locked, guarded, token))
                             reason = "虚拟环境出现未预演的内容，保留标识";
                         file.EligibleAtDryRun = reason == null;
                         if (reason != null)
@@ -980,6 +993,8 @@ namespace DiskDesk
                         Module = "构建产物安全清理",
                         Target = plan.Scan.Root,
                         DeletedCount = outcome.DeletedFiles,
+                        DeletedDirectoryCount = outcome.DeletedDirectories + outcome.DeletedItemPaths.Count,
+                        DeletedItemCount = outcome.DeletedItems,
                         SkippedCount = outcome.SkippedItems,
                         NotProcessedCount = outcome.NotProcessed,
                         FreedBytes = outcome.DeletedBytes,
@@ -1494,6 +1509,13 @@ namespace DiskDesk
                         continue;
                     }
 
+                    if (!DirectoryStreamsSafe(frame.Path))
+                    {
+                        locked.SkippedAtPrepare++;
+                        AddDetail(locked.PrepareNotes, "目录含附加数据流或无法核实，已保留 · " + frame.Path);
+                        stack.Pop();
+                        continue;
+                    }
                     locked.DirectoryKeys.Add(frame.Path, CopyObject.ReadPath(frame.Path, true).Key);
                     var prefix = frame.Path.EndsWith("\\", StringComparison.Ordinal) ? frame.Path : frame.Path + "\\";
                     FindData entry;
@@ -1663,7 +1685,7 @@ namespace DiskDesk
             return DirectoryProtection.BeforeDelete(scan.Protection, path);
         }
 
-        private static bool HasUnplannedEntries(LockedArtifactItem item)
+        private static bool HasUnplannedEntries(LockedArtifactItem item, DirectoryProtection guarded, CancellationToken token)
         {
             var known = new HashSet<string>(item.Files.Select(f => f.Path), StringComparer.Ordinal);
             known.UnionWith(item.DirectoryKeys.Keys);
@@ -1671,7 +1693,9 @@ namespace DiskDesk
             {
                 foreach (var dir in item.DirectoriesBottomUp)
                 {
-                    if (CopyObject.ReadPath(dir, true).Key != item.DirectoryKeys[dir] ||
+                    token.ThrowIfCancellationRequested();
+                    if (guarded.Contains(dir) || !DirectoryStreamsSafe(dir) ||
+                        CopyObject.ReadPath(dir, true).Key != item.DirectoryKeys[dir] ||
                         Directory.EnumerateFileSystemEntries(dir).Any(p => !known.Contains(p))) return true;
                 }
                 return false;
@@ -1684,6 +1708,7 @@ namespace DiskDesk
         {
             try
             {
+                if (!DirectoryStreamsSafe(root)) return "虚拟环境目录数据流无法核实，保留 pyvenv.cfg";
                 var entries = Directory.GetFileSystemEntries(root);
                 if (entries.Length == 1 && String.Equals(entries[0], marker, StringComparison.Ordinal)) return null;
             }
@@ -1776,6 +1801,7 @@ namespace DiskDesk
                 if (DeleteEmptyPlainDirectoryByHandle(dirPath, locked.DirectoryKeys[dirPath],
                     () => CheckFinal(locked, scan, revision, dirPath, token), out dirReason))
                 {
+                    if (locked.EmptyOnly) AddDetail(outcome.Details, "已删除空目录 · " + dirPath);
                     if (EqualsIgnoreCase(dirPath, rootPath)) rootDeleted = true;
                     else outcome.DeletedDirectories++;
                 }
@@ -1822,6 +1848,33 @@ namespace DiskDesk
             }
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IoStatusBlock
+        {
+            public IntPtr Status;
+            public UIntPtr Information;
+        }
+
+        [DllImport("ntdll.dll")]
+        private static extern int NtQueryInformationFile(SafeFileHandle handle, out IoStatusBlock status,
+            [Out] byte[] buffer, int length, int informationClass);
+
+        // Directories have no default data stream. Require a successful, empty FileStreamInformation result.
+        private static bool DirectoryStreamsSafe(SafeFileHandle handle)
+        {
+            IoStatusBlock status;
+            var buffer = new byte[512];
+            return NtQueryInformationFile(handle, out status, buffer, buffer.Length, 22) == 0 &&
+                status.Information == UIntPtr.Zero;
+        }
+
+        private static bool DirectoryStreamsSafe(string path)
+        {
+            using (var handle = CreateFile(@"\\?\" + path, ReadAttributes, 7, IntPtr.Zero, OpenExisting,
+                OpenReparsePoint | BackupSemantics, IntPtr.Zero))
+                return !handle.IsInvalid && DirectoryStreamsSafe(handle);
+        }
+
         private static bool DeleteEmptyPlainDirectoryByHandle(string path, string expectedKey, Func<string> check, out string reason)
         {
             reason = null;
@@ -1854,6 +1907,11 @@ namespace DiskDesk
                 }
                 reason = check();
                 if (reason != null) return false;
+                if (!DirectoryStreamsSafe(handle))
+                {
+                    reason = "目录含附加数据流或无法核实，已保留";
+                    return false;
+                }
                 if (!DeleteByHandleDisposition(handle, data.Attributes))
                 {
                     reason = Reason(Marshal.GetLastWin32Error());

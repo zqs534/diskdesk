@@ -5,6 +5,7 @@ using System.Windows.Controls;
 using System.Threading;
 using System.Windows;
 using System.Windows.Markup;
+using System.Windows.Threading;
 using System.Xml;
 using DiskDesk;
 
@@ -58,6 +59,17 @@ internal static class CleanupUiHost
                 });
                 return result;
             });
+            if (args.Length == 2 && args[1] == "--navigation")
+            {
+                SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
+                try { workspace.CheckNavigation(root); }
+                catch (Exception ex)
+                {
+                    File.WriteAllText(Path.Combine(root, "failure.txt"), ex.ToString());
+                    Environment.ExitCode = 1;
+                }
+                return;
+            }
             if (args.Length == 2 && args[1] == "--duplicate-scope")
             {
                 workspace.CheckDuplicateScope(root);
@@ -78,6 +90,30 @@ namespace DiskDesk
             {
                 if (child is T) yield return (T)child;
                 foreach (var nested in FixtureControls<T>(child)) yield return nested;
+            }
+        }
+
+        internal void CheckNavigation(string root)
+        {
+            volumes.Add(new VolumeInfo { Root = scanDrive, Total = 100, Free = 50 });
+            Func<bool> enabled = () => FixtureControls<Button>(content)
+                .Single(b => Object.Equals(b.Content, "扫描 " + ScanDriveName)).IsEnabled;
+            foreach (var artifacts in new[] { true, false })
+            {
+                page = artifacts ? "构建产物" : "重复文件";
+                artifactRoot = duplicateRoot = Directory.CreateDirectory(Path.Combine(root, Guid.NewGuid().ToString("N"))).FullName;
+                if (artifacts) StartArtifactScan(); else StartDuplicateScan();
+                Show("总览");
+                if (enabled()) throw new Exception("Expected a pending scan.");
+                var deadline = DateTime.UtcNow.AddSeconds(15);
+                while (!NativeIdle && DateTime.UtcNow < deadline)
+                {
+                    var frame = new DispatcherFrame();
+                    Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.Background,
+                        new Action(() => frame.Continue = false));
+                    Dispatcher.PushFrame(frame);
+                }
+                if (!enabled()) throw new Exception("Overview did not recover after background task.");
             }
         }
 

@@ -104,12 +104,20 @@ namespace DiskDesk
 
                 // Publish status markers only for receipts accepted in this import.
                 Array.Sort(srcFiles, StringComparer.OrdinalIgnoreCase);
+                var names = new HashSet<string>(srcFiles, StringComparer.OrdinalIgnoreCase);
                 foreach (var srcFile in srcFiles)
                 {
                     var name = Path.GetFileName(srcFile);
                     if (ShouldSkipTransientFile(name)) continue;
                     var label = subName + "\\" + name;
                     bool migration = subName != "snapshots";
+                    if (migration && name.EndsWith(".json", StringComparison.OrdinalIgnoreCase) &&
+                        names.Contains(srcFile + ".cleaned") && names.Contains(srcFile + ".restored"))
+                    {
+                        result.SkippedUnsafe++;
+                        result.Details.Add("迁移标记互斥，已跳过整组记录：" + label);
+                        continue;
+                    }
                     if (migration && !name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
                     {
                         var extension = Path.GetExtension(name).ToLowerInvariant();
@@ -121,22 +129,19 @@ namespace DiskDesk
                             result.Details.Add("已跳过无对应新记录的标记或未知文件：" + label);
                             continue;
                         }
-                        if (conflictSet.Contains(baseLabel))
+                        if (conflictSet.Contains(baseLabel) || importedSet.Contains(baseLabel))
                         {
                             if (TryCompleteMarker(srcFile, Path.Combine(dstSub, name), extension, environment, result, label))
                                 continue;
                             result.SkippedConflicts++;
                             result.ConflictItems.Add(label);
                             conflictSet.Add(label);
-                            result.Details.Add("对应迁移记录已存在（未覆盖），同步跳过伴随状态标记：" + label);
+                            result.Details.Add("无法核实迁移状态或标记冲突，已跳过伴随标记：" + label);
                             continue;
                         }
-                        if (!importedSet.Contains(baseLabel))
-                        {
-                            result.SkippedUnsafe++;
-                            result.Details.Add("已跳过无对应新记录的标记或未知文件：" + label);
-                            continue;
-                        }
+                        result.SkippedUnsafe++;
+                        result.Details.Add("已跳过无对应记录的标记：" + label);
+                        continue;
                     }
                     CopyPlainFileIfAbsent(srcFile, Path.Combine(dstSub, name), label, result, importedSet, conflictSet,
                         migration && name.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
@@ -210,9 +215,9 @@ namespace DiskDesk
             }
         }
 
-        private static FileStream OpenPlainReadStream(string source)
+        private static FileStream OpenPlainReadStream(string source, bool exclusive = false)
         {
-            var handle = CreateFile(@"\\?\" + source, GenericReadAccess, ShareRead, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero);
+            var handle = CreateFile(@"\\?\" + source, GenericReadAccess, exclusive ? 0U : ShareRead, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero);
             if (handle.IsInvalid)
             {
                 int err = Marshal.GetLastWin32Error();
@@ -263,7 +268,7 @@ namespace DiskDesk
                 if (!IsSafeRegularFile(source) || !IsSafeRegularFile(oldRecord) || !IsSafeRegularFile(localRecord) ||
                     !Absent(target) || !Absent(oldRecord + opposite) || !Absent(localRecord + opposite)) return false;
                 using (var original = OpenPlainReadStream(oldRecord))
-                using (var local = OpenPlainReadStream(localRecord))
+                using (var local = OpenPlainReadStream(localRecord, true))
                 {
                     if (original.Length == 0 || original.Length > 65536 || original.Length != local.Length) return false;
                     for (long i = 0; i < original.Length; i++)

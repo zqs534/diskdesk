@@ -291,7 +291,8 @@ namespace DiskDesk
         private string InspectHistory(Win32MigrationReceipt item, IReadOnlyList<InstalledApp> installed, CancellationToken token)
         {
             var path = RecordPath(item.Id);
-            if (Exists(path + ".restored")) return "已回滚";
+            if (Exists(path + ".restored"))
+                return Exists(path + ".cleaned") ? "状态冲突，无法核实" : "已回滚";
             if (Exists(path + ".cleaned")) return "副本已清理";
             var backup = Exists(item.Backup);
             item.CleanupStarted = Exists(item.CleaningBackup);

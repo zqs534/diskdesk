@@ -469,6 +469,15 @@ namespace DiskDesk
                 var snapshot = (Snapshot)new DataContractJsonSerializer(typeof(Snapshot)).ReadObject(stream);
                 if (snapshot == null || snapshot.Apps == null || snapshot.Volumes == null || snapshot.Disks == null || snapshot.Notes == null)
                     throw new InvalidDataException("快照格式无效。");
+                var volumes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var apps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var disks = new HashSet<int>();
+                if (snapshot.Volumes.Any(v => v == null || String.IsNullOrWhiteSpace(v.Root) || !volumes.Add(v.Root)) ||
+                    snapshot.Apps.Any(a => a == null || String.IsNullOrWhiteSpace(a.Key) || !apps.Add(a.Key)) ||
+                    snapshot.Disks.Any(d => d == null || !disks.Add(d.Index) || d.Partitions == null ||
+                        d.Partitions.Any(part => part == null)) ||
+                    (snapshot.Directories != null && snapshot.Directories.Any(d => d == null)))
+                    throw new InvalidDataException("快照存在缺失的记录、无效的分区列表或重复的标识。");
                 return snapshot;
             }
         }

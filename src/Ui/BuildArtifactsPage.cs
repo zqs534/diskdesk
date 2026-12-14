@@ -883,7 +883,7 @@ namespace DiskDesk
             {
                 if (artifactOperation == operation) artifactOperation = null;
                 operation.Dispose();
-                if (!closed && page == "构建产物") Render();
+                if (!closed) Render();
             }
         }
 
@@ -950,7 +950,7 @@ namespace DiskDesk
                 artifactDryRunning = false;
                 if (artifactOperation == operation) artifactOperation = null;
                 operation.Dispose();
-                if (!closed && page == "构建产物") Render();
+                if (!closed) Render();
             }
         }
 
@@ -1046,7 +1046,7 @@ namespace DiskDesk
                 artifactDeleting = false;
                 if (artifactOperation == operation) artifactOperation = null;
                 operation.Dispose();
-                if (!closed && page == "构建产物") Render();
+                if (!closed) Render();
             }
         }
 

@@ -211,16 +211,20 @@ namespace DiskDesk
             }
             catch (Exception error)
             {
-                string message = error.Message;
-                if (dispatched && message.IndexOf("[DISKDESK_STAGE:", StringComparison.Ordinal) < 0)
-                    message = UnconfirmedMarker + message;
-                return InterpretCreateFailure(plan.Letter, message);
+                return InterpretCreateFailure(plan.Letter, error.Message, dispatched);
             }
         }
 
-        internal static PartitionCreateResult InterpretCreateFailure(char letter, string errorMessage)
+        internal static PartitionCreateResult InterpretCreateFailure(char letter, string errorMessage, bool dispatched = true)
         {
-            var raw = (errorMessage ?? "").Replace("[DISKDESK_STAGE:NOT_CREATED]", "");
+            const string notCreated = "[DISKDESK_STAGE:NOT_CREATED]";
+            var raw = errorMessage ?? "";
+            if (dispatched && raw.IndexOf(notCreated, StringComparison.Ordinal) < 0 &&
+                raw.IndexOf(CreatedUnformattedMarker, StringComparison.Ordinal) < 0 &&
+                raw.IndexOf(FormatMarker, StringComparison.Ordinal) < 0 &&
+                raw.IndexOf(UnconfirmedMarker, StringComparison.Ordinal) < 0)
+                raw = UnconfirmedMarker + raw;
+            raw = raw.Replace(notCreated, "");
             int formatIdx = raw.IndexOf(FormatMarker, StringComparison.Ordinal);
             if (formatIdx >= 0)
                 return new PartitionCreateResult

@@ -15,6 +15,8 @@ namespace DiskDesk
         [DataMember] public string TimestampUtc { get; set; }
         [DataMember] public string Module { get; set; }
         [DataMember] public string Target { get; set; }
+        [DataMember] public int DeletedDirectoryCount { get; set; }
+        [DataMember] public int DeletedItemCount { get; set; }
         [DataMember] public int DeletedCount { get; set; }
         [DataMember] public int SkippedCount { get; set; }
         [DataMember] public int NotProcessedCount { get; set; }
@@ -61,6 +63,9 @@ namespace DiskDesk
         {
             get
             {
+                if (DeletedDirectoryCount > 0 || DeletedItemCount > 0)
+                    return "删 " + DeletedCount + " 文件 / " + DeletedDirectoryCount + " 目录 · 完成 " +
+                        DeletedItemCount + " 项 / 跳 " + SkippedCount;
                 return "删 " + DeletedCount.ToString("N0", CultureInfo.InvariantCulture) +
                     " / 跳 " + SkippedCount.ToString("N0", CultureInfo.InvariantCulture);
             }
@@ -322,6 +327,8 @@ namespace DiskDesk
                     : entry.TimestampUtc,
                 Module = entry.Module ?? "安全清理",
                 Target = entry.Target ?? "",
+                DeletedDirectoryCount = Math.Max(0, entry.DeletedDirectoryCount),
+                DeletedItemCount = Math.Max(0, entry.DeletedItemCount),
                 DeletedCount = Math.Max(0, entry.DeletedCount),
                 SkippedCount = Math.Max(0, entry.SkippedCount),
                 NotProcessedCount = Math.Max(0, entry.NotProcessedCount),

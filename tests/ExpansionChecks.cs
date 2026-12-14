@@ -151,10 +151,19 @@ internal static class ExpansionChecks
         File.Copy(receiptJson, Path.Combine(portable, name));
         File.WriteAllText(Path.Combine(portable, name + ".cleaned"), "");
         var imported = PortableDataImporter.Import(Path.GetDirectoryName(portable), snapshotDir);
-        Require(imported.CopiedFiles == 2 && imported.FailedItems.Count == 0 &&
-            File.Exists(Path.Combine(snapshotDir, "win32-migrations", name + ".cleaned")) &&
+        Require(imported.CopiedFiles == 1 && imported.SkippedConflicts == 1 && imported.FailedItems.Count == 0 &&
+            !File.Exists(Path.Combine(snapshotDir, "win32-migrations", name + ".cleaned")) &&
             new Win32Migration(Path.Combine(snapshotDir, "win32-migrations"), scope).ReadProtectedReceipts().Count == 1,
-            "Valid migration receipt and its marker must import together.");
+            "A live backup must prevent importing a cleaned marker even on first import.");
+        File.WriteAllText(Path.Combine(portable, name + ".restored"), "");
+        var conflictData = Path.Combine(fixture, "contradictory");
+        var conflicts = PortableDataImporter.Import(Path.GetDirectoryName(portable), conflictData);
+        Require(conflicts.CopiedFiles == 0 && conflicts.SkippedUnsafe == 3 &&
+            Directory.GetFiles(Path.Combine(conflictData, "win32-migrations")).Length == 0,
+            "Conflicting markers must block the entire group.");
+        Require(new Win32Migration(portable, scope).History(apps, CancellationToken.None).Single().Status.Contains("冲突"),
+            "Contradictory history must not report a successful rollback.");
+        Console.WriteLine("PASS: fresh import and history reject contradictory outcomes.");
         var migratedAppFile = Path.Combine(win32Receipt.Destination, "app.dat");
         var backupAppFile = Path.Combine(win32Receipt.Backup, "app.dat");
         File.SetLastWriteTimeUtc(migratedAppFile, DateTime.UtcNow.AddDays(-12));
@@ -303,6 +312,10 @@ internal static class ExpansionChecks
             File.Exists(artifactLib) && File.Exists(migratedAppFile) && File.Exists(backupAppFile),
             "All fail-closed blocks must preserve software files, cleanup files, build artifacts, and duplicate candidates.");
         win32.Rollback(win32Receipt, apps, CancellationToken.None);
+        File.Delete(Path.Combine(portable, name + ".cleaned"));
+        var freshData = Path.Combine(fixture, "fresh-restored");
+        Require(PortableDataImporter.Import(Path.GetDirectoryName(portable), freshData).CopiedFiles == 2 &&
+            File.Exists(Path.Combine(freshData, "win32-migrations", name + ".restored")), "Valid fresh marker lost.");
         var retryRoot = Directory.CreateDirectory(Path.Combine(fixture, "retry-import")).FullName;
         var retryJournal = Directory.CreateDirectory(Path.Combine(retryRoot, "win32-migrations")).FullName;
         var retryData = Path.Combine(fixture, "retry-data");
@@ -732,7 +745,13 @@ function Set-Partition {
         CheckPartitionScript(fakeStorage, "overlap", PartitionCommands.CreationScript, creating, "blocked:");
         CheckPartitionScript(fakeStorage, "already-formatted", PartitionCommands.CreationScript, creating, "blocked:create");
         CheckPartitionScript(fakeStorage, "occupied", PartitionCommands.CreationScript, creating, "blocked:");
-        var notCreated = PartitionCommands.InterpretCreateFailure('G', "所选区域已不满足新建分区条件。");
+        var notCreated = PartitionCommands.InterpretCreateFailure('G', "所选区域已不满足新建分区条件。", false);
+        foreach (var broken in new[] { "", "échec", "[DISKDESK_STAGE:FORMAT_UNCONF", "[DISKDESK_STAGE:OTHER]" })
+            Require(PartitionCommands.InterpretCreateFailure('G', broken).Stage == PartitionCreateStage.Unconfirmed,
+                "Dispatched but unrecognized failure must remain unconfirmed.");
+        Require(PartitionCommands.InterpretCreateFailure('G', "[DISKDESK_STAGE:NOT_CREATED] stopped").Stage ==
+            PartitionCreateStage.NotCreated, "Explicit pre-create failure must remain recognizable.");
+        Console.WriteLine("PASS: truncated and localized partition failures.");
         var createdUnformatted = PartitionCommands.InterpretCreateFailure('G', "[DISKDESK_STAGE:CREATED_UNFORMATTED] 无法确认新建分区仍为空白，已停止格式化。");
         var unconfirmed = PartitionCommands.InterpretCreateFailure('G', "[DISKDESK_STAGE:UNCONFIRMED] Windows 未返回可核对的格式化结果。");
         Require(notCreated.Stage == PartitionCreateStage.NotCreated && notCreated.StageLabel == "未创建" &&

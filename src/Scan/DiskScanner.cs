@@ -118,11 +118,18 @@ namespace DiskDesk
             var rootNode = new DirectoryNode { Name = DirectoryDisplayName(root), Path = root };
             if (quickFolders != null)
             {
-                foreach (var folder in quickFolders.Distinct(StringComparer.OrdinalIgnoreCase))
+                var covered = new List<string>();
+                foreach (var folder in quickFolders.Where(f => !String.IsNullOrWhiteSpace(f))
+                    .Select(f => Path.GetFullPath(f).TrimEnd('\\')).Where(f => f.Length > 2)
+                    .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(f => f.Length))
                 {
                     token.ThrowIfCancellationRequested();
+                    if (covered.Any(parent => IsWithin(parent, folder))) continue;
                     if (IsWithin(root, folder) && Reachable(folder, result, true))
+                    {
                         AddFolder(folder, rootNode, result, token, progress);
+                        covered.Add(folder);
+                    }
                 }
             }
             else

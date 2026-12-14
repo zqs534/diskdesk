@@ -23,6 +23,7 @@ internal static class CleanupChecks
     public static void Main(string[] args)
     {
         var root = args[0];
+        DirectorySafetyChecks(root);
         var streams = DuplicateFinder.Scan(Path.Combine(root, "stream-check"), 512, CancellationToken.None,
             null, new DuplicatePathEnvironment { BlockGenericUsersAppData = false });
         Require(streams.ScannedFiles == 2 && streams.Groups.Count == 0, "Named streams must prevent duplicate deletion.");
@@ -1674,6 +1675,11 @@ internal static class CleanupChecks
         File.WriteAllText(Path.Combine(sdirRepo, "package.json"), "{}");
         var sdirDist = Directory.CreateDirectory(Path.Combine(sdirRepo, "dist")).FullName;
         File.WriteAllBytes(Path.Combine(sdirDist, "out.js"), new byte[128]);
+        var invalidExt = Path.Combine(root, "invalid-ext.bin");
+        WriteGitIndexV2WithExtension(invalidExt, new string[0], "1ABC", new byte[0]);
+        Require(GitIndexReader.ParseIndexBytes(sdirRepo, sdirGit, File.ReadAllBytes(invalidExt)).IsUnverifiable,
+            "Non-uppercase unknown extension accepted.");
+        Console.WriteLine("PASS: invalid extension signature with valid checksum.");
         var sdirSnapshot = GitIndexReader.ReadForRepo(sdirRepo);
         Require(sdirSnapshot.IsUnverifiable && sdirSnapshot.UnverifiableReason.Contains("sdir"),
             "GitIndexReader must fail-closed on mandatory lowercase extension 'sdir'.");
@@ -1750,6 +1756,62 @@ internal static class CleanupChecks
         Console.WriteLine("PASS: v1.3.2 generic-dir manual review, DryRun locked file preview, and Git split-index Fail-Closed guard.");
         Console.WriteLine("PASS: v1.3.3 searchable DryRun locked file exclusion and all-excluded no-op protection.");
         Console.WriteLine("PASS: v1.3.5 mandatory Git extension 'sdir' guard, partial .venv pyvenv.cfg preservation, and mixed empty/excluded handling.");
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle OpenTestStream(string name,
+        uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+
+    private static void DirectorySafetyChecks(string root)
+    {
+        var env = new DuplicatePathEnvironment { BlockGenericUsersAppData = false };
+        var token = CancellationToken.None;
+        foreach (var mode in new[] { "before", "preview", "late", "added", "protected", "audit" })
+        {
+            var folder = Directory.CreateDirectory(Path.Combine(root, "dir-" + mode)).FullName;
+            bool python = mode == "protected";
+            File.WriteAllText(Path.Combine(folder, python ? "pyproject.toml" : "package.json"), "{}");
+            string dir = Directory.CreateDirectory(Path.Combine(folder, python ? ".venv" : "node_modules")).FullName;
+            var lib = Path.Combine(dir, "Lib");
+            if (python)
+            {
+                Directory.CreateDirectory(lib);
+                File.WriteAllText(Path.Combine(dir, "pyvenv.cfg"), "home=fixture");
+            }
+            Action addStream = () =>
+            {
+                using (var handle = OpenTestStream(dir + ":FixtureNote", 0x40000000, 0, IntPtr.Zero, 1, 0x02000000, IntPtr.Zero))
+                {
+                    Require(!handle.IsInvalid, "Cannot create directory stream: " + Marshal.GetLastWin32Error());
+                    using (var stream = new FileStream(handle, FileAccess.Write)) stream.WriteByte(42);
+                }
+            };
+            bool guarded = false;
+            var scan = BuildArtifactCleaner.Scan(folder, token, null, env, () => guarded
+                ? new DirectoryProtection(new[] { lib }) : new DirectoryProtection());
+            if (mode == "before") addStream();
+            var plan = BuildArtifactCleaner.Prepare(scan, scan.Items);
+            if (mode == "preview") addStream();
+            if (mode == "added") File.WriteAllText(Path.Combine(dir, "late.txt"), "new");
+            guarded = python;
+            var dry = BuildArtifactCleaner.DryRun(plan, token);
+            Require(dry.EligibleBytes == 0 && plan.HasAnyActionableItem == (mode == "audit" || mode == "late"),
+                "Incorrect directory or marker eligibility: " + mode);
+            if (mode == "before") Require(dry.Details.Any(line => line.Contains("数据流")), "Missing stream warning.");
+            if (mode == "late") addStream();
+            var log = new CleanupAuditLog(Path.Combine(folder, "audit.json"));
+            var result = BuildArtifactCleaner.Execute(plan, token, null, log);
+            if (mode == "audit")
+            {
+                string warning;
+                var row = log.TryRead(out warning).Single();
+                Require(!Directory.Exists(dir) && row.DeletedDirectoryCount == 1 && row.DeletedItemCount == 1 &&
+                    row.Details.Any(line => line.Contains(dir)), "Missing empty directory audit.");
+            }
+            else Require(Directory.Exists(dir) && result.DeletedItems == 0 &&
+                (!python || File.Exists(Path.Combine(dir, "pyvenv.cfg"))), "Unsafe directory removal: " + mode);
+        }
+        Console.WriteLine("PASS: directory streams at prepare, preview and execution, stale empty trees, protected venv and audit.");
     }
 
     private static void WriteGitIndexV2(string indexPath, params string[] trackedRelPaths)

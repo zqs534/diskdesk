@@ -421,7 +421,7 @@ namespace DiskDesk
             {
                 if (duplicateOperation == operation) duplicateOperation = null;
                 operation.Dispose();
-                if (!closed && page == "重复文件") Render();
+                if (!closed) Render();
             }
         }
 
@@ -476,7 +476,7 @@ namespace DiskDesk
             {
                 if (duplicateOperation == operation) duplicateOperation = null;
                 operation.Dispose();
-                if (!closed && page == "重复文件") Render();
+                if (!closed) Render();
             }
         }
 
@@ -559,7 +559,7 @@ namespace DiskDesk
                 duplicateDeleting = false;
                 if (duplicateOperation == operation) duplicateOperation = null;
                 operation.Dispose();
-                if (!closed && page == "重复文件") Render();
+                if (!closed) Render();
             }
         }
 

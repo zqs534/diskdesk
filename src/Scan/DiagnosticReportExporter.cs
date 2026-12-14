@@ -81,6 +81,9 @@ namespace DiskDesk
             }
 
             string result = text;
+            // A profile leaf can include spaces. Match the whole segment before considering known aliases.
+            const string usersSegment = @"([A-Za-z]:[\\/]Users[\\/])(?!(?:<USER>|Public|Default|Default User|All Users)(?:[\\/]|$))(?:(?![A-Za-z]:[\\/])[^\\/\r\n""<>|:])+";
+            result = Regex.Replace(result, usersSegment, "$1<USER>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
             foreach (var profile in profiles)
             {
                 if (String.IsNullOrWhiteSpace(profile)) continue;
@@ -100,10 +103,6 @@ namespace DiskDesk
                 var pattern = @"((?:[A-Za-z]:)?[\\/]Users[\\/])" + Regex.Escape(name) + @"(?=[\\/]|$|\s|""|'|\)|\]|\||,|;)";
                 result = Regex.Replace(result, pattern, "$1<USER>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
             }
-            var genericUsersWithChildPattern = @"([A-Za-z]:[\\/]Users[\\/])(?!(?:<USER>|Public|Default|Default User|All Users)[\\/])[^\\/\r\n""'<>|]+?(?=[\\/])";
-            result = Regex.Replace(result, genericUsersWithChildPattern, "$1<USER>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-            var genericUsersLeafPattern = @"([A-Za-z]:[\\/]Users[\\/])(?!(?:<USER>|Public|Default|Default User|All Users)(?:[\\/]|$|\s|""|'|\)|\]|\||,|;))[^\\/\r\n""'<>|\s]+(?=[\\/]|$|\s|""|'|\)|\]|\||,|;)";
-            result = Regex.Replace(result, genericUsersLeafPattern, "$1<USER>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
             return result;
         }
 
@@ -915,15 +914,18 @@ namespace DiskDesk
 
         private static string MdCell(string raw, DiagnosticExportOptions opts)
         {
-            return SafeText(raw, opts).Replace("\r", " ").Replace("\n", " ").Replace("|", "\\|");
+            var text = SafeText(raw, opts).Replace("\r", " ").Replace("\n", " ");
+            return Regex.Replace(text, @"([\\\x60*_\[\]|~<>])", @"\$1");
         }
 
         private static string MdCode(string raw, DiagnosticExportOptions opts)
         {
-            var clean = MdCell(raw, opts);
+            var clean = SafeText(raw, opts).Replace("\r", " ").Replace("\n", " ").Replace("|", "\\|");
             if (clean.Length == 0) return "—";
-            if (clean.IndexOf('`') >= 0) return "`` " + clean + " ``";
-            return "`" + clean + "`";
+            int longest = 0;
+            foreach (Match run in Regex.Matches(clean, "\x60+")) longest = Math.Max(longest, run.Length);
+            string fence = new string('\x60', longest + 1);
+            return longest == 0 ? fence + clean + fence : fence + " " + clean + " " + fence;
         }
 
         private static string EscapePathSeparators(string path)
