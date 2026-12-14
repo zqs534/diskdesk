@@ -14,24 +14,32 @@ namespace DiskDesk
         private string exportNotice = "";
         private string lastExportedReportPath;
 
-        private Border DiagnosticExportCard()
+        private Border DiagnosticExportCard(bool compact = false)
         {
             var panel = new StackPanel();
             var titleRow = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
             var pill = ui.Pill("100% 本地只读", "BadgeInfo");
             pill.Margin = new Thickness(0, 0, 9, 0);
             titleRow.Children.Add(pill);
-            titleRow.Children.Add(ui.Text("一键导出脱敏只读诊断报告", 17, ui.Ink, true));
+            titleRow.Children.Add(ui.Text("导出只读诊断报告", compact ? 15 : 17, ui.Ink, true));
             panel.Children.Add(titleRow);
 
-            ui.LabelIn(panel, "汇总当前已采集的卷容量、分区布局、目录 Top 列表、大文件 Top 20、空间大户与已知用户文件夹、清理预览/演练及最近两次快照对比，支持导出 Markdown (.md) 或单文件网页 (.html)。尚未扫描的区块如实标注，绝不触发额外写操作。",
-                13, ui.Muted, new Thickness(0, 6, 0, 8));
+            const string fullDescription = "汇总当前已采集的卷容量、分区布局、目录 Top 列表、大文件 Top 20、空间大户与已知用户文件夹、清理预览/演练及最近两次快照对比，支持导出 Markdown (.md) 或单文件网页 (.html)。尚未扫描的区块如实标注，绝不触发额外写操作。";
+            var summaryText = ui.Text(compact ? "支持导出 .md / 单文件 .html（未采集项如实标注，不写入本机）" : fullDescription,
+                compact ? 12 : 13, ui.Muted);
+            summaryText.Margin = new Thickness(0, compact ? 8 : 6, 0, compact ? 6 : 8);
+            if (compact)
+            {
+                summaryText.ToolTip = fullDescription;
+            }
+            panel.Children.Add(summaryText);
 
             var redactBox = new CheckBox
             {
-                Content = "路径脱敏（默认开启，将路径中的本机用户名替换为 <USER>）",
+                Content = "路径脱敏（将路径中的用户名替换为 <USER>）",
                 IsChecked = exportRedactPaths,
                 IsEnabled = NativeIdle,
+                ToolTip = "默认开启，分享排查报告时隐藏当前用户名",
                 Margin = new Thickness(0, 2, 0, 0)
             };
             AutomationProperties.SetName(redactBox, "路径脱敏");
@@ -40,18 +48,26 @@ namespace DiskDesk
             panel.Children.Add(redactBox);
 
             var actions = ui.Actions();
-            actions.Children.Add(ui.Button("导出诊断报告", ExportDiagnosticReport, available: NativeIdle));
-            if (!String.IsNullOrWhiteSpace(lastExportedReportPath) && File.Exists(lastExportedReportPath))
+            if (compact) actions.Margin = new Thickness(0, 10, 0, 0);
+            var exportBtn = ui.Button("导出诊断报告", ExportDiagnosticReport, available: NativeIdle);
+            bool hasExported = !String.IsNullOrWhiteSpace(lastExportedReportPath) && File.Exists(lastExportedReportPath);
+            if (!hasExported) exportBtn.Margin = new Thickness(0);
+            actions.Children.Add(exportBtn);
+            if (hasExported)
             {
                 var exportedPath = lastExportedReportPath;
-                actions.Children.Add(ui.Button("打开所在文件夹", () => OpenExportedReportLocation(exportedPath)));
+                var openBtn = ui.Button("打开所在文件夹", () => OpenExportedReportLocation(exportedPath));
+                openBtn.Margin = new Thickness(0);
+                actions.Children.Add(openBtn);
             }
             panel.Children.Add(actions);
 
             if (!String.IsNullOrEmpty(exportNotice))
-                ui.LabelIn(panel, exportNotice, 13, ui.BlueInk, new Thickness(0, 8, 0, 0), true);
+                ui.LabelIn(panel, exportNotice, compact ? 12 : 13, ui.BlueInk, new Thickness(0, 8, 0, 0), true);
 
-            return ui.Card(panel);
+            var card = ui.Card(panel);
+            if (compact) card.Padding = new Thickness(16);
+            return card;
         }
 
         private void ExportDiagnosticReport()

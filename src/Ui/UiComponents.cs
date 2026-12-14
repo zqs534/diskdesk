@@ -31,7 +31,25 @@ namespace DiskDesk
 
         public Brush HeroBackground()
         {
-            return new LinearGradientBrush((Color)window.FindResource("HeroStart"), (Color)window.FindResource("HeroEnd"), 24);
+            return new LinearGradientBrush((Color)window.FindResource("HeroStart"), (Color)window.FindResource("HeroEnd"), 135);
+        }
+
+        public Brush UsageBrush(double usedPercent)
+        {
+            if (usedPercent >= 90.0)
+                return new SolidColorBrush((Color)window.FindResource("GaugeDangerStart"));
+            if (usedPercent >= 80.0)
+                return new SolidColorBrush((Color)window.FindResource("GaugeWarnStart"));
+            return Blue;
+        }
+
+        private Brush GaugeProgressBrush(double usedPercent)
+        {
+            if (usedPercent >= 90.0)
+                return new LinearGradientBrush((Color)window.FindResource("GaugeDangerStart"), (Color)window.FindResource("GaugeDangerEnd"), 90);
+            if (usedPercent >= 80.0)
+                return new LinearGradientBrush((Color)window.FindResource("GaugeWarnStart"), (Color)window.FindResource("GaugeWarnEnd"), 90);
+            return new LinearGradientBrush(((SolidColorBrush)Brush("GaugeStroke")).Color, (Color)window.FindResource("GaugeStrokeEnd"), 90);
         }
 
         public bool ConfirmCommand(string title, string description, string summary, string confirmText, bool danger = true)
@@ -42,10 +60,10 @@ namespace DiskDesk
                 WindowStartupLocation = WindowStartupLocation.CenterOwner, ResizeMode = ResizeMode.NoResize,
                 ShowInTaskbar = false, FontFamily = window.FontFamily, Background = window.Background, Foreground = Ink
             };
-            var panel = new StackPanel { Margin = new Thickness(20) };
+            var panel = new StackPanel { Margin = new Thickness(22) };
             panel.Children.Add(Text(description, 14, Ink));
             const string label = "将要执行的命令 / 变更摘要";
-            LabelIn(panel, label, 13, Ink, new Thickness(0, 12, 0, 0), true);
+            LabelIn(panel, label, 13, Ink, new Thickness(0, 14, 0, 0), true);
             var command = new TextBox { Style = Style("CommandSummary"), Text = summary };
             AutomationProperties.SetName(command, label);
             panel.Children.Add(command);
@@ -54,7 +72,9 @@ namespace DiskDesk
             var cancel = Button("取消", () => dialog.DialogResult = false);
             cancel.IsCancel = true;
             actions.Children.Add(cancel);
-            actions.Children.Add(Button(confirmText, () => dialog.DialogResult = true, danger ? "DangerAction" : "PrimaryAction"));
+            var confirmBtn = Button(confirmText, () => dialog.DialogResult = true, danger ? "DangerAction" : "PrimaryAction");
+            confirmBtn.Margin = new Thickness(0);
+            actions.Children.Add(confirmBtn);
             panel.Children.Add(actions);
             dialog.Content = panel;
             dialog.Loaded += (sender, args) => cancel.Focus();
@@ -63,12 +83,13 @@ namespace DiskDesk
 
         public Grid Gauge(double? used)
         {
-            const double center = 70;
-            const double radius = 61;
-            var grid = new Grid { Width = 140, Height = 140, VerticalAlignment = VerticalAlignment.Center };
+            const double center = 68;
+            const double radius = 58;
+            var grid = new Grid { Width = 136, Height = 136, VerticalAlignment = VerticalAlignment.Center };
             grid.Children.Add(new Ellipse { Width = radius * 2, Height = radius * 2, StrokeThickness = 9, Stroke = Brush("GaugeTrack") });
+            var stroke = used.HasValue ? GaugeProgressBrush(used.Value) : Brush("GaugeStroke");
             if (used.GetValueOrDefault() >= 99.95)
-                grid.Children.Add(new Ellipse { Width = radius * 2, Height = radius * 2, StrokeThickness = 9, Stroke = Brush("GaugeStroke") });
+                grid.Children.Add(new Ellipse { Width = radius * 2, Height = radius * 2, StrokeThickness = 9, Stroke = stroke });
             else if (used.GetValueOrDefault() > 0)
             {
                 var angle = used.Value / 100 * 2 * Math.PI;
@@ -78,21 +99,21 @@ namespace DiskDesk
                 var geometry = new PathGeometry(); geometry.Figures.Add(figure);
                 grid.Children.Add(new System.Windows.Shapes.Path
                 {
-                    Data = geometry, Stroke = Brush("GaugeStroke"), StrokeThickness = 9,
+                    Data = geometry, Stroke = stroke, StrokeThickness = 9,
                     StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round
                 });
             }
             var text = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-            text.Children.Add(Text(used.HasValue ? used.Value.ToString("0") + "%" : "—", 32, White, true));
+            text.Children.Add(Text(used.HasValue ? used.Value.ToString("0") + "%" : "—", 30, Ink, true));
             text.Children.Add(Text("已使用", 12, Brush("GaugeCaption")));
             foreach (TextBlock line in text.Children) line.TextAlignment = TextAlignment.Center;
             grid.Children.Add(text);
             return grid;
         }
 
-        public void BarRow(StackPanel parent, string label, string size, double percentage)
+        public void BarRow(StackPanel parent, string label, string size, double percentage, bool semanticColor = false)
         {
-            var line = new DockPanel { Margin = new Thickness(0, 8, 0, 2) };
+            var line = new DockPanel { Margin = new Thickness(0, 8, 0, 4) };
             var right = Text(size, 11, Muted);
             DockPanel.SetDock(right, Dock.Right);
             line.Children.Add(right);
@@ -100,8 +121,9 @@ namespace DiskDesk
             parent.Children.Add(line);
             parent.Children.Add(new ProgressBar
             {
-                Minimum = 0, Maximum = 100, Value = Math.Max(0, Math.Min(100, percentage)), Height = 6,
-                Background = Brush("BarTrack"), Foreground = Blue, BorderThickness = new Thickness(0), IsHitTestVisible = false
+                Minimum = 0, Maximum = 100, Value = Math.Max(0, Math.Min(100, percentage)), Height = 7,
+                Background = Brush("BarTrack"), Foreground = semanticColor ? UsageBrush(percentage) : Blue,
+                BorderThickness = new Thickness(0), IsHitTestVisible = false
             });
         }
 

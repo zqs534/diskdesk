@@ -15,6 +15,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using System.Windows.Shell;
 using Forms = System.Windows.Forms;
 
 namespace DiskDesk
@@ -24,10 +25,16 @@ namespace DiskDesk
         internal static readonly string Drive = DiskLayout.SystemDriveRoot(Environment.GetEnvironmentVariable("SystemDrive"));
         private const string AnalysisPage = "磁盘分析";
         private readonly Window window;
+        private readonly Border rootBorder;
         private readonly StackPanel content;
         private readonly StackPanel navigation;
         private readonly ScrollViewer viewport;
-        private readonly TextBlock breadcrumb;
+        private readonly TextBlock headerTitle;
+        private readonly TextBlock headerSubtitle;
+        private readonly TextBlock runtimeBadgeText;
+        private readonly TextBlock sidebarSubtitle;
+        private readonly TextBlock maximizeGlyph;
+        private Button maximizeButton;
         private readonly DiskScanner scanner;
         private readonly Func<string, CleanupEngine> cleanupForDrive;
         private string scanDrive = Drive;
@@ -84,7 +91,17 @@ namespace DiskDesk
             content = (StackPanel)window.FindName("Content");
             navigation = (StackPanel)window.FindName("Navigation");
             viewport = (ScrollViewer)window.FindName("Viewport");
-            breadcrumb = (TextBlock)window.FindName("Breadcrumb");
+            rootBorder = window.FindName("RootBorder") as Border;
+            headerTitle = window.FindName("HeaderTitle") as TextBlock;
+            headerSubtitle = window.FindName("HeaderSubtitle") as TextBlock;
+            runtimeBadgeText = window.FindName("RuntimeBadgeText") as TextBlock;
+            sidebarSubtitle = window.FindName("SidebarSubtitle") as TextBlock;
+            maximizeGlyph = window.FindName("MaximizeGlyph") as TextBlock;
+            if (runtimeBadgeText != null)
+                runtimeBadgeText.Text = "●  本机数据 · " + (this.installedMode ? "安装版" : "便携版");
+            if (sidebarSubtitle != null)
+                sidebarSubtitle.Text = this.installedMode ? "Windows 安装版" : "Windows 便携版";
+            InitializeWindowChrome();
             window.Closing += CancelCopyBeforeClosing;
             window.Closing += CancelCleanupBeforeClosing;
             window.Closing += (sender, args) => { if (nativeApplying || win32Applying || devCacheApplying || duplicateDeleting || artifactDeleting) args.Cancel = true; };
@@ -110,6 +127,61 @@ namespace DiskDesk
                 catch (Exception ex) { scanStatus = "读取容量失败：" + ex.Message; }
                 if (!closed) Render();
             };
+        }
+
+        private void InitializeWindowChrome()
+        {
+            if (rootBorder == null) return;
+            var chrome = new WindowChrome
+            {
+                CaptionHeight = 48,
+                ResizeBorderThickness = new Thickness(6),
+                GlassFrameThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(0),
+                UseAeroCaptionButtons = false
+            };
+            WindowChrome.SetWindowChrome(window, chrome);
+
+            var minBtn = window.FindName("MinimizeButton") as Button;
+            if (minBtn != null)
+            {
+                WindowChrome.SetIsHitTestVisibleInChrome(minBtn, true);
+                minBtn.Click += (sender, args) => window.WindowState = WindowState.Minimized;
+            }
+            maximizeButton = window.FindName("MaximizeButton") as Button;
+            if (maximizeButton != null)
+            {
+                WindowChrome.SetIsHitTestVisibleInChrome(maximizeButton, true);
+                maximizeButton.Click += (sender, args) =>
+                    window.WindowState = window.WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+            }
+            var closeBtn = window.FindName("CloseButton") as Button;
+            if (closeBtn != null)
+            {
+                WindowChrome.SetIsHitTestVisibleInChrome(closeBtn, true);
+                closeBtn.Click += (sender, args) => window.Close();
+            }
+
+            window.StateChanged += (sender, args) => UpdateChromeMaximizeState();
+            UpdateChromeMaximizeState();
+        }
+
+        private void UpdateChromeMaximizeState()
+        {
+            if (rootBorder == null) return;
+            bool maximized = window.WindowState == WindowState.Maximized;
+            if (maximized)
+            {
+                double padX = Math.Max(7.0, SystemParameters.WindowResizeBorderThickness.Left + SystemParameters.FixedFrameVerticalBorderWidth);
+                double padY = Math.Max(7.0, SystemParameters.WindowResizeBorderThickness.Top + SystemParameters.FixedFrameHorizontalBorderHeight);
+                rootBorder.Padding = new Thickness(padX, padY, padX, padY);
+            }
+            else
+            {
+                rootBorder.Padding = new Thickness(0);
+            }
+            if (maximizeGlyph != null) maximizeGlyph.Text = maximized ? "\uE923" : "\uE922";
+            if (maximizeButton != null) maximizeButton.ToolTip = maximized ? "还原" : "最大化";
         }
 
         private VolumeInfo ScanVolume { get { return volumes.FirstOrDefault(volume => volume.Root.Equals(scanDrive, StringComparison.OrdinalIgnoreCase)); } }
@@ -172,11 +244,12 @@ namespace DiskDesk
             content.Children.Clear();
             navigation.Children.Clear();
             scanStatusLabel = null;
-            breadcrumb.Text = "工作台  ›  " + page;
+            if (headerTitle != null) headerTitle.Text = page;
+            if (headerSubtitle != null) headerSubtitle.Text = "";
             ui.LabelIn(navigation, "工作台", 11, ui.Muted, new Thickness(12, 0, 0, 6));
             Nav("总览", "\uE80F", () => Show("总览"), page == "总览");
             Nav(AnalysisPage, "\uE9D2", () => Show(AnalysisPage), page == AnalysisPage || page == "清理预览" || page == "清理结果");
-            ui.LabelIn(navigation, "更多工具", 11, ui.Muted, new Thickness(12, 23, 0, 6));
+            ui.LabelIn(navigation, "更多工具", 11, ui.Muted, new Thickness(12, 20, 0, 6));
             Nav("环境快照", "\uE9F5", () => Show("环境快照"), page == "环境快照");
             Nav("软件迁移", "\uE8AB", () => Show("软件迁移"), page == "软件迁移");
             Nav("重复文件", "\uE8C8", () => Show("重复文件"), page == "重复文件");
@@ -211,7 +284,12 @@ namespace DiskDesk
             };
             DockPanel.SetDock(indicator, Dock.Left);
             row.Children.Add(indicator);
-            var icon = new TextBlock { Text = glyph, FontFamily = new FontFamily("Segoe MDL2 Assets"), FontSize = 15, Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center };
+            var icon = new TextBlock
+            {
+                Text = glyph, FontFamily = new FontFamily("Segoe MDL2 Assets"), FontSize = 15,
+                Foreground = active ? ui.Blue : ui.Brush("SecondaryInk"),
+                Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center
+            };
             DockPanel.SetDock(icon, Dock.Left);
             row.Children.Add(icon);
             row.Children.Add(ui.Text(label, 14, active ? ui.BlueInk : ui.Ink, active));
@@ -226,20 +304,18 @@ namespace DiskDesk
             var drive = ScanVolume;
             var hero = new Grid();
             hero.ColumnDefinitions.Add(new ColumnDefinition());
-            hero.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(156) });
+            hero.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(148) });
             var left = new StackPanel();
-            left.Children.Add(ui.Text("本地磁盘 (" + scanDrive.TrimEnd('\\') + ")", 17, ui.White, true));
-            var free = ui.Text(drive == null ? "—" : Units.Size(drive.Free), 44, ui.White, true);
-            free.Margin = new Thickness(0, 11, 0, 0);
+            left.Children.Add(ui.Text("本地磁盘 (" + scanDrive.TrimEnd('\\') + ")", 16, ui.Ink, true));
+            var free = ui.Text(drive == null ? "等待读取" : Units.Size(drive.Free), drive == null ? 26 : 34, drive == null ? ui.Muted : ui.Ink, true);
+            free.Margin = new Thickness(0, 10, 0, 0);
             left.Children.Add(free);
             left.Children.Add(ui.Text("剩余空间", 13, ui.Brush("HeroSubtitle")));
-            ui.LabelIn(left, drive == null ? "等待读取卷容量" : "已用 " + Units.Size(drive.Total - drive.Free) + " / 共 " + Units.Size(drive.Total), 12, ui.Brush("HeroDetail"), new Thickness(0, 5, 0, 0));
+            ui.LabelIn(left, drive == null ? "正在读取卷容量信息…" : "已用 " + Units.Size(drive.Total - drive.Free) + " / 共 " + Units.Size(drive.Total), 12, ui.Brush("HeroDetail"), new Thickness(0, 4, 0, 0));
             var buttons = ui.Actions();
-            buttons.Children.Add(ui.Button("扫描 " + ScanDriveName, () => StartScan(scanDrive, ScanIsSystem, false), available: drive != null && NativeIdle));
+            buttons.Children.Add(ui.Button("扫描 " + ScanDriveName, () => StartScan(scanDrive, ScanIsSystem, false), primary: true, available: drive != null && NativeIdle));
             var prior = ui.Button("查看分析", () => Show(AnalysisPage));
-            prior.Background = ui.Brush("HeroAction");
-            prior.Foreground = ui.White;
-            prior.BorderBrush = ui.Brush("HeroActionBorder");
+            prior.Margin = new Thickness(0);
             buttons.Children.Add(prior);
             left.Children.Add(buttons);
             hero.Children.Add(left);
@@ -252,70 +328,187 @@ namespace DiskDesk
 
             var preview = new StackPanel();
             preview.Children.Add(ui.Pill("清理预览", "BadgeInfo"));
-            ui.LabelIn(preview, "预计可清理", 17, ui.Ink, new Thickness(0, 12, 0, 3), true);
-            preview.Children.Add(ui.Text(cleanup == null ? "—" : Units.Size(cleanup.Items.Sum(item => item.Bytes)), 34, ui.Ink, true));
-            ui.LabelIn(preview, cleanup == null ? "扫描后可查看项目、路径和估算大小。" : cleanup.Items.Count(item => item.Count > 0) + " 类候选项目，可逐项勾选查看。", 13, ui.Muted, new Thickness(0, 7, 0, 13));
+            ui.LabelIn(preview, "预计可清理", 16, ui.Ink, new Thickness(0, 10, 0, 4), true);
+            if (cleanup == null)
+            {
+                var emptyFree = ui.Text("等待扫描", 26, ui.Muted, true);
+                emptyFree.Margin = new Thickness(0, 2, 0, 0);
+                preview.Children.Add(emptyFree);
+                ui.LabelIn(preview, "扫描后可评估临时文件、缓存与回收站体积。", 12, ui.Muted, new Thickness(0, 6, 0, 14));
+            }
+            else
+            {
+                preview.Children.Add(ui.Text(Units.Size(cleanup.Items.Sum(item => item.Bytes)), 32, ui.Ink, true));
+                ui.LabelIn(preview, cleanup.Items.Count(item => item.Count > 0) + " 类候选项目，可逐项勾选查看。", 13, ui.Muted, new Thickness(0, 6, 0, 14));
+            }
             preview.Children.Add(ui.Button("查看可清理项", () => Show(AnalysisPage, "可清理项")));
             Pair(heroCard, ui.Card(preview));
 
             var sizes = new StackPanel();
-            sizes.Children.Add(ui.Text(ScanDriveName + "空间构成", 17, ui.Ink, true));
-            if (lastDriveScan == null) ui.LabelIn(sizes, "完成一次扫描后显示目录大小和占用排序。", 13, ui.Muted, new Thickness(0, 13, 0, 0));
+            sizes.Children.Add(ui.Text(ScanDriveName + " 空间构成", 16, ui.Ink, true));
+            if (lastDriveScan == null)
+            {
+                var emptyBox = new StackPanel
+                {
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 26, 0, 22)
+                };
+                emptyBox.Children.Add(new Border
+                {
+                    Width = 44, Height = 44, CornerRadius = new CornerRadius(12),
+                    Background = ui.Pale, HorizontalAlignment = HorizontalAlignment.Center,
+                    Margin = new Thickness(0, 0, 0, 10),
+                    Child = new TextBlock
+                    {
+                        Text = "\uE9D2", FontFamily = new FontFamily("Segoe MDL2 Assets"),
+                        FontSize = 20, Foreground = ui.Blue,
+                        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+                    }
+                });
+                var emptyHint = ui.Text("完成一次扫描后，展示目录大小与空间占用排序", 13, ui.Muted);
+                emptyHint.TextAlignment = TextAlignment.Center;
+                emptyBox.Children.Add(emptyHint);
+                sizes.Children.Add(emptyBox);
+            }
             else
             {
                 var measured = lastDriveScan.Rows.Sum(row => row.Bytes);
-                ui.LabelIn(sizes, lastDriveScan.Mode + " · 已统计 " + Units.Size(measured) + " 文件大小", 12, ui.Muted, new Thickness(0, 4, 0, 7));
+                ui.LabelIn(sizes, lastDriveScan.Mode + " · 已统计 " + Units.Size(measured) + " 文件大小", 12, ui.Muted, new Thickness(0, 4, 0, 8));
                 foreach (var row in lastDriveScan.Rows.Take(5)) ui.BarRow(sizes, row.Name, row.Size, measured == 0 ? 0 : row.Bytes * 100.0 / measured);
             }
+
             var disks = new StackPanel();
-            disks.Children.Add(ui.Text("本机磁盘", 17, ui.Ink, true));
-            if (volumes.Count == 0) ui.LabelIn(disks, "尚未读取到本地固定卷。", 13, ui.Muted, new Thickness(0, 13, 0, 0));
-            foreach (var volume in volumes)
+            disks.Children.Add(ui.Text("本机磁盘", 16, ui.Ink, true));
+            if (volumes.Count == 0)
             {
-                var label = volume.Root.Substring(0, 2) + "  " + (String.IsNullOrWhiteSpace(volume.Label) ? "本地磁盘" : volume.Label);
-                ui.BarRow(disks, label, volume.Summary, volume.UsedPercent);
+                ui.LabelIn(disks, "正在读取或未检测到本地固定卷。", 13, ui.Muted, new Thickness(0, 14, 0, 0));
             }
+            else
+            {
+                ui.LabelIn(disks, "点击磁盘行可切换当前分析与诊断的目标卷", 12, ui.Muted, new Thickness(0, 4, 0, 6));
+                foreach (var volume in volumes)
+                {
+                    var targetRoot = volume.Root;
+                    bool isSelected = targetRoot.Equals(scanDrive, StringComparison.OrdinalIgnoreCase);
+                    var label = targetRoot.Substring(0, 2) + "  " + (String.IsNullOrWhiteSpace(volume.Label) ? "本地磁盘" : volume.Label);
+
+                    var diskRowContent = new DockPanel();
+                    var activeBar = new Border
+                    {
+                        Width = 3, Height = 26, CornerRadius = new CornerRadius(2),
+                        Background = isSelected ? ui.Blue : Brushes.Transparent,
+                        VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0)
+                    };
+                    DockPanel.SetDock(activeBar, Dock.Left);
+                    diskRowContent.Children.Add(activeBar);
+
+                    var metrics = new StackPanel();
+                    var headerLine = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+                    var summaryText = ui.Text(volume.Summary, 11, ui.Muted);
+                    DockPanel.SetDock(summaryText, Dock.Right);
+                    headerLine.Children.Add(summaryText);
+                    headerLine.Children.Add(ui.Text(label, 13, isSelected ? ui.BlueInk : ui.Ink, true));
+                    metrics.Children.Add(headerLine);
+                    metrics.Children.Add(new ProgressBar
+                    {
+                        Minimum = 0, Maximum = 100, Value = Math.Max(0, Math.Min(100, volume.UsedPercent)), Height = 7,
+                        Background = ui.Brush("BarTrack"), Foreground = ui.UsageBrush(volume.UsedPercent),
+                        BorderThickness = new Thickness(0), IsHitTestVisible = false
+                    });
+                    diskRowContent.Children.Add(metrics);
+
+                    var diskRow = new Border
+                    {
+                        Background = isSelected ? ui.Pale : Brushes.Transparent,
+                        CornerRadius = new CornerRadius(8),
+                        Padding = new Thickness(8, 8, 10, 8),
+                        Margin = new Thickness(0, 4, 0, 0),
+                        Cursor = Cursors.Hand,
+                        ToolTip = "切换到 " + targetRoot + " · " + volume.Summary,
+                        Child = diskRowContent
+                    };
+                    if (!isSelected)
+                    {
+                        diskRow.MouseEnter += (sender, args) => diskRow.Background = ui.Brush("SurfaceHover");
+                        diskRow.MouseLeave += (sender, args) => diskRow.Background = Brushes.Transparent;
+                    }
+                    diskRow.MouseLeftButtonUp += (sender, args) => SelectScanDrive(targetRoot);
+                    disks.Children.Add(diskRow);
+                }
+            }
+
             Pair(ui.Card(sizes), ui.Card(disks));
-            content.Children.Add(DiagnosticExportCard());
-            content.Children.Add(RuntimeModeCard());
+            PairEqual(DiagnosticExportCard(compact: true), RuntimeModeCard(compact: true));
             if (!String.IsNullOrEmpty(scanStatus)) AddNote(scanStatus);
             if (lastDriveScan != null) content.Children.Add(ui.Text("最近扫描   " + lastDriveScan.CompletedAt.ToString("yyyy-MM-dd HH:mm:ss"), 12, ui.Muted));
         }
 
-        private Border RuntimeModeCard()
+        private Border RuntimeModeCard(bool compact = false)
         {
             var panel = new StackPanel();
             var header = new DockPanel();
             bool hasDataDir = !String.IsNullOrEmpty(dataDirectory) && Directory.Exists(dataDirectory);
-            var actions = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
-            if (installedMode)
+            if (!compact)
             {
-                var importBtn = ui.Button(portableImporting ? "正在导入…" : "导入便携版数据", ImportPortableData,
-                    available: NativeIdle && !portableImporting);
-                importBtn.Margin = new Thickness(0, 0, 8, 0);
-                actions.Children.Add(importBtn);
+                var actions = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+                if (installedMode)
+                {
+                    var importBtn = ui.Button(portableImporting ? "正在导入…" : "导入便携版数据", ImportPortableData,
+                        available: NativeIdle && !portableImporting);
+                    importBtn.Margin = new Thickness(0, 0, 8, 0);
+                    actions.Children.Add(importBtn);
+                }
+                actions.Children.Add(ui.Button("打开数据目录", () => OpenFolderPath(dataDirectory), available: hasDataDir));
+                DockPanel.SetDock(actions, Dock.Right);
+                header.Children.Add(actions);
             }
-            actions.Children.Add(ui.Button("打开数据目录", () => OpenFolderPath(dataDirectory), available: hasDataDir));
-            DockPanel.SetDock(actions, Dock.Right);
-            header.Children.Add(actions);
 
             var titleRow = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
             var modePill = ui.Pill(runtimeModeLabel, installedMode ? "BadgeSuccess" : "BadgeInfo");
             modePill.Margin = new Thickness(0, 0, 9, 0);
             titleRow.Children.Add(modePill);
-            titleRow.Children.Add(ui.Text("运行模式与本地数据目录", 16, ui.Ink, true));
+            titleRow.Children.Add(ui.Text("运行模式与本地数据", compact ? 15 : 16, ui.Ink, true));
             header.Children.Add(titleRow);
             panel.Children.Add(header);
 
-            ui.LabelIn(panel, "当前数据目录：" + dataDirectory +
-                (hasDataDir ? "" : "（首次保存快照、迁移或清理时自动创建）"),
-                13, ui.Muted, new Thickness(0, 6, 0, 0));
-            ui.LabelIn(panel, installedMode
-                ? "检测到安装标记或受保护系统程序目录，数据保存在当前用户的 AppData\\Local\\DiskDesk\\data 目录中。若此前曾使用绿色便携版执行过软件或缓存迁移，建议点击右侧「导入便携版数据」恢复回滚历史与目录保护。"
-                : "当前为免安装便携运行，快照、Win32/开发缓存迁移回执及清理审计日志全部保存在程序同级 data 目录中。",
-                12, ui.Muted, new Thickness(0, 3, 0, 0));
+            var dirLabel = ui.Text("数据目录：" + dataDirectory + (hasDataDir ? "" : "（首次保存时创建）"), 12, ui.Muted);
+            dirLabel.Margin = new Thickness(0, 8, 0, 0);
+            dirLabel.TextWrapping = TextWrapping.NoWrap;
+            dirLabel.TextTrimming = TextTrimming.CharacterEllipsis;
+            dirLabel.ToolTip = installedMode
+                ? "已安装模式：快照、迁移回执与审计日志保存在 " + dataDirectory + "；曾使用便携版可导入旧记录。"
+                : "绿色便携模式：所有快照、迁移回执与清理审计日志均保存在程序同级 " + dataDirectory + "。";
+            panel.Children.Add(dirLabel);
+
+            if (!compact)
+            {
+                ui.LabelIn(panel, installedMode
+                    ? "检测到安装标记或受保护系统程序目录，数据保存在当前用户的 AppData\\Local\\DiskDesk\\data 目录中。若此前曾使用绿色便携版执行过软件或缓存迁移，建议点击右侧「导入便携版数据」恢复回滚历史与目录保护。"
+                    : "当前为免安装便携运行，快照、Win32/开发缓存迁移回执及清理审计日志全部保存在程序同级 data 目录中。",
+                    12, ui.Muted, new Thickness(0, 4, 0, 0));
+            }
+            else
+            {
+                ui.LabelIn(panel, installedMode
+                    ? "受保护安装模式，可从旧便携版导入历史回执。"
+                    : "免安装单文件运行，快照、回执与审计全部存同级目录。",
+                    12, ui.Muted, new Thickness(0, 4, 0, 0));
+                var compactActions = ui.Actions();
+                compactActions.Margin = new Thickness(0, 10, 0, 0);
+                if (installedMode)
+                {
+                    compactActions.Children.Add(ui.Button(portableImporting ? "正在导入…" : "导入便携版数据", ImportPortableData,
+                        available: NativeIdle && !portableImporting));
+                }
+                var openDirBtn = ui.Button("打开数据目录", () => OpenFolderPath(dataDirectory), available: hasDataDir);
+                openDirBtn.Margin = new Thickness(0);
+                compactActions.Children.Add(openDirBtn);
+                panel.Children.Add(compactActions);
+            }
+
             if (!String.IsNullOrEmpty(portableImportStatus))
-                ui.LabelIn(panel, portableImportStatus, 13, portableImportDanger ? ui.Brush("Danger") : ui.BlueInk, new Thickness(0, 8, 0, 0), true);
+                ui.LabelIn(panel, portableImportStatus, 12, portableImportDanger ? ui.Brush("Danger") : ui.BlueInk, new Thickness(0, 8, 0, 0), true);
             if (portableImportConflicts != null && portableImportConflicts.Count > 0)
             {
                 int conflictTotal = portableImportConflicts.Count;
@@ -329,7 +522,9 @@ namespace DiskDesk
                 ui.LabelIn(panel, "导入失败明细：", 12, ui.Muted, new Thickness(0, 6, 0, 4));
                 panel.Children.Add(ui.List(portableImportFailures, 120));
             }
-            return ui.Card(panel);
+            var card = ui.Card(panel);
+            if (compact) card.Padding = new Thickness(16);
+            return card;
         }
 
         private async void ImportPortableData()
@@ -719,27 +914,37 @@ namespace DiskDesk
 
         private void Heading(string title, string subtitle, FrameworkElement action = null)
         {
-            var row = new DockPanel { Margin = new Thickness(0, 0, 0, 20) };
+            if (headerTitle != null) headerTitle.Text = title ?? "";
+            if (headerSubtitle != null) headerSubtitle.Text = subtitle ?? "";
             if (action != null)
             {
+                var row = new DockPanel { Margin = new Thickness(0, 0, 0, 14) };
                 action.VerticalAlignment = VerticalAlignment.Center;
-                action.Margin = new Thickness(12, 0, 0, 0);
                 DockPanel.SetDock(action, Dock.Right);
                 row.Children.Add(action);
+                row.Children.Add(new Border());
+                content.Children.Add(row);
             }
-            var text = new StackPanel();
-            text.Children.Add(ui.Text(title, 31, ui.Ink, true));
-            ui.LabelIn(text, subtitle, 13, ui.Muted, new Thickness(0, 5, 0, 0));
-            row.Children.Add(text);
-            content.Children.Add(row);
+        }
+
+        private void PairEqual(Border left, Border right)
+        {
+            var grid = new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            Grid.SetColumn(right, 2);
+            grid.Children.Add(left);
+            grid.Children.Add(right);
+            content.Children.Add(grid);
         }
 
         private void Pair(Border left, Border right)
         {
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.75, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 238 });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(14) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 248 });
             Grid.SetColumn(right, 2);
             grid.Children.Add(left);
             grid.Children.Add(right);

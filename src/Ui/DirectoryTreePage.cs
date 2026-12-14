@@ -192,7 +192,7 @@ namespace DiskDesk
                 Minimum = 0,
                 Maximum = 100,
                 Value = clamped,
-                Height = 6,
+                Height = 7,
                 Background = ui.Brush("BarTrack"),
                 Foreground = ui.Blue,
                 BorderThickness = new Thickness(0),
