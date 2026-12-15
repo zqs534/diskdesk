@@ -14,13 +14,14 @@ namespace DiskDesk
         public long? ShrinkLimit { get; private set; }
         public bool? HasPageFile { get { return Paging.Active; } }
         public long? PageFileBytes { get { return Paging.Allocated; } }
+        public long? ConfiguredPageFileBytes { get { return Paging.ConfiguredInitialBytes; } }
         public PagingStatus Paging { get; private set; }
         public long OriginalTargetCap, OriginalTargetFree, OriginalDonorCap, OriginalDonorFree;
         public long TargetCap { get { return OriginalTargetCap + Amount; } }
         public long DonorCap { get { return OriginalDonorCap - Amount; } }
         public long TargetFree { get { return OriginalTargetFree + Amount; } }
         public long DonorFree { get { return OriginalDonorFree - Amount; } }
-        public long? TargetFreeDeltaWithPageFile { get { return Amount - PageFileBytes; } }
+        public long? TargetFreeDeltaWithPageFile { get { return PageFileBytes.HasValue && PageFileBytes.Value > 0 ? (long?)(Amount - PageFileBytes.Value) : null; } }
         public List<LayoutSegment> Current;
         public List<LayoutSegment> ShrinkOnly;
         public List<LayoutSegment> Target;

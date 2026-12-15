@@ -498,9 +498,19 @@ namespace DiskDesk
                     ui.LabelIn(panel, "若把同样大小的分页文件（" + Units.Size(preview.PageFileBytes.Value)
                         + "）移到 " + recipientName + "，" + recipientName + "预计可用空间比现在" + effect + "。", 12, ui.Muted, new Thickness(0, 0, 0, 4));
                 }
+                else if (preview.ConfiguredPageFileBytes > 0)
+                {
+                    ui.LabelIn(panel, "未能获取该卷分页文件的实际已分配大小，暂不将其计入精确可用空间变化（系统配置初始大小为 " +
+                        Units.Size(preview.ConfiguredPageFileBytes.Value) + "）。", 12, ui.Muted, new Thickness(0, 0, 0, 4));
+                }
             }
             else if (preview.Paging.Configured == true)
-                ui.LabelIn(panel, donorName + "已配置 Windows 分页文件，实际调整前需要处理。", 13, ui.Muted, new Thickness(0, 0, 0, 4));
+            {
+                var configMsg = donorName + "已配置 Windows 分页文件，实际调整前需要处理。";
+                if (preview.ConfiguredPageFileBytes > 0)
+                    configMsg += "（配置初始大小：" + Units.Size(preview.ConfiguredPageFileBytes.Value) + "）";
+                ui.LabelIn(panel, configMsg, 13, ui.Muted, new Thickness(0, 0, 0, 4));
+            }
             else if (!preview.Paging.Present.HasValue)
                 ui.LabelIn(panel, "未能确认 " + donorName + "的分页文件状态。", 13, ui.Muted, new Thickness(0, 0, 0, 4));
             panel.Children.Add(ui.Text("此处只计算布局。实际调整前需确认划出卷备份、加密状态和可调整范围。", 12, ui.Muted));

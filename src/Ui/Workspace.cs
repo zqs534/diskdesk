@@ -177,6 +177,8 @@ namespace DiskDesk
                 WindowChrome.SetIsHitTestVisibleInChrome(closeBtn, true);
                 closeBtn.Click += (sender, args) => window.Close();
             }
+            if (headerSubtitle != null)
+                WindowChrome.SetIsHitTestVisibleInChrome(headerSubtitle, true);
 
             window.StateChanged += (sender, args) => UpdateChromeMaximizeState();
             UpdateChromeMaximizeState();
@@ -261,7 +263,11 @@ namespace DiskDesk
             navigation.Children.Clear();
             scanStatusLabel = null;
             if (headerTitle != null) headerTitle.Text = page;
-            if (headerSubtitle != null) headerSubtitle.Text = "";
+            if (headerSubtitle != null)
+            {
+                headerSubtitle.Text = "";
+                headerSubtitle.ToolTip = null;
+            }
             ui.LabelIn(navigation, "工作台", 11, ui.Muted, new Thickness(12, 0, 0, 6));
             Nav("总览", "\uE80F", () => Show("总览"), page == "总览");
             Nav(AnalysisPage, "\uE9D2", () => Show(AnalysisPage), page == AnalysisPage || page == "清理预览" || page == "清理结果");
@@ -931,7 +937,11 @@ namespace DiskDesk
         private void Heading(string title, string subtitle, FrameworkElement action = null)
         {
             if (headerTitle != null) headerTitle.Text = title ?? "";
-            if (headerSubtitle != null) headerSubtitle.Text = subtitle ?? "";
+            if (headerSubtitle != null)
+            {
+                headerSubtitle.Text = subtitle ?? "";
+                headerSubtitle.ToolTip = String.IsNullOrWhiteSpace(subtitle) ? null : subtitle;
+            }
             if (action != null)
             {
                 var row = new DockPanel { Margin = new Thickness(0, 0, 0, 14) };

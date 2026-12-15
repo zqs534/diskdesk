@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Text.RegularExpressions;
 
 namespace DiskDesk
@@ -7,7 +8,6 @@ namespace DiskDesk
     {
         private static readonly Regex DiskId = new Regex(@"\A[A-Za-z0-9._+&()#{}:\\? \-]{1,256}\z", RegexOptions.CultureInvariant);
         private static readonly Regex DevicePath = new Regex(@"\A\\\\[?.]\\[A-Za-z0-9._+&()#{}:\\ \-]{1,511}\z", RegexOptions.CultureInvariant);
-        private static readonly Regex VolumeLabel = new Regex(@"\A[\p{L}\p{Nd}_][\p{L}\p{Nd} ._\-]{0,31}\z", RegexOptions.CultureInvariant);
 
         public static void Disk(int number, string id, string path)
         {
@@ -33,8 +33,48 @@ namespace DiskDesk
 
         public static void Label(string label)
         {
-            if (label == null || !VolumeLabel.IsMatch(label) || label.EndsWith(" ", StringComparison.Ordinal))
+            if (!IsValidVolumeLabel(label))
                 throw new InvalidOperationException("卷标必须为 1 至 32 个允许的字符。");
+        }
+
+        private static bool IsValidVolumeLabel(string label)
+        {
+            if (String.IsNullOrEmpty(label) || label.Length > 32) return false;
+            if (label[0] == ' ' || label[label.Length - 1] == ' ') return false;
+
+            int index = 0;
+            while (index < label.Length)
+            {
+                char ch = label[index];
+                if (Char.IsLowSurrogate(ch)) return false;
+
+                int step = 1;
+                if (Char.IsHighSurrogate(ch))
+                {
+                    if (index + 1 >= label.Length || !Char.IsLowSurrogate(label[index + 1]))
+                        return false;
+                    step = 2;
+                }
+
+                var category = CharUnicodeInfo.GetUnicodeCategory(label, index);
+                bool isLetterOrDigit =
+                    category == UnicodeCategory.UppercaseLetter ||
+                    category == UnicodeCategory.LowercaseLetter ||
+                    category == UnicodeCategory.TitlecaseLetter ||
+                    category == UnicodeCategory.ModifierLetter ||
+                    category == UnicodeCategory.OtherLetter ||
+                    category == UnicodeCategory.DecimalDigitNumber;
+
+                if (!isLetterOrDigit)
+                {
+                    if (step != 1) return false;
+                    bool allowedPunct = ch == '_' || (index > 0 && (ch == ' ' || ch == '.' || ch == '-'));
+                    if (!allowedPunct) return false;
+                }
+
+                index += step;
+            }
+            return true;
         }
     }
 }

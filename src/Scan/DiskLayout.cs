@@ -2,6 +2,7 @@ using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Management;
 using System.Runtime.InteropServices;
@@ -84,6 +85,7 @@ namespace DiskDesk
     {
         public bool? Active, Configured;
         public long? Allocated;
+        public long? ConfiguredInitialBytes;
         public bool? Present
         {
             get
@@ -92,6 +94,21 @@ namespace DiskDesk
                 return Active == false && Configured == false ? (bool?)false : null;
             }
         }
+    }
+
+    internal enum PagingWmiSettingState
+    {
+        Failed,
+        Empty,
+        Matched,
+        OtherVolumesOnly,
+        Indeterminate
+    }
+
+    internal sealed class PagingRawRecord
+    {
+        public string Name;
+        public object SizeRaw;
     }
 
     internal sealed class PartitionMeasurements
@@ -103,6 +120,7 @@ namespace DiskDesk
     internal static partial class DiskLayout
     {
         private const long MinimumGap = 2L * 1024 * 1024;
+        private const long MaxSafeMegabytes = Int64.MaxValue / 1048576L;
         private const string Namespace = @"\\.\root\Microsoft\Windows\Storage";
         private static readonly Dictionary<string, string> GptTypes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -241,63 +259,393 @@ namespace DiskDesk
             return result;
         }
 
+        internal static bool TryMegabytesToBytes(long mb, out long bytes)
+        {
+            bytes = 0;
+            if (mb <= 0 || mb > MaxSafeMegabytes) return false;
+            bytes = mb * 1048576L;
+            return true;
+        }
+
+        internal static bool TrySafeAdd(long current, long add, out long sum)
+        {
+            sum = 0;
+            if (current < 0 || add < 0 || current > Int64.MaxValue - add) return false;
+            sum = current + add;
+            return true;
+        }
+
+        internal static bool TryConvertInt64(object raw, out long value)
+        {
+            value = 0;
+            if (raw == null || raw == DBNull.Value) return false;
+            try
+            {
+                value = Convert.ToInt64(raw, CultureInfo.InvariantCulture);
+                return true;
+            }
+            catch (FormatException) { return false; }
+            catch (OverflowException) { return false; }
+            catch (InvalidCastException) { return false; }
+        }
+
+        internal static bool TryNormalizePageFilePath(string raw, out string normalized, out bool isAutoManaged)
+        {
+            normalized = null;
+            isAutoManaged = false;
+            if (String.IsNullOrWhiteSpace(raw)) return false;
+
+            var trimmed = raw.Trim();
+            if (trimmed.StartsWith("\"", StringComparison.Ordinal) || trimmed.EndsWith("\"", StringComparison.Ordinal))
+            {
+                if (trimmed.Length < 2 || !trimmed.StartsWith("\"", StringComparison.Ordinal) || !trimmed.EndsWith("\"", StringComparison.Ordinal))
+                    return false;
+                trimmed = trimmed.Substring(1, trimmed.Length - 2).Trim();
+            }
+            if (trimmed.Length == 0 || trimmed.IndexOf('"') >= 0) return false;
+
+            trimmed = trimmed.Replace('/', '\\');
+            if (String.Equals(trimmed, @"?:\pagefile.sys", StringComparison.OrdinalIgnoreCase))
+            {
+                normalized = @"?:\pagefile.sys";
+                isAutoManaged = true;
+                return true;
+            }
+
+            if (trimmed.Length < 3 || trimmed[1] != ':' || trimmed[2] != '\\') return false;
+            char drive = trimmed[0];
+            if (!((drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z'))) return false;
+            if (trimmed.IndexOf('?') >= 0 || trimmed.IndexOf('*') >= 0) return false;
+
+            string full;
+            try { full = Path.GetFullPath(trimmed); }
+            catch (ArgumentException) { return false; }
+            catch (NotSupportedException) { return false; }
+            catch (PathTooLongException) { return false; }
+
+            if (!String.Equals(Path.GetFileName(full), "pagefile.sys", StringComparison.OrdinalIgnoreCase))
+                return false;
+            normalized = full;
+            return true;
+        }
+
+        internal static bool TryParseRegistryPagingEntry(string line, out string normalizedPath, out bool isAutoManaged, out long? initialBytes)
+        {
+            normalizedPath = null;
+            isAutoManaged = false;
+            initialBytes = null;
+            if (String.IsNullOrWhiteSpace(line)) return false;
+
+            var s = line.Trim();
+            string rawPath;
+            string rest;
+            if (s[0] == '"')
+            {
+                int close = s.IndexOf('"', 1);
+                if (close <= 1) return false;
+                if (close + 1 < s.Length && !Char.IsWhiteSpace(s[close + 1])) return false;
+                rawPath = s.Substring(0, close + 1);
+                rest = close + 1 < s.Length ? s.Substring(close + 1).Trim() : "";
+            }
+            else
+            {
+                int ws = -1;
+                for (int i = 0; i < s.Length; i++)
+                {
+                    if (Char.IsWhiteSpace(s[i])) { ws = i; break; }
+                }
+                rawPath = ws >= 0 ? s.Substring(0, ws) : s;
+                rest = ws >= 0 ? s.Substring(ws + 1).Trim() : "";
+            }
+
+            if (!TryNormalizePageFilePath(rawPath, out normalizedPath, out isAutoManaged))
+                return false;
+
+            if (String.IsNullOrEmpty(rest)) return true;
+            var tokens = rest.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length != 2) return false;
+
+            long minMb;
+            long maxMb;
+            if (!Int64.TryParse(tokens[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out minMb) ||
+                !Int64.TryParse(tokens[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out maxMb) ||
+                minMb < 0 || maxMb < 0)
+                return false;
+
+            if (minMb > 0)
+            {
+                long bytes;
+                if (!TryMegabytesToBytes(minMb, out bytes)) return false;
+                initialBytes = bytes;
+            }
+            if (maxMb > MaxSafeMegabytes) return false;
+            return true;
+        }
+
+        private static bool PathOnVolumeNormalized(string normalizedPageFile, IEnumerable<string> paths)
+        {
+            if (String.IsNullOrEmpty(normalizedPageFile) || paths == null) return false;
+            foreach (var path in paths)
+            {
+                if (String.IsNullOrWhiteSpace(path)) continue;
+                var prefix = path.Trim().Replace('/', '\\').TrimEnd('\\') + "\\";
+                if (normalizedPageFile.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
         internal static bool PageFileOnVolume(string name, IEnumerable<string> paths)
         {
-            return !String.IsNullOrEmpty(name) && paths.Any(path => name.StartsWith(path.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
+            string normalized;
+            bool isAutoManaged;
+            if (!TryNormalizePageFilePath(name, out normalized, out isAutoManaged) || isAutoManaged)
+                return false;
+            return PathOnVolumeNormalized(normalized, paths);
         }
 
         private static PagingStatus ReadPaging(string[] paths, CancellationToken token)
         {
-            var paging = new PagingStatus();
-            if (paths.Length == 0) return paging;
+            if (paths == null || paths.Length == 0) return new PagingStatus();
             var scope = new ManagementScope(@"\\.\root\cimv2");
+
+            bool usageFailed = false;
+            var usageRows = new List<PagingRawRecord>();
             try
             {
-                bool found = false;
-                long? allocated = 0;
                 ReadRows(scope, "SELECT Name,AllocatedBaseSize FROM Win32_PageFileUsage", token, row =>
-                {
-                    if (!PageFileOnVolume(Convert.ToString(row["Name"]), paths)) return;
-                    found = true;
-                    var size = Long(row, "AllocatedBaseSize");
-                    if (size <= 0) allocated = null;
-                    else allocated += size * 1024L * 1024;
-                });
-                paging.Active = found;
-                paging.Allocated = allocated;
+                    usageRows.Add(new PagingRawRecord
+                    {
+                        Name = SafeRawString(row, "Name"),
+                        SizeRaw = SafeRawObject(row, "AllocatedBaseSize")
+                    }));
             }
-            catch (ManagementException) { }
-            catch (UnauthorizedAccessException) { }
-            catch (COMException) { }
+            catch (ManagementException) { usageFailed = true; }
+            catch (UnauthorizedAccessException) { usageFailed = true; }
+            catch (COMException) { usageFailed = true; }
+
+            bool settingFailed = false;
+            var settingRows = new List<PagingRawRecord>();
             try
             {
-                bool configured = false;
-                long initialBytes = 0;
-                bool anyInitial = false;
                 ReadRows(scope, "SELECT Name,InitialSize FROM Win32_PageFileSetting", token, row =>
-                {
-                    if (!PageFileOnVolume(Convert.ToString(row["Name"]), paths)) return;
-                    configured = true;
-                    var initialMb = Long(row, "InitialSize");
-                    if (initialMb > 0)
+                    settingRows.Add(new PagingRawRecord
                     {
-                        initialBytes += initialMb * 1024L * 1024;
-                        anyInitial = true;
-                    }
-                });
-                paging.Configured = configured;
-                if (paging.Active == true && (!paging.Allocated.HasValue || paging.Allocated.Value <= 0) && anyInitial)
-                    paging.Allocated = initialBytes;
+                        Name = SafeRawString(row, "Name"),
+                        SizeRaw = SafeRawObject(row, "InitialSize")
+                    }));
             }
-            catch (ManagementException) { }
-            catch (UnauthorizedAccessException) { }
-            catch (COMException) { }
-            if (!paging.Configured.HasValue)
-                paging.Configured = TryReadConfiguredPagingFromRegistry(paths);
+            catch (ManagementException) { settingFailed = true; }
+            catch (UnauthorizedAccessException) { settingFailed = true; }
+            catch (COMException) { settingFailed = true; }
+
+            var registryValues = TryReadRegistryPagingValues();
+            return EvaluatePagingEvidence(usageFailed, usageRows, settingFailed, settingRows, registryValues, paths);
+        }
+
+        internal static PagingStatus EvaluatePagingEvidence(bool usageFailed, IEnumerable<PagingRawRecord> usageRows,
+            bool settingFailed, IEnumerable<PagingRawRecord> settingRows, string[] registryValues, string[] paths)
+        {
+            var paging = new PagingStatus();
+            if (paths == null || paths.Length == 0) return paging;
+
+            var usageByPath = new Dictionary<string, long?>(StringComparer.OrdinalIgnoreCase);
+            bool usageAnyMatched = false;
+            bool usageAnyInvalid = false;
+            bool usageValueBroken = false;
+
+            if (!usageFailed && usageRows != null)
+            {
+                foreach (var row in usageRows)
+                {
+                    if (row == null) continue;
+                    string norm;
+                    bool autoManaged;
+                    if (!TryNormalizePageFilePath(row.Name, out norm, out autoManaged))
+                    {
+                        usageAnyInvalid = true;
+                        continue;
+                    }
+                    if (autoManaged || !PathOnVolumeNormalized(norm, paths)) continue;
+
+                    usageAnyMatched = true;
+                    long mb;
+                    long rowBytes = 0;
+                    bool validSize = TryConvertInt64(row.SizeRaw, out mb) && TryMegabytesToBytes(mb, out rowBytes);
+
+                    long? existing;
+                    if (usageByPath.TryGetValue(norm, out existing))
+                    {
+                        if (!validSize || !existing.HasValue || existing.Value != rowBytes)
+                        {
+                            usageByPath[norm] = null;
+                            usageValueBroken = true;
+                        }
+                    }
+                    else
+                    {
+                        usageByPath[norm] = validSize ? (long?)rowBytes : null;
+                        if (!validSize) usageValueBroken = true;
+                    }
+                }
+            }
+
+            if (usageFailed)
+            {
+                paging.Active = null;
+                paging.Allocated = null;
+            }
+            else if (usageAnyMatched)
+            {
+                paging.Active = true;
+                if (usageValueBroken)
+                {
+                    paging.Allocated = null;
+                }
+                else
+                {
+                    long totalAllocated = 0;
+                    bool sumOk = true;
+                    foreach (var val in usageByPath.Values)
+                    {
+                        long next;
+                        if (!val.HasValue || !TrySafeAdd(totalAllocated, val.Value, out next))
+                        {
+                            sumOk = false;
+                            break;
+                        }
+                        totalAllocated = next;
+                    }
+                    paging.Allocated = sumOk && totalAllocated > 0 ? (long?)totalAllocated : null;
+                }
+            }
+            else if (usageAnyInvalid)
+            {
+                paging.Active = null;
+                paging.Allocated = null;
+            }
+            else
+            {
+                paging.Active = false;
+                paging.Allocated = null;
+            }
+
+            var settingByPath = new Dictionary<string, long?>(StringComparer.OrdinalIgnoreCase);
+            bool settingValueBroken = false;
+            var settingState = ClassifySettingRows(settingFailed, settingRows, paths, settingByPath, out settingValueBroken);
+
+            long? wmiInitialBytes = null;
+            if (settingState == PagingWmiSettingState.Matched && !settingValueBroken && settingByPath.Count > 0)
+            {
+                long totalInit = 0;
+                bool anyInit = false;
+                bool initOk = true;
+                foreach (var val in settingByPath.Values)
+                {
+                    if (!val.HasValue) continue;
+                    anyInit = true;
+                    long next;
+                    if (!TrySafeAdd(totalInit, val.Value, out next))
+                    {
+                        initOk = false;
+                        break;
+                    }
+                    totalInit = next;
+                }
+                if (initOk && anyInit && totalInit > 0) wmiInitialBytes = totalInit;
+            }
+
+            long? regInitialBytes;
+            var regResult = ParseConfiguredPagingFromRegistryValues(registryValues, paths, out regInitialBytes);
+
+            if (settingState == PagingWmiSettingState.Empty)
+                paging.Configured = regResult;
+            else if (settingState == PagingWmiSettingState.Failed || settingState == PagingWmiSettingState.Indeterminate)
+                paging.Configured = regResult == true ? (bool?)true : null;
+            else if (settingState == PagingWmiSettingState.Matched)
+                paging.Configured = regResult == false ? (bool?)null : true;
+            else if (settingState == PagingWmiSettingState.OtherVolumesOnly)
+                paging.Configured = regResult == false ? (bool?)false : null;
+
+            if (paging.Configured == true)
+                paging.ConfiguredInitialBytes = wmiInitialBytes ?? regInitialBytes;
+
             return paging;
         }
 
-        private static bool? TryReadConfiguredPagingFromRegistry(string[] paths)
+        private static PagingWmiSettingState ClassifySettingRows(bool settingFailed, IEnumerable<PagingRawRecord> settingRows,
+            string[] paths, Dictionary<string, long?> settingByPath, out bool initialValueBroken)
+        {
+            initialValueBroken = false;
+            if (settingFailed) return PagingWmiSettingState.Failed;
+            if (settingRows == null) return PagingWmiSettingState.Empty;
+
+            bool anyRow = false;
+            bool anyInvalid = false;
+            bool anyAuto = false;
+            bool anyMatched = false;
+            bool anyOther = false;
+
+            foreach (var row in settingRows)
+            {
+                if (row == null) continue;
+                anyRow = true;
+                string norm;
+                bool autoManaged;
+                if (!TryNormalizePageFilePath(row.Name, out norm, out autoManaged))
+                {
+                    anyInvalid = true;
+                    continue;
+                }
+                if (autoManaged)
+                {
+                    anyAuto = true;
+                    continue;
+                }
+                if (!PathOnVolumeNormalized(norm, paths))
+                {
+                    anyOther = true;
+                    continue;
+                }
+
+                anyMatched = true;
+                long mb;
+                long rowBytes = 0;
+                bool validPositive = false;
+                bool validNumber = TryConvertInt64(row.SizeRaw, out mb) && mb >= 0;
+                if (validNumber && mb > 0)
+                    validPositive = TryMegabytesToBytes(mb, out rowBytes);
+                else if (validNumber && mb == 0)
+                    validPositive = false;
+
+                bool overflowOrBad = row.SizeRaw != null && row.SizeRaw != DBNull.Value &&
+                    (!validNumber || (mb > 0 && !validPositive));
+
+                long? existing;
+                if (settingByPath.TryGetValue(norm, out existing))
+                {
+                    long? candidate = validPositive ? (long?)rowBytes : null;
+                    if (overflowOrBad || existing != candidate)
+                    {
+                        settingByPath[norm] = null;
+                        initialValueBroken = true;
+                    }
+                }
+                else
+                {
+                    if (overflowOrBad) initialValueBroken = true;
+                    settingByPath[norm] = validPositive ? (long?)rowBytes : null;
+                }
+            }
+
+            if (anyInvalid || anyAuto) return PagingWmiSettingState.Indeterminate;
+            if (!anyRow) return PagingWmiSettingState.Empty;
+            if (anyMatched) return PagingWmiSettingState.Matched;
+            if (anyOther) return PagingWmiSettingState.OtherVolumesOnly;
+            return PagingWmiSettingState.Empty;
+        }
+
+        private static string[] TryReadRegistryPagingValues()
         {
             try
             {
@@ -305,37 +653,92 @@ namespace DiskDesk
                 using (var key = hklm.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", false))
                 {
                     if (key == null) return null;
-                    return ParseConfiguredPagingFromRegistryValues(key.GetValue("PagingFiles") as string[], paths);
+                    return key.GetValue("PagingFiles") as string[];
                 }
             }
             catch (SecurityException) { return null; }
             catch (UnauthorizedAccessException) { return null; }
-            catch (System.IO.IOException) { return null; }
+            catch (IOException) { return null; }
         }
 
         internal static bool? ParseConfiguredPagingFromRegistryValues(string[] values, string[] paths)
         {
+            long? ignoredInitial;
+            return ParseConfiguredPagingFromRegistryValues(values, paths, out ignoredInitial);
+        }
+
+        internal static bool? ParseConfiguredPagingFromRegistryValues(string[] values, string[] paths, out long? configuredInitialBytes)
+        {
+            configuredInitialBytes = null;
             if (values == null || paths == null || paths.Length == 0) return null;
+
             bool sawAutoManaged = false;
-            bool sawExplicitPath = false;
+            bool sawInvalidLine = false;
+            bool sawExplicitOther = false;
+            var matchedByPath = new Dictionary<string, long?>(StringComparer.OrdinalIgnoreCase);
+            bool initialBroken = false;
+
             for (int i = 0; i < values.Length; i++)
             {
                 var line = values[i];
                 if (String.IsNullOrWhiteSpace(line)) continue;
-                var parts = line.Trim().Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length == 0) continue;
-                var entryPath = parts[0];
-                if (entryPath.StartsWith("?:", StringComparison.Ordinal))
+
+                string norm;
+                bool autoManaged;
+                long? entryInit;
+                if (!TryParseRegistryPagingEntry(line, out norm, out autoManaged, out entryInit))
+                {
+                    sawInvalidLine = true;
+                    continue;
+                }
+                if (autoManaged)
                 {
                     sawAutoManaged = true;
                     continue;
                 }
-                sawExplicitPath = true;
-                if (PageFileOnVolume(entryPath, paths))
-                    return true;
+                if (!PathOnVolumeNormalized(norm, paths))
+                {
+                    sawExplicitOther = true;
+                    continue;
+                }
+
+                long? existing;
+                if (matchedByPath.TryGetValue(norm, out existing))
+                {
+                    if (existing != entryInit)
+                    {
+                        matchedByPath[norm] = null;
+                        initialBroken = true;
+                    }
+                }
+                else
+                {
+                    matchedByPath[norm] = entryInit;
+                }
             }
-            if (sawAutoManaged) return null;
-            return sawExplicitPath ? (bool?)false : null;
+
+            if (matchedByPath.Count > 0)
+            {
+                if (!initialBroken)
+                {
+                    long total = 0;
+                    bool anyInit = false;
+                    bool ok = true;
+                    foreach (var val in matchedByPath.Values)
+                    {
+                        if (!val.HasValue) continue;
+                        anyInit = true;
+                        long next;
+                        if (!TrySafeAdd(total, val.Value, out next)) { ok = false; break; }
+                        total = next;
+                    }
+                    if (ok && anyInit && total > 0) configuredInitialBytes = total;
+                }
+                return true;
+            }
+
+            if (sawAutoManaged || sawInvalidLine) return null;
+            return sawExplicitOther ? (bool?)false : null;
         }
 
         public static List<LayoutSegment> Segments(LayoutDisk disk)
@@ -410,5 +813,16 @@ namespace DiskDesk
         private static int Int(ManagementBaseObject row, string name) { return Convert.ToInt32(row[name], CultureInfo.InvariantCulture); }
         private static long Long(ManagementBaseObject row, string name) { return Convert.ToInt64(row[name], CultureInfo.InvariantCulture); }
         private static bool Bool(ManagementBaseObject row, string name) { return Convert.ToBoolean(row[name], CultureInfo.InvariantCulture); }
+        private static object SafeRawObject(ManagementBaseObject row, string name)
+        {
+            try { return row[name]; }
+            catch (ManagementException) { return null; }
+            catch (COMException) { return null; }
+        }
+        private static string SafeRawString(ManagementBaseObject row, string name)
+        {
+            var raw = SafeRawObject(row, name);
+            return raw == null ? null : Convert.ToString(raw, CultureInfo.InvariantCulture);
+        }
     }
 }

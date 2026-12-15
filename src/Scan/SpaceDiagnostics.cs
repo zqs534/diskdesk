@@ -161,6 +161,14 @@ namespace DiskDesk
         }
     }
 
+    internal sealed class PageFileFallbackResult
+    {
+        public bool FoundOnVolume;
+        public bool AutoManagedUnknownVolume;
+        public long? AllocatedBytes;
+        public long? ConfiguredInitialBytes;
+    }
+
     internal static class SpaceDiagnostics
     {
         private const uint InvalidAttributes = 0xffffffff;
@@ -485,11 +493,27 @@ namespace DiskDesk
 
             long fallbackBytes;
             bool configured;
-            if (TryReadPageFileFallback(normalized, systemRoot, token, out fallbackBytes, out configured))
+            var fallback = InspectPageFileFallback(normalized, token);
+            if (fallback.FoundOnVolume)
             {
-                string finalAdvice = fallbackBytes > 0
-                    ? advice
-                    : advice + "（pagefile.sys 当前由系统内核占用且未能直接读取文件头大小，已从系统配置补全条目。）";
+                fallbackBytes = fallback.AllocatedBytes.HasValue && fallback.AllocatedBytes.Value > 0
+                    ? fallback.AllocatedBytes.Value
+                    : 0L;
+                configured = fallback.ConfiguredInitialBytes.HasValue;
+                string finalAdvice;
+                if (fallbackBytes > 0)
+                {
+                    finalAdvice = advice;
+                }
+                else if (configured)
+                {
+                    finalAdvice = advice + "（未能读取页面文件实际已分配大小；系统配置初始大小为 " +
+                        Units.Size(fallback.ConfiguredInitialBytes.Value) + "，请以系统「虚拟内存」或资源管理器实测为准。）";
+                }
+                else
+                {
+                    finalAdvice = advice + "（已检测到页面文件位于此卷，但受系统占用或权限限制未能读取精确字节数。）";
+                }
                 report.Items.Add(new SpaceHogItem
                 {
                     Name = name,
@@ -510,31 +534,30 @@ namespace DiskDesk
             Accumulate(report, stats);
         }
 
-        private static bool TryReadPageFileFallback(string normalizedPageFile, string systemRoot,
-            CancellationToken token, out long bytes, out bool configured)
+        private static PageFileFallbackResult InspectPageFileFallback(string normalizedPageFile, CancellationToken token)
         {
-            bytes = 0;
-            configured = false;
-            bool found = false;
+            var usageRows = new List<PagingRawRecord>();
+            var settingRows = new List<PagingRawRecord>();
             try
             {
                 var scope = new ManagementScope(@"\\.\root\cimv2");
                 using (var searcher = new ManagementObjectSearcher(scope,
-                    new ObjectQuery("SELECT Name,AllocatedBaseSize,CurrentUsage FROM Win32_PageFileUsage")))
+                    new ObjectQuery("SELECT Name,AllocatedBaseSize FROM Win32_PageFileUsage")))
                 using (var rows = searcher.Get())
                 {
                     foreach (ManagementBaseObject row in rows)
                     using (row)
                     {
                         token.ThrowIfCancellationRequested();
-                        var rowPath = Convert.ToString(row["Name"] ?? "").Trim();
-                        if (!String.Equals(rowPath, normalizedPageFile, StringComparison.OrdinalIgnoreCase)) continue;
-                        found = true;
-                        configured = true;
-                        long allocatedMb = SafeWmiLong(row["AllocatedBaseSize"]);
-                        long currentMb = SafeWmiLong(row["CurrentUsage"]);
-                        long mb = allocatedMb > 0 ? allocatedMb : currentMb;
-                        if (mb > 0) bytes = mb * 1024L * 1024L;
+                        object sizeObj = null;
+                        string nameVal = null;
+                        try { nameVal = Convert.ToString(row["Name"], CultureInfo.InvariantCulture); }
+                        catch (ManagementException) { }
+                        catch (COMException) { }
+                        try { sizeObj = row["AllocatedBaseSize"]; }
+                        catch (ManagementException) { }
+                        catch (COMException) { }
+                        usageRows.Add(new PagingRawRecord { Name = nameVal, SizeRaw = sizeObj });
                     }
                 }
             }
@@ -553,15 +576,15 @@ namespace DiskDesk
                     using (row)
                     {
                         token.ThrowIfCancellationRequested();
-                        var rowPath = Convert.ToString(row["Name"] ?? "").Trim();
-                        if (!String.Equals(rowPath, normalizedPageFile, StringComparison.OrdinalIgnoreCase)) continue;
-                        found = true;
-                        configured = true;
-                        if (bytes <= 0)
-                        {
-                            long initialMb = SafeWmiLong(row["InitialSize"]);
-                            if (initialMb > 0) bytes = initialMb * 1024L * 1024L;
-                        }
+                        object sizeObj = null;
+                        string nameVal = null;
+                        try { nameVal = Convert.ToString(row["Name"], CultureInfo.InvariantCulture); }
+                        catch (ManagementException) { }
+                        catch (COMException) { }
+                        try { sizeObj = row["InitialSize"]; }
+                        catch (ManagementException) { }
+                        catch (COMException) { }
+                        settingRows.Add(new PagingRawRecord { Name = nameVal, SizeRaw = sizeObj });
                     }
                 }
             }
@@ -569,55 +592,135 @@ namespace DiskDesk
             catch (UnauthorizedAccessException) { }
             catch (COMException) { }
 
-            if (!found || bytes <= 0)
+            string[] regValues = null;
+            try
             {
-                try
+                using (var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                using (var key = hklm.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", false))
                 {
-                    using (var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
-                    using (var key = hklm.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management", false))
-                    {
-                        var values = key == null ? null : key.GetValue("PagingFiles") as string[];
-                        if (values != null)
-                        {
-                            bool isSystemPageFile = !String.IsNullOrEmpty(systemRoot) &&
-                                String.Equals(normalizedPageFile, Path.Combine(systemRoot, "pagefile.sys"), StringComparison.OrdinalIgnoreCase);
-                            for (int i = 0; i < values.Length; i++)
-                            {
-                                var line = values[i];
-                                if (String.IsNullOrWhiteSpace(line)) continue;
-                                var parts = line.Trim().Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-                                if (parts.Length == 0) continue;
-                                var entryPath = parts[0];
-                                bool matches = String.Equals(entryPath, normalizedPageFile, StringComparison.OrdinalIgnoreCase) ||
-                                    (isSystemPageFile && String.Equals(entryPath, @"?:\pagefile.sys", StringComparison.OrdinalIgnoreCase));
-                                if (!matches) continue;
-                                found = true;
-                                configured = true;
-                                long minMb;
-                                if (bytes <= 0 && parts.Length >= 2 &&
-                                    Int64.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out minMb) &&
-                                    minMb > 0)
-                                {
-                                    bytes = minMb * 1024L * 1024L;
-                                }
-                            }
-                        }
-                    }
+                    if (key != null) regValues = key.GetValue("PagingFiles") as string[];
                 }
-                catch (SecurityException) { }
-                catch (UnauthorizedAccessException) { }
-                catch (IOException) { }
             }
-            return found;
+            catch (SecurityException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (IOException) { }
+
+            return ResolvePageFileFallback(normalizedPageFile, usageRows, settingRows, regValues);
         }
 
-        private static long SafeWmiLong(object value)
+        internal static PageFileFallbackResult ResolvePageFileFallback(string normalizedPageFile,
+            IEnumerable<PagingRawRecord> usageRows, IEnumerable<PagingRawRecord> settingRows, string[] registryValues)
         {
-            if (value == null) return 0;
-            try { return Convert.ToInt64(value, CultureInfo.InvariantCulture); }
-            catch (FormatException) { return 0; }
-            catch (OverflowException) { return 0; }
-            catch (InvalidCastException) { return 0; }
+            var result = new PageFileFallbackResult();
+            string targetNorm;
+            bool targetAuto;
+            if (!DiskLayout.TryNormalizePageFilePath(normalizedPageFile, out targetNorm, out targetAuto) || targetAuto)
+                return result;
+
+            var usageDedup = new Dictionary<string, long?>(StringComparer.OrdinalIgnoreCase);
+            bool usageConflictOrBad = false;
+            if (usageRows != null)
+            {
+                foreach (var row in usageRows)
+                {
+                    if (row == null) continue;
+                    string norm;
+                    bool auto;
+                    if (!DiskLayout.TryNormalizePageFilePath(row.Name, out norm, out auto) || auto) continue;
+                    if (!String.Equals(norm, targetNorm, StringComparison.OrdinalIgnoreCase)) continue;
+                    result.FoundOnVolume = true;
+                    long mb;
+                    long rowBytes = 0;
+                    bool valid = DiskLayout.TryConvertInt64(row.SizeRaw, out mb) && DiskLayout.TryMegabytesToBytes(mb, out rowBytes);
+                    long? existing;
+                    if (usageDedup.TryGetValue(norm, out existing))
+                    {
+                        if (!valid || !existing.HasValue || existing.Value != rowBytes)
+                        {
+                            usageDedup[norm] = null;
+                            usageConflictOrBad = true;
+                        }
+                    }
+                    else
+                    {
+                        usageDedup[norm] = valid ? (long?)rowBytes : null;
+                        if (!valid) usageConflictOrBad = true;
+                    }
+                }
+            }
+
+            if (!usageConflictOrBad && usageDedup.ContainsKey(targetNorm))
+                result.AllocatedBytes = usageDedup[targetNorm];
+
+            var settingDedup = new Dictionary<string, long?>(StringComparer.OrdinalIgnoreCase);
+            bool settingConflictOrBad = false;
+            if (settingRows != null)
+            {
+                foreach (var row in settingRows)
+                {
+                    if (row == null) continue;
+                    string norm;
+                    bool auto;
+                    if (!DiskLayout.TryNormalizePageFilePath(row.Name, out norm, out auto) || auto) continue;
+                    if (!String.Equals(norm, targetNorm, StringComparison.OrdinalIgnoreCase)) continue;
+                    result.FoundOnVolume = true;
+                    long mb;
+                    long rowBytes = 0;
+                    bool validNumber = DiskLayout.TryConvertInt64(row.SizeRaw, out mb) && mb >= 0;
+                    bool validPos = validNumber && mb > 0 && DiskLayout.TryMegabytesToBytes(mb, out rowBytes);
+                    bool bad = row.SizeRaw != null && row.SizeRaw != DBNull.Value && (!validNumber || (mb > 0 && !validPos));
+                    long? existing;
+                    if (settingDedup.TryGetValue(norm, out existing))
+                    {
+                        long? cand = validPos ? (long?)rowBytes : null;
+                        if (bad || existing != cand) { settingDedup[norm] = null; settingConflictOrBad = true; }
+                    }
+                    else
+                    {
+                        if (bad) settingConflictOrBad = true;
+                        settingDedup[norm] = validPos ? (long?)rowBytes : null;
+                    }
+                }
+            }
+            if (!settingConflictOrBad && settingDedup.ContainsKey(targetNorm))
+                result.ConfiguredInitialBytes = settingDedup[targetNorm];
+
+            if (registryValues != null)
+            {
+                var regDedup = new Dictionary<string, long?>(StringComparer.OrdinalIgnoreCase);
+                bool regConflict = false;
+                for (int i = 0; i < registryValues.Length; i++)
+                {
+                    var line = registryValues[i];
+                    if (String.IsNullOrWhiteSpace(line)) continue;
+                    string norm;
+                    bool auto;
+                    long? regInit;
+                    if (!DiskLayout.TryParseRegistryPagingEntry(line, out norm, out auto, out regInit)) continue;
+                    if (auto)
+                    {
+                        if (!result.FoundOnVolume) result.AutoManagedUnknownVolume = true;
+                        continue;
+                    }
+                    if (!String.Equals(norm, targetNorm, StringComparison.OrdinalIgnoreCase)) continue;
+                    result.FoundOnVolume = true;
+                    long? existing;
+                    if (regDedup.TryGetValue(norm, out existing))
+                    {
+                        if (existing != regInit) { regDedup[norm] = null; regConflict = true; }
+                    }
+                    else
+                    {
+                        regDedup[norm] = regInit;
+                    }
+                }
+                if (!result.ConfiguredInitialBytes.HasValue && !regConflict && regDedup.ContainsKey(targetNorm))
+                    result.ConfiguredInitialBytes = regDedup[targetNorm];
+            }
+
+            if (result.FoundOnVolume)
+                result.AutoManagedUnknownVolume = false;
+            return result;
         }
 
         private static void InspectSystemFile(string root, string filePath, string name, string advice, string command,

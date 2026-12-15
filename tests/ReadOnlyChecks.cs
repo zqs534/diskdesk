@@ -1068,11 +1068,8 @@ internal static class ReadOnlyChecks
             multiCrossDisk.RiskReasons.Any(r => r.Contains("介质与数据完整性错误")),
             "Critical SMART alert must preserve concurrent warning reasons alongside critical failures.");
 
-        // Registry PagingFiles fallback parser check.
-        Require(DiskLayout.ParseConfiguredPagingFromRegistryValues(new[] { @"C:\pagefile.sys 4096 8192" }, new[] { @"C:\" }) == true &&
-            DiskLayout.ParseConfiguredPagingFromRegistryValues(new[] { @"C:\pagefile.sys 4096 8192" }, new[] { @"D:\" }) == false &&
-            DiskLayout.ParseConfiguredPagingFromRegistryValues(new[] { @"?:\pagefile.sys" }, new[] { @"C:\" }) == null,
-            "Registry PagingFiles parser must match explicit volumes and treat auto-managed ?: as unknown.");
+        // Pagefile WMI/registry unified evidence, deduplication, overflow, and ?: semantics checks.
+        PagingEvidenceChecks();
         var mediaPage = new byte[560];
         mediaPage[0] = mediaPage[4] = 48;
         mediaPage[8] = 3;
@@ -1441,5 +1438,99 @@ internal static class ReadOnlyChecks
         }
 
         Console.WriteLine("PASS: safe portable data importer preserves conflicts, reports partial failures, skips unsafe items, and blocks reparse/self sources.");
+    }
+
+    private static void PagingEvidenceChecks()
+    {
+        var cPaths = new[] { @"C:\" };
+        var dPaths = new[] { @"D:\" };
+
+        // 1. WMI empty setting must still fall back to registry PagingFiles.
+        var wmiEmptyRegC = DiskLayout.EvaluatePagingEvidence(
+            false, new PagingRawRecord[0],
+            false, new PagingRawRecord[0],
+            new[] { @"C:\pagefile.sys 4096 8192" }, cPaths);
+        Require(wmiEmptyRegC.Active == false && wmiEmptyRegC.Configured == true &&
+            wmiEmptyRegC.ConfiguredInitialBytes == 4096L * 1048576L && !wmiEmptyRegC.Allocated.HasValue,
+            "Empty WMI PageFileSetting must fall back to registry and keep ConfiguredInitialBytes separate from Allocated.");
+
+        var wmiEmptyRegOther = DiskLayout.EvaluatePagingEvidence(
+            false, new PagingRawRecord[0],
+            false, new PagingRawRecord[0],
+            new[] { @"C:\pagefile.sys 4096 8192" }, dPaths);
+        Require(wmiEmptyRegOther.Active == false && wmiEmptyRegOther.Configured == false && wmiEmptyRegOther.Present == false,
+            "Empty WMI + explicit other-volume registry config must yield Configured == false.");
+
+        // 2. WMI vs Registry conflict must remain Fail-Closed (null).
+        var conflictPaging = DiskLayout.EvaluatePagingEvidence(
+            false, new PagingRawRecord[0],
+            false, new[] { new PagingRawRecord { Name = @"D:\pagefile.sys", SizeRaw = 2048 } },
+            new[] { @"C:\pagefile.sys 4096 8192" }, cPaths);
+        Require(conflictPaging.Configured == null && conflictPaging.Present == null,
+            "Disagreement between WMI setting and registry PagingFiles must stay unknown (null) for PartitionResize safety.");
+
+        // 3. Quoted path, unmatched quote, invalid text, non-pagefile path, and ?: auto-managed.
+        Require(DiskLayout.PageFileOnVolume("\"C:\\pagefile.sys\"", cPaths) &&
+            !DiskLayout.PageFileOnVolume("\"C:\\pagefile.sys", cPaths) &&
+            !DiskLayout.PageFileOnVolume(@"C:\temp.txt", cPaths) &&
+            !DiskLayout.PageFileOnVolume(@"?:\pagefile.sys", cPaths),
+            "PageFileOnVolume must accept paired quotes, reject unmatched quotes, reject non-pagefile paths like C:\\temp.txt, and never match ?:\\pagefile.sys.");
+
+        Require(DiskLayout.ParseConfiguredPagingFromRegistryValues(new[] { "\"C:\\pagefile.sys\" 2048 4096" }, cPaths) == true &&
+            DiskLayout.ParseConfiguredPagingFromRegistryValues(new[] { "\"C:\\pagefile.sys 2048 4096" }, cPaths) == null &&
+            DiskLayout.ParseConfiguredPagingFromRegistryValues(new[] { "garbage unparseable line" }, cPaths) == null &&
+            DiskLayout.ParseConfiguredPagingFromRegistryValues(new[] { @"C:\temp.txt 100 200" }, cPaths) == null &&
+            DiskLayout.ParseConfiguredPagingFromRegistryValues(new[] { @"?:\pagefile.sys" }, cPaths) == null,
+            "Registry parser must handle paired quotes and return null on unmatched quotes, garbage lines, non-pagefile files, and ?:\\pagefile.sys.");
+
+        // 4. Duplicate WMI usage records deduplicated; InitialSize never treated as Allocated; oversized MB overflow guarded.
+        var dedupPaging = DiskLayout.EvaluatePagingEvidence(
+            false,
+            new[]
+            {
+                new PagingRawRecord { Name = @"C:\pagefile.sys", SizeRaw = 1024 },
+                new PagingRawRecord { Name = "\"c:/pagefile.sys\"", SizeRaw = 1024 }
+            },
+            false,
+            new[]
+            {
+                new PagingRawRecord { Name = @"C:\pagefile.sys", SizeRaw = 2048 }
+            },
+            new[] { @"C:\pagefile.sys 2048 4096" },
+            cPaths);
+        Require(dedupPaging.Active == true && dedupPaging.Allocated == 1024L * 1048576L &&
+            dedupPaging.Configured == true && dedupPaging.ConfiguredInitialBytes == 2048L * 1048576L,
+            "Duplicate WMI usage rows for the same path must deduplicate without doubling Allocated.");
+
+        long overflowMb = (Int64.MaxValue / 1048576L) + 1L;
+        var overflowPaging = DiskLayout.EvaluatePagingEvidence(
+            false,
+            new[] { new PagingRawRecord { Name = @"C:\pagefile.sys", SizeRaw = overflowMb } },
+            false,
+            new[] { new PagingRawRecord { Name = @"C:\pagefile.sys", SizeRaw = 4096 } },
+            new[] { @"C:\pagefile.sys 4096 8192" },
+            cPaths);
+        Require(overflowPaging.Active == true && !overflowPaging.Allocated.HasValue &&
+            overflowPaging.ConfiguredInitialBytes == 4096L * 1048576L,
+            "Overflowing WMI AllocatedBaseSize must degrade Allocated to null instead of overflowing or substituting InitialSize.");
+
+        Require(DiskLayout.ParseConfiguredPagingFromRegistryValues(new[] { @"C:\pagefile.sys " + overflowMb + " " + overflowMb }, cPaths) == null,
+            "Overflowing registry megabyte values must safely return null.");
+
+        // 5. SpaceDiagnostics fallback never assigns ?:\pagefile.sys to C:\ and separates InitialSize from AllocatedBytes.
+        var autoDiag = SpaceDiagnostics.ResolvePageFileFallback(@"C:\pagefile.sys", null, null, new[] { @"?:\pagefile.sys" });
+        Require(!autoDiag.FoundOnVolume && autoDiag.AutoManagedUnknownVolume && !autoDiag.AllocatedBytes.HasValue,
+            "Auto-managed ?:\\pagefile.sys must not be attributed to C:\\ in SpaceDiagnostics.");
+
+        var initOnlyDiag = SpaceDiagnostics.ResolvePageFileFallback(
+            @"C:\pagefile.sys",
+            new PagingRawRecord[0],
+            new[] { new PagingRawRecord { Name = @"C:\pagefile.sys", SizeRaw = 4096 } },
+            new[] { @"C:\pagefile.sys 4096 8192" });
+        Require(initOnlyDiag.FoundOnVolume && !initOnlyDiag.AllocatedBytes.HasValue &&
+            initOnlyDiag.ConfiguredInitialBytes == 4096L * 1048576L,
+            "InitialSize alone must populate ConfiguredInitialBytes without fabricating AllocatedBytes.");
+
+        Console.WriteLine("PASS: unified pagefile parsing, deduplication, overflow protection, and ?: auto-managed semantics.");
     }
 }

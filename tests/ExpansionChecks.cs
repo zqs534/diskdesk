@@ -785,8 +785,13 @@ function Set-Partition {
         Expect<InvalidOperationException>(() => PartitionInput.Label("Data;bad"), "Reject script punctuation in volume labels.");
         PartitionInput.Label("数据盘");
         PartitionInput.Label("工作资料_2026");
+        PartitionInput.Label("\uD842\uDFB7盘");
+        Expect<InvalidOperationException>(() => PartitionInput.Label("\uD842盘"), "Reject unpaired high surrogate in volume label.");
+        Expect<InvalidOperationException>(() => PartitionInput.Label(new string('a', 31) + "\uD842\uDFB7"), "Reject surrogate-pair labels exceeding 32 UTF-16 code units.");
         Expect<InvalidOperationException>(() => PartitionInput.Label(new string('数', 33)), "Reject volume labels longer than 32 characters.");
         Expect<InvalidOperationException>(() => PartitionInput.Label("数据$bad"), "Reject shell metacharacters with Chinese labels.");
+        Expect<InvalidOperationException>(() => PartitionInput.Label(" 数据盘"), "Reject leading spaces in volume label.");
+        Expect<InvalidOperationException>(() => PartitionInput.Label("数据盘 "), "Reject trailing spaces in volume label.");
         var value = "literal ' ; $()";
         var echoed = WindowsPowerShell.Run("[Console]::Write($env:DISKDESK_TEST)", 10000,
             new System.Collections.Generic.Dictionary<string, string> { { "DISKDESK_TEST", value } });
@@ -978,6 +983,15 @@ function Set-Partition {
             new PagingStatus { Active = false, Configured = null }.Present == null &&
             new PagingStatus { Active = false, Configured = false }.Present == false,
             "Resize needs to distinguish configured, unknown and absent pagefile states.");
+        var unmeasuredPlan = TransferPlan.Create(view, "m:", @"r:\", 30 * g);
+        unmeasuredPlan.ApplyMeasurements(new PartitionMeasurements
+        {
+            Minimum = 80 * g,
+            Paging = new PagingStatus { Active = true, Allocated = null, Configured = true, ConfiguredInitialBytes = 8 * g }
+        });
+        Require(!unmeasuredPlan.PageFileBytes.HasValue && !unmeasuredPlan.TargetFreeDeltaWithPageFile.HasValue &&
+            unmeasuredPlan.ConfiguredPageFileBytes == 8 * g,
+            "Configured initial pagefile size must never be mixed into exact free-space delta.");
         view.Disks[0].Partitions.Remove(f);
         view.Disks.Add(new LayoutDisk { Number = 1, Style = 2, Bytes = 128 * g, Partitions = { f } });
         Require(TransferPlan.Create(view, "M:", "R:", 30 * g).Error != null, "A transfer across physical disks is invalid.");

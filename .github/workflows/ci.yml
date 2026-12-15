@@ -182,37 +182,50 @@ jobs:
           $releaseExe = Join-Path $releaseDir "DiskDesk-$env:TAG_NAME.exe"
           $setupExe = Join-Path $releaseDir "DiskDesk-$env:TAG_NAME-Setup.exe"
           $sumsFile = Join-Path $releaseDir 'SHA256SUMS.txt'
-          $targetNames = @(
-            (Split-Path -Leaf $releaseExe),
-            (Split-Path -Leaf $setupExe),
-            (Split-Path -Leaf $sumsFile)
-          )
 
-          $prevEap = $ErrorActionPreference
-          $ErrorActionPreference = 'Continue'
-          $viewOutput = & gh release view "$env:TAG_NAME" --json assets 2>&1
-          $viewExit = $LASTEXITCODE
-          $ErrorActionPreference = $prevEap
-          $viewText = (($viewOutput | ForEach-Object { $_.ToString() }) -join "`n").Trim()
+          $psi = [System.Diagnostics.ProcessStartInfo]::new('gh')
+          foreach ($arg in @('release', 'view', $env:TAG_NAME, '--json', 'assets,isDraft,isPrerelease,tagName')) {
+            $null = $psi.ArgumentList.Add($arg)
+          }
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.CreateNoWindow = $true
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+          $stderrTask = $proc.StandardError.ReadToEndAsync()
+          $proc.WaitForExit()
+          $viewExit = $proc.ExitCode
+          $stdoutText = $stdoutTask.GetAwaiter().GetResult().Trim()
+          $stderrText = $stderrTask.GetAwaiter().GetResult().Trim()
 
           if ($viewExit -eq 0) {
-            $releaseInfo = $viewText | ConvertFrom-Json
+            if ([string]::IsNullOrWhiteSpace($stdoutText)) {
+              throw "gh release view returned empty stdout for $env:TAG_NAME (stderr: $stderrText)."
+            }
+            try {
+              $releaseInfo = $stdoutText | ConvertFrom-Json -ErrorAction Stop
+            } catch {
+              throw "Failed to parse GitHub Release JSON for $env:TAG_NAME`: $($_.Exception.Message) (stderr: $stderrText)"
+            }
+            if ($null -eq $releaseInfo) {
+              throw "Parsed GitHub Release metadata was null for $env:TAG_NAME."
+            }
+            if ($releaseInfo.isDraft -eq $true) {
+              throw "Refusing to upload assets to draft GitHub Release $env:TAG_NAME. Review or remove the draft release manually first."
+            }
             $existingNames = @()
-            if ($releaseInfo -and $releaseInfo.assets) {
+            if ($releaseInfo.assets) {
               $existingNames = @($releaseInfo.assets | ForEach-Object { [string]$_.name })
             }
-            $conflicts = @($targetNames | Where-Object {
-              $candidate = $_
-              $existingNames | Where-Object { $_.Equals($candidate, [StringComparison]::OrdinalIgnoreCase) }
-            })
-            if ($conflicts.Count -gt 0) {
-              throw "Refusing to overwrite existing GitHub Release asset(s) on $env:TAG_NAME ($($conflicts -join ', ')). Bump version and push a new tag instead to preserve published SHA-256 hashes."
+            if ($existingNames.Count -gt 0) {
+              throw "Refusing to upload to GitHub Release $env:TAG_NAME because asset(s) already exist ($($existingNames -join ', ')). Verify manually or bump version and push a new tag."
             }
             gh release upload "$env:TAG_NAME" $releaseExe $setupExe $sumsFile
-          } elseif ($viewText -imatch 'release not found') {
+          } elseif ($stderrText -imatch 'release not found') {
             gh release create "$env:TAG_NAME" $releaseExe $setupExe $sumsFile --title "DiskDesk $env:TAG_NAME" --generate-notes
           } else {
-            throw "Unable to verify existing GitHub Release state for $env:TAG_NAME (exit $viewExit): $viewText"
+            throw "Unable to verify existing GitHub Release state for $env:TAG_NAME (exit $viewExit): $stderrText"
           }
           if ($LASTEXITCODE -ne 0) {
             throw "Failed to publish GitHub Release for $env:TAG_NAME (exit $LASTEXITCODE)"

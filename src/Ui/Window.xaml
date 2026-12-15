@@ -642,11 +642,17 @@
               </Button>
             </StackPanel>
 
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-              <TextBlock x:Name="HeaderTitle" FontSize="15" FontWeight="SemiBold" Foreground="{StaticResource Ink}" VerticalAlignment="Center"/>
-              <TextBlock x:Name="HeaderSubtitle" FontSize="12" Foreground="{StaticResource Muted}" Margin="12,1,0,0"
-                         VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-            </StackPanel>
+            <Grid VerticalAlignment="Center" Margin="0,0,12,0">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+              </Grid.ColumnDefinitions>
+              <TextBlock x:Name="HeaderTitle" Grid.Column="0" FontSize="15" FontWeight="SemiBold"
+                         Foreground="{StaticResource Ink}" VerticalAlignment="Center"/>
+              <TextBlock x:Name="HeaderSubtitle" Grid.Column="1" FontSize="12" Foreground="{StaticResource Muted}"
+                         Margin="12,1,0,0" VerticalAlignment="Center" HorizontalAlignment="Left"
+                         TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/>
+            </Grid>
           </DockPanel>
         </Border>
 

@@ -1,5 +1,5 @@
 ﻿#ifndef AppVersion
-  #define AppVersion "1.3.6"
+  #define AppVersion "1.3.7"
 #endif
 #define DashPos Pos("-", AppVersion)
 #if DashPos > 0
