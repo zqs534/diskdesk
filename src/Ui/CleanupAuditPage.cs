@@ -51,11 +51,12 @@ namespace DiskDesk
                 "模块", "Module",
                 "状态", "StatusText",
                 "数量统计", "SummaryCounts",
-                "释放空间", "FreedSize",
+                "已删逻辑大小", "DeletedSizeText",
+                "空间净变化", "FreeSpaceDeltaText",
                 "目标范围", "Target");
             grid.Margin = new Thickness(0, 10, 0, 0);
             grid.Columns[0].Width = new DataGridLength(1.4, DataGridLengthUnitType.Star);
-            grid.Columns[5].Width = new DataGridLength(2.2, DataGridLengthUnitType.Star);
+            grid.Columns[6].Width = new DataGridLength(2.2, DataGridLengthUnitType.Star);
 
             var current = auditEntries.FirstOrDefault(item => item.Id == selectedAuditEntryId) ?? auditEntries[0];
             grid.SelectedItem = current;
@@ -71,9 +72,12 @@ namespace DiskDesk
                 if (entry == null) return;
                 selectedAuditEntryId = entry.Id;
                 detailPanel.Children.Add(ui.Text(entry.Module + " · " + entry.LocalTimeText + " · " + entry.StatusText, 14, ui.BlueInk, true));
+                var unprocessed = "未处理文件 " + entry.NotProcessedCount +
+                    (entry.NotProcessedDirectoryCount > 0 ? "  ·  未处理目录 " + entry.NotProcessedDirectoryCount : "");
                 ui.LabelIn(detailPanel, "目标范围：" + entry.Target + "  ·  " + entry.SummaryCounts +
-                    "  ·  未处理 " + entry.NotProcessedCount +
-                    "  ·  释放 " + entry.FreedSize,
+                    "  ·  " + unprocessed +
+                    "  ·  已删逻辑大小 " + entry.DeletedSizeText +
+                    "  ·  可用空间净变化 " + entry.FreeSpaceDeltaText,
                     12, ui.Ink, new Thickness(0, 4, 0, 0));
                 if (entry.Details != null && entry.Details.Count > 0)
                 {

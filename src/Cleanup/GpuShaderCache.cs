@@ -8,14 +8,78 @@ namespace DiskDesk
     {
         public const string Category = "gpu-cache";
         public const string Title = "GPU 着色器缓存";
-        public const string Rule = "DirectX、NVIDIA、AMD、Intel 的用户态可再生着色器缓存（仅顶层 .bin、.nv、.toc 文件，最后修改超过 7 天，无需提权并跳过占用文件）。";
+        public const string Rule = "DirectX、NVIDIA、AMD、Intel 的用户态可再生着色器缓存（按厂商目录精准匹配 .nvph、.dxcache、.bin、.nv、.toc，无需提权并自动跳过占用文件）。";
 
         internal static bool Allowed(string path)
         {
             var extension = Path.GetExtension(path);
             return extension.Equals(".bin", StringComparison.OrdinalIgnoreCase) ||
                 extension.Equals(".nv", StringComparison.OrdinalIgnoreCase) ||
-                extension.Equals(".toc", StringComparison.OrdinalIgnoreCase);
+                extension.Equals(".nvph", StringComparison.OrdinalIgnoreCase) ||
+                extension.Equals(".toc", StringComparison.OrdinalIgnoreCase) ||
+                extension.Equals(".dxcache", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool AllowedInSource(string sourceRoot, string filePath)
+        {
+            if (String.IsNullOrWhiteSpace(sourceRoot) || String.IsNullOrWhiteSpace(filePath) || !Allowed(filePath)) return false;
+            var root = Path.GetFullPath(sourceRoot).TrimEnd('\\');
+            var parent = Path.GetDirectoryName(Path.GetFullPath(filePath));
+            if (String.IsNullOrEmpty(parent)) return false;
+            parent = parent.TrimEnd('\\');
+            var ext = Path.GetExtension(filePath);
+            string[] segments;
+            if (String.Equals(parent, root, StringComparison.OrdinalIgnoreCase))
+                segments = new string[0];
+            else if (parent.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase))
+                segments = parent.Substring(root.Length + 1).Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
+            else
+                return false;
+
+            if (EndsWithRelativePath(root, "D3DSCache"))
+            {
+                if (segments.Length == 0)
+                    return ext.Equals(".bin", StringComparison.OrdinalIgnoreCase) || ext.Equals(".dxcache", StringComparison.OrdinalIgnoreCase);
+                return segments.Length == 1 && IsExactHexFolder(segments[0], 16) && ext.Equals(".dxcache", StringComparison.OrdinalIgnoreCase);
+            }
+            if (EndsWithRelativePath(root, @"NVIDIA\DXCache"))
+            {
+                return segments.Length == 0 && (ext.Equals(".nvph", StringComparison.OrdinalIgnoreCase) ||
+                    ext.Equals(".nv", StringComparison.OrdinalIgnoreCase) ||
+                    ext.Equals(".bin", StringComparison.OrdinalIgnoreCase) ||
+                    ext.Equals(".toc", StringComparison.OrdinalIgnoreCase));
+            }
+            if (EndsWithRelativePath(root, @"NVIDIA\GLCache"))
+            {
+                if (segments.Length == 0)
+                    return ext.Equals(".bin", StringComparison.OrdinalIgnoreCase) || ext.Equals(".toc", StringComparison.OrdinalIgnoreCase);
+                return segments.Length == 2 && IsExactHexFolder(segments[0], 32) && IsExactHexFolder(segments[1], 16) &&
+                    (ext.Equals(".bin", StringComparison.OrdinalIgnoreCase) || ext.Equals(".toc", StringComparison.OrdinalIgnoreCase));
+            }
+            if (EndsWithRelativePath(root, @"AMD\DxCache") || EndsWithRelativePath(root, @"Intel\ShaderCache"))
+            {
+                return segments.Length == 0 && (ext.Equals(".bin", StringComparison.OrdinalIgnoreCase) || ext.Equals(".dxcache", StringComparison.OrdinalIgnoreCase));
+            }
+            if (EndsWithRelativePath(root, @"AMD\GLCache"))
+            {
+                return segments.Length == 0 && (ext.Equals(".bin", StringComparison.OrdinalIgnoreCase) || ext.Equals(".toc", StringComparison.OrdinalIgnoreCase));
+            }
+            return false;
+        }
+
+        private static bool EndsWithRelativePath(string root, string relativePath)
+        {
+            return root.EndsWith("\\" + relativePath, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsExactHexFolder(string name, int exactLength)
+        {
+            if (String.IsNullOrEmpty(name) || name.Length != exactLength) return false;
+            for (int i = 0; i < name.Length; i++)
+            {
+                if (!Uri.IsHexDigit(name[i])) return false;
+            }
+            return true;
         }
 
         private sealed class ShaderSpec

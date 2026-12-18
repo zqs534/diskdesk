@@ -44,7 +44,7 @@ namespace DiskDesk
             Show("清理预览");
             try
             {
-                var plan = await RunInSta(() => engine.Prepare(chosen, operation.Token));
+                var plan = await RunInSta(() => engine.Prepare(chosen, operation.Token, tempCleanupDays));
                 operation.Token.ThrowIfCancellationRequested();
                 cleanupPlan = plan;
                 cleanupChoices = plan.Files.Select(file => new CleanupChoice(file)).ToList();
@@ -118,7 +118,9 @@ namespace DiskDesk
             var controls = new StackPanel();
             var summary = ui.Text("", 16, ui.Ink, true);
             controls.Children.Add(summary);
-            ui.LabelIn(controls, "仅预演会重新核对勾选的文件。确认清理会永久删除仍符合条件的勾选文件。", 13, ui.Muted, new Thickness(0, 5, 0, 0));
+            ui.LabelIn(controls, "仅预演会重新核对勾选的项目。确认清理会永久删除仍符合条件的勾选项。", 13, ui.Muted, new Thickness(0, 5, 0, 0));
+            if (cleanupChoices.Any(choice => choice.File.RequiresManualReview))
+                ui.LabelIn(controls, "包含需人工核对项（如更新安装包），列表默认不勾选，请确认后再手动勾选。", 12, ui.Brush("BadgeWarningText"), new Thickness(0, 5, 0, 0), true);
             var actionsRow = new DockPanel { Margin = new Thickness(0, 12, 0, 0), LastChildFill = false };
             var dryRun = ui.Button("仅预演", StartRehearsal, primary: true);
             var confirm = ui.Button("确认清理", StartCleanup, "DangerAction");
@@ -138,16 +140,18 @@ namespace DiskDesk
             content.Children.Add(ui.Card(review));
 
             int count = cleanupChoices.Count(choice => choice.Picked);
+            int dirCount = cleanupChoices.Count(choice => choice.Picked && choice.File.IsDirectory);
             long bytes = cleanupChoices.Where(choice => choice.Picked).Sum(choice => choice.Bytes);
             Action update = () =>
             {
-                summary.Text = "已勾选 " + count.ToString("N0") + " 个文件 · 逻辑大小 " + Units.Size(bytes);
+                summary.Text = "已勾选 " + count.ToString("N0") + " 项" + (dirCount > 0 ? "（含 " + dirCount.ToString("N0") + " 个空目录）" : "") + " · 逻辑大小 " + Units.Size(bytes);
                 dryRun.IsEnabled = confirm.IsEnabled = count > 0;
             };
             foreach (var choice in cleanupChoices)
                 choice.Changed = entry =>
                 {
                     count += entry.Picked ? 1 : -1;
+                    if (entry.File.IsDirectory) dirCount += entry.Picked ? 1 : -1;
                     bytes += entry.Picked ? entry.Bytes : -entry.Bytes;
                     if (rehearsal != null)
                     {
@@ -261,7 +265,7 @@ namespace DiskDesk
                     scanStatus = "清理后可重新扫描，更新目录和大文件的大小。";
                 try
                 {
-                    var refreshed = await Task.Run(() => Tuple.Create(Inventory.Volumes(), engine.Preview(CancellationToken.None)));
+                    var refreshed = await Task.Run(() => Tuple.Create(Inventory.Volumes(), engine.Preview(CancellationToken.None, tempCleanupDays)));
                     volumes = refreshed.Item1;
                     cleanup = refreshed.Item2;
                 }
@@ -303,8 +307,9 @@ namespace DiskDesk
             {
                 var delta = result.FreeAfter.Value - result.FreeBefore.Value;
                 var sign = delta < 0 ? "−" : delta > 0 ? "+" : "";
-                change = sign + Units.Size(Math.Abs(delta));
-                exact = sign + Math.Abs(delta).ToString("N0") + " 字节";
+                var magnitude = Units.UnsignedMagnitude(delta);
+                change = sign + Units.Size(magnitude);
+                exact = sign + magnitude.ToString("N0") + " 字节";
             }
             var number = ui.Text(change, 35, ui.BlueInk, true);
             number.Margin = new Thickness(0, 9, 0, 3);
@@ -316,11 +321,17 @@ namespace DiskDesk
                 ui.LabelIn(metric, "取自 " + ScanDriveName + "清理前后的实测净变化。同期写盘也会影响这个数字。", 12, ui.Muted, new Thickness(0, 10, 0, 0));
             }
             var counts = new StackPanel();
-            counts.Children.Add(ui.Text(result.Cancelled ? "清理已停止" : "本次清理", 17, ui.Ink, true));
+            string statusHeading = !String.IsNullOrEmpty(result.Failure) ? "清理已中断" : (result.Cancelled ? "清理已停止" : "本次清理");
+            counts.Children.Add(ui.Text(statusHeading, 17, ui.Ink, true));
+            if (!String.IsNullOrEmpty(result.Failure))
+                ui.LabelIn(counts, "中止原因：" + result.Failure, 13, ui.Brush("Danger"), new Thickness(0, 6, 0, 0), true);
             ui.LabelIn(counts, "已删除  " + result.Deleted.ToString("N0") + " 个", 15, ui.Ink, new Thickness(0, 8, 0, 0), true);
             counts.Children.Add(ui.Text("已删除文件的逻辑大小  " + Units.Size(result.DeletedBytes), 13, ui.Muted));
+            if (result.DeletedDirectories > 0)
+                ui.LabelIn(counts, "同步移除空临时目录  " + result.DeletedDirectories.ToString("N0") + " 个", 13, ui.Muted, new Thickness(0, 4, 0, 0));
             ui.LabelIn(counts, "已跳过  " + result.Skipped.ToString("N0") + " 个", 14, ui.Ink, new Thickness(0, 8, 0, 0));
-            if (result.NotProcessed > 0) counts.Children.Add(ui.Text("停止后未处理  " + result.NotProcessed.ToString("N0") + " 个", 13, ui.Muted));
+            if (result.NotProcessed > 0) counts.Children.Add(ui.Text("未处理文件  " + result.NotProcessed.ToString("N0") + " 个", 13, ui.Muted));
+            if (result.NotProcessedDirectories > 0) counts.Children.Add(ui.Text("未处理目录  " + result.NotProcessedDirectories.ToString("N0") + " 个", 13, ui.Muted));
             if (!String.IsNullOrEmpty(result.AuditWarning))
                 ui.LabelIn(counts, result.AuditWarning, 12, ui.Brush("BadgeWarningText"), new Thickness(0, 8, 0, 0), true);
             Pair(ui.Card(metric), ui.Card(counts));
@@ -364,8 +375,12 @@ namespace DiskDesk
         {
             public readonly CleanupFile File;
             public Action<CleanupChoice> Changed;
-            private bool picked = true;
-            public CleanupChoice(CleanupFile file) { File = file; }
+            private bool picked;
+            public CleanupChoice(CleanupFile file)
+            {
+                File = file;
+                picked = file != null && !file.RequiresManualReview;
+            }
             public string Name { get { return File.Name; } }
             public string Location { get { return File.Location; } }
             public string Group { get { return File.Group; } }

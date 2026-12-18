@@ -12,18 +12,20 @@ namespace DiskDesk
 {
     internal static class CleanupAttributes
     {
+        private const uint CloudRecallAttributes = 0x40000U | 0x400000U;
+
         // A cleanup candidate is a plain, writable, locally present file.
         public static bool Ordinary(uint attrs)
         {
-            const FileAttributes excluded = FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Offline
-                | FileAttributes.System | FileAttributes.ReadOnly | FileAttributes.Device;
-            return (attrs & (uint)excluded) == 0;
+            const uint excluded = (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Offline
+                | FileAttributes.System | FileAttributes.ReadOnly | FileAttributes.Device) | CloudRecallAttributes;
+            return (attrs & excluded) == 0;
         }
 
         public static bool ArtifactFile(uint attrs)
         {
             const uint excluded = (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Offline
-                | FileAttributes.System | FileAttributes.Device) | 0x40000U | 0x400000U;
+                | FileAttributes.System | FileAttributes.Device) | CloudRecallAttributes;
             return (attrs & excluded) == 0;
         }
     }
@@ -33,7 +35,9 @@ namespace DiskDesk
         StandardFolder,
         BrowserCache,
         ElectronCache,
-        GpuShaderCache
+        GpuShaderCache,
+        DevToolCache,
+        UpdaterCache
     }
 
     internal sealed class CleanupSource
@@ -45,6 +49,7 @@ namespace DiskDesk
         public readonly CleanupSourceKind Kind;
         public readonly string ProcessLabel;
         public bool IsCache { get { return Kind == CleanupSourceKind.BrowserCache || Kind == CleanupSourceKind.ElectronCache; } }
+        public bool RequiresManualReview { get { return Kind == CleanupSourceKind.UpdaterCache; } }
 
         public CleanupSource(string id, string name, string path, string browser = null,
             CleanupSourceKind kind = CleanupSourceKind.StandardFolder, string processLabel = null)
@@ -60,7 +65,11 @@ namespace DiskDesk
         public bool Contains(string file)
         {
             if (Kind == CleanupSourceKind.GpuShaderCache)
-                return GpuShaderCache.Allowed(file) && String.Equals(System.IO.Path.GetDirectoryName(file), Path, StringComparison.OrdinalIgnoreCase);
+                return GpuShaderCache.AllowedInSource(Path, file);
+            if (Kind == CleanupSourceKind.DevToolCache)
+                return DevToolCache.AllowedInSource(Path, file);
+            if (Kind == CleanupSourceKind.UpdaterCache)
+                return UpdaterCache.AllowedInSource(Path, file);
             return IsCache ? String.Equals(System.IO.Path.GetDirectoryName(file), Path, StringComparison.OrdinalIgnoreCase)
                 : file.StartsWith(Path.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
         }
@@ -71,15 +80,19 @@ namespace DiskDesk
         public readonly CleanupSource Source;
         public readonly FileIdentity Identity;
         public readonly byte[] RecycleId;
+        public readonly bool IsDirectory;
+        internal readonly string DirectoryKey;
         public string Name { get; private set; }
         public string Path { get; private set; }
         public string Location { get; private set; }
         public string Group { get { return Source.Name; } }
-        public long Bytes { get { return Identity.Bytes; } }
-        public string Size { get { return Units.Size(Bytes); } }
-        public string ExactSize { get { return Bytes.ToString("N0") + " 字节"; } }
+        public bool RequiresManualReview { get { return Source != null && Source.RequiresManualReview; } }
+        public long Bytes { get { return IsDirectory ? 0L : Identity.Bytes; } }
+        public string Size { get { return IsDirectory ? "空目录" : Units.Size(Bytes); } }
+        public string ExactSize { get { return IsDirectory ? "0 字节（空目录）" : Bytes.ToString("N0") + " 字节"; } }
 
-        public CleanupFile(CleanupSource source, string name, string path, FileIdentity identity, byte[] recycleId, string location = null)
+        public CleanupFile(CleanupSource source, string name, string path, FileIdentity identity, byte[] recycleId,
+            string location = null, bool isDirectory = false, string directoryKey = null)
         {
             Source = source;
             Name = name;
@@ -87,6 +100,8 @@ namespace DiskDesk
             Location = location ?? path;
             Identity = identity;
             RecycleId = recycleId;
+            IsDirectory = isDirectory;
+            DirectoryKey = directoryKey;
         }
     }
 
@@ -98,14 +113,30 @@ namespace DiskDesk
         public readonly IReadOnlyList<string> Notes;
         public readonly int Excluded;
         public readonly long Bytes;
+        public readonly int TempAgeDays;
+        internal readonly long TempCutoffFileTime;
+        internal readonly string TempSourcePath;
+        internal readonly Dictionary<string, string> TempAncestorKeys;
+        internal readonly Dictionary<string, ChromiumCache.BlockCacheOwnership> BlockOwnerships;
+        internal readonly HashSet<string> ExcludedCacheDirs;
 
-        public CleanupPlan(CleanupEngine engine, List<CleanupFile> files, List<string> notes, int excluded)
+        public CleanupPlan(CleanupEngine engine, List<CleanupFile> files, List<string> notes, int excluded,
+            int tempAgeDays = 7, string tempSourcePath = null, long tempCutoffFileTime = 0,
+            Dictionary<string, string> tempAncestorKeys = null,
+            Dictionary<string, ChromiumCache.BlockCacheOwnership> blockOwnerships = null,
+            HashSet<string> excludedCacheDirs = null)
         {
             Engine = engine;
             Files = new List<CleanupFile>(files).AsReadOnly();
             Notes = new List<string>(notes).AsReadOnly();
             Excluded = excluded;
             Bytes = Files.Sum(file => file.Bytes);
+            TempAgeDays = tempAgeDays;
+            TempSourcePath = tempSourcePath;
+            TempCutoffFileTime = tempCutoffFileTime;
+            TempAncestorKeys = tempAncestorKeys ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            BlockOwnerships = blockOwnerships ?? new Dictionary<string, ChromiumCache.BlockCacheOwnership>(StringComparer.OrdinalIgnoreCase);
+            ExcludedCacheDirs = excludedCacheDirs ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
 
         public void Consume()
@@ -119,9 +150,12 @@ namespace DiskDesk
         public long? FreeBefore;
         public long? FreeAfter;
         public int Deleted;
+        public int DeletedDirectories;
         public int Skipped;
         public int NotProcessed;
+        public int NotProcessedDirectories;
         public bool Cancelled;
+        public string Failure;
         public long DeletedBytes;
         public string AuditWarning;
         public readonly List<string> Details = new List<string>();
@@ -186,42 +220,63 @@ namespace DiskDesk
             return new CleanupEngine(scanner, drive, DirectoryProtection.StandardSources(local), true, local, null, roaming, protection, auditLog);
         }
 
-        public CleanupPreview Preview(CancellationToken token)
+        public CleanupPreview Preview(CancellationToken token, int tempAgeDays = 7)
         {
+            if (tempAgeDays < 1) throw new ArgumentOutOfRangeException("tempAgeDays");
             var protectedPaths = DirectoryProtection.ReadVerified(protection);
-            var preview = new CleanupPreview();
+            var preview = new CleanupPreview { TempAgeDays = tempAgeDays };
             var cutoff = DateTime.UtcNow.AddDays(-7);
+            var tempCutoff = DateTime.UtcNow.AddDays(-tempAgeDays);
+            var tempCutoffFileTime = tempCutoff.ToFileTimeUtc();
             foreach (var source in sources)
             {
-                var summary = scanner.MeasureCandidate(drive, source.Path, cutoff, token, constructCandidate: path =>
+                bool isTemp = String.Equals(source.Id, "temp", StringComparison.Ordinal);
+                var sourceCutoff = isTemp ? tempCutoff : cutoff;
+                var summary = scanner.MeasureCandidate(drive, source.Path, sourceCutoff, token, constructCandidate: path =>
                 {
                     FileIdentity ignored;
                     return !protectedPaths.Contains(path) && FileIdentity.Read(path, out ignored);
                 });
+                long emptyDirCount = 0;
+                if (isTemp)
+                {
+                    foreach (var dir in scanner.CollectExpiredEmptyDirectories(drive, source.Path, sourceCutoff, token,
+                        candidate => !protectedPaths.Contains(candidate)))
+                    {
+                        string ignoredKey;
+                        long dirWrite;
+                        if (FileIdentity.TryReadSafeEmptyDirectory(dir, out ignoredKey, out dirWrite) && dirWrite <= tempCutoffFileTime)
+                            emptyDirCount++;
+                    }
+                }
                 if (summary.Note != null) preview.Notes.Add(source.Name + "：" + summary.Note);
-                if (summary.Count != 0)
+                if (summary.Count + emptyDirCount != 0)
                     preview.Items.Add(new CleanupItem
                     {
-                        Id = source.Id, Name = source.Name, Category = "系统与临时", Path = source.Path, Count = summary.Count,
-                        Bytes = summary.Bytes, Rule = "最后修改超过 7 天的普通文件"
+                        Id = source.Id, Name = source.Name, Category = "系统与临时", Path = source.Path, Count = summary.Count + emptyDirCount,
+                        Bytes = summary.Bytes, Rule = isTemp
+                            ? "最后修改超过 " + tempAgeDays + " 天的普通文件与过期空子目录（预览后可逐项核对）"
+                            : "最后修改超过 7 天的普通文件"
                     });
             }
             if (!String.IsNullOrWhiteSpace(localCaches))
             {
                 var group = new CleanupItem
                 {
-                    Id = ChromiumCache.Category, Name = ChromiumCache.Title, Category = "浏览器缓存", Rule = ChromiumCache.Rule
+                    Id = ChromiumCache.Category, Name = ChromiumCache.Title, Category = "浏览器缓存", Rule = ChromiumCache.Rule,
+                    IsRecommendedPureCache = true
                 };
                 MeasureVerifiedCacheGroup(CacheSources(token), group, preview.Notes, token, protectedPaths);
                 preview.Items.Add(group);
 
                 var gpu = new CleanupItem
                 {
-                    Id = GpuShaderCache.Category, Name = GpuShaderCache.Title, Category = "GPU 缓存", Rule = GpuShaderCache.Rule
+                    Id = GpuShaderCache.Category, Name = GpuShaderCache.Title, Category = "GPU 缓存", Rule = GpuShaderCache.Rule,
+                    IsRecommendedPureCache = true
                 };
                 foreach (var source in GpuSources())
                 {
-                    var summary = scanner.MeasureCandidate(drive, source.Path, cutoff, token, topLevelOnly: true, constructCandidate: path =>
+                    var summary = scanner.MeasureCandidate(drive, source.Path, DateTime.UtcNow, token, topLevelOnly: false, constructCandidate: path =>
                     {
                         FileIdentity ignored;
                         return !protectedPaths.Contains(path) && source.Contains(path) && FileIdentity.Read(path, out ignored, CacheFormat.None);
@@ -231,13 +286,49 @@ namespace DiskDesk
                     if (summary.Note != null) preview.Notes.Add(source.Name + "：" + summary.Note);
                 }
                 if (gpu.Count != 0) preview.Items.Add(gpu);
+
+                var devTools = new CleanupItem
+                {
+                    Id = DevToolCache.Category, Name = DevToolCache.Title, Category = DevToolCache.UiCategory, Rule = DevToolCache.Rule,
+                    Picked = false, RequiresManualReview = false, IsRecommendedPureCache = true
+                };
+                foreach (var source in DevToolSources())
+                {
+                    var summary = scanner.MeasureCandidate(drive, source.Path, DateTime.UtcNow, token, topLevelOnly: false, constructCandidate: path =>
+                    {
+                        FileIdentity ignored;
+                        return !protectedPaths.Contains(path) && source.Contains(path) && FileIdentity.Read(path, out ignored, CacheFormat.None);
+                    });
+                    devTools.Count += summary.Count;
+                    devTools.Bytes += summary.Bytes;
+                    if (summary.Note != null) preview.Notes.Add(source.Name + "：" + summary.Note);
+                }
+                if (devTools.Count != 0) preview.Items.Add(devTools);
+
+                var updaters = new CleanupItem
+                {
+                    Id = UpdaterCache.Category, Name = UpdaterCache.Title, Category = UpdaterCache.UiCategory, Rule = UpdaterCache.Rule,
+                    Picked = false, RequiresManualReview = true, IsRecommendedPureCache = false
+                };
+                foreach (var source in UpdaterSources(token))
+                {
+                    var summary = scanner.MeasureCandidate(drive, source.Path, DateTime.UtcNow, token, topLevelOnly: false, constructCandidate: path =>
+                    {
+                        FileIdentity ignored;
+                        return !protectedPaths.Contains(path) && source.Contains(path) && FileIdentity.Read(path, out ignored, CacheFormat.None);
+                    });
+                    updaters.Count += summary.Count;
+                    updaters.Bytes += summary.Bytes;
+                    if (summary.Note != null) preview.Notes.Add(source.Name + "：" + summary.Note);
+                }
+                if (updaters.Count != 0) preview.Items.Add(updaters);
             }
             if (!String.IsNullOrWhiteSpace(roamingCaches))
             {
                 var electron = new CleanupItem
                 {
                     Id = ChromiumCache.ElectronCategory, Name = ChromiumCache.ElectronTitle,
-                    Category = "应用缓存", Rule = ChromiumCache.ElectronRule
+                    Category = "应用缓存", Rule = ChromiumCache.ElectronRule, IsRecommendedPureCache = true
                 };
                 MeasureVerifiedCacheGroup(ElectronCacheSources(token), electron, preview.Notes, token, protectedPaths);
                 if (electron.Count != 0) preview.Items.Add(electron);
@@ -261,12 +352,20 @@ namespace DiskDesk
         {
             foreach (var source in cacheSources)
             {
+                ChromiumCache.BlockCacheOwnership ownership;
+                bool hasOwnership = ChromiumCache.TryReadBlockOwnership(source.Path, out ownership);
                 var summary = scanner.MeasureCandidate(drive, source.Path, DateTime.UtcNow, token, topLevelOnly: true,
                     constructCandidate: path =>
                     {
                         var format = ChromiumCache.Format(path);
+                        if (format == CacheFormat.None) return false;
+                        if (ChromiumCache.IsBlockCacheFormat(format))
+                        {
+                            if (!hasOwnership) return false;
+                            if (format == CacheFormat.BlockExternal && !ownership.ContainsExternal(path)) return false;
+                        }
                         FileIdentity ignored;
-                        return !protectedPaths.Contains(path) && format != CacheFormat.None && FileIdentity.Read(path, out ignored, format);
+                        return !protectedPaths.Contains(path) && FileIdentity.Read(path, out ignored, format);
                     });
                 group.Count += summary.Count;
                 group.Bytes += summary.Bytes;
@@ -274,8 +373,9 @@ namespace DiskDesk
             }
         }
 
-        public CleanupPlan Prepare(IEnumerable<string> selected, CancellationToken token)
+        public CleanupPlan Prepare(IEnumerable<string> selected, CancellationToken token, int tempAgeDays = 7)
         {
+            if (tempAgeDays < 1) throw new ArgumentOutOfRangeException("tempAgeDays");
             var protectedPaths = DirectoryProtection.ReadVerified(protection);
             var wanted = new HashSet<string>(selected, StringComparer.Ordinal);
             var files = new List<CleanupFile>();
@@ -283,28 +383,87 @@ namespace DiskDesk
             var notes = new List<string>();
             int excluded = 0;
             var cutoff = DateTime.UtcNow.AddDays(-7);
+            var tempCutoff = DateTime.UtcNow.AddDays(-tempAgeDays);
+            var tempCutoffFileTime = tempCutoff.ToFileTimeUtc();
+            var tempAncestorKeys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var blockOwnerships = new Dictionary<string, ChromiumCache.BlockCacheOwnership>(StringComparer.OrdinalIgnoreCase);
+            var excludedCacheDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var selectedSources = sources.Where(source => wanted.Contains(source.Id));
             if (wanted.Contains(ChromiumCache.Category)) selectedSources = selectedSources.Concat(CacheSources(token));
             if (wanted.Contains(ChromiumCache.ElectronCategory)) selectedSources = selectedSources.Concat(ElectronCacheSources(token));
             if (wanted.Contains(GpuShaderCache.Category)) selectedSources = selectedSources.Concat(GpuSources());
+            if (wanted.Contains(DevToolCache.Category)) selectedSources = selectedSources.Concat(DevToolSources());
+            if (wanted.Contains(UpdaterCache.Category)) selectedSources = selectedSources.Concat(UpdaterSources(token));
             foreach (var source in selectedSources)
             {
-                var deadline = source.IsCache ? DateTime.UtcNow : cutoff;
+                bool isImmediate = source.IsCache || source.Kind == CleanupSourceKind.GpuShaderCache ||
+                    source.Kind == CleanupSourceKind.DevToolCache || source.Kind == CleanupSourceKind.UpdaterCache;
+                bool isTempSource = String.Equals(source.Id, "temp", StringComparison.Ordinal);
+                var deadline = isImmediate ? DateTime.UtcNow : (isTempSource ? tempCutoff : cutoff);
                 var deadlineFileTime = deadline.ToFileTimeUtc();
+                ChromiumCache.BlockCacheOwnership ownership = null;
+                bool hasOwnership = source.IsCache && ChromiumCache.TryReadBlockOwnership(source.Path, out ownership);
+                if (hasOwnership && ownership != null) blockOwnerships[source.Path] = ownership;
                 var summary = scanner.MeasureCandidate(drive, source.Path, deadline, token, path =>
                 {
                     var format = source.IsCache ? ChromiumCache.Format(path) : CacheFormat.None;
                     FileIdentity identity;
-                    if (protectedPaths.Contains(path) || !source.Contains(path) || (source.IsCache && format == CacheFormat.None)
-                        || !FileIdentity.Read(path, out identity, format) || identity.Write > deadlineFileTime)
+                    if (protectedPaths.Contains(path) || !source.Contains(path) ||
+                        (source.IsCache && !IsAllowedCacheFormat(format, hasOwnership, ownership, path)) ||
+                        !FileIdentity.Read(path, out identity, format) || identity.Write > deadlineFileTime)
                     {
+                        if (source.IsCache && IsAssociatedCacheFormat(format, hasOwnership, ownership, path))
+                            excludedCacheDirs.Add(source.Path);
                         excluded++;
                         return;
                     }
-                    if (seen.Add(path)) files.Add(new CleanupFile(source, System.IO.Path.GetFileName(path), path, identity, null));
-                }, topLevelOnly: source.IsCache || source.Kind == CleanupSourceKind.GpuShaderCache, constructCandidate: source.IsCache
-                    ? (Func<string, bool>)(path => ChromiumCache.Format(path) != CacheFormat.None) : null);
+                    if (seen.Add(path))
+                    {
+                        files.Add(new CleanupFile(source, System.IO.Path.GetFileName(path), path, identity, null));
+                        if (isTempSource) CaptureTempAncestorKeys(source.Path, path, protectedPaths, tempAncestorKeys);
+                    }
+                }, topLevelOnly: source.IsCache, constructCandidate: source.IsCache
+                    ? (Func<string, bool>)(path =>
+                    {
+                        var format = ChromiumCache.Format(path);
+                        return IsAllowedCacheFormat(format, hasOwnership, ownership, path);
+                    })
+                    : null,
+                    skipped: !source.IsCache ? (Action<string>)null : path =>
+                    {
+                        var format = ChromiumCache.Format(path);
+                        if (IsAssociatedCacheFormat(format, hasOwnership, ownership, path))
+                        {
+                            excluded++;
+                            excludedCacheDirs.Add(source.Path);
+                        }
+                    });
+                if (source.IsCache && hasOwnership && summary.Note != null)
+                    excludedCacheDirs.Add(source.Path);
                 if (summary.Note != null) notes.Add(source.Name + "：" + summary.Note);
+            }
+            string tempSourcePath = null;
+            var tempSource = sources.FirstOrDefault(source => String.Equals(source.Id, "temp", StringComparison.Ordinal));
+            if (wanted.Contains("temp") && tempSource != null)
+            {
+                tempSourcePath = tempSource.Path;
+                foreach (var dir in scanner.CollectExpiredEmptyDirectories(drive, tempSourcePath, tempCutoff, token,
+                    candidate => !protectedPaths.Contains(candidate)))
+                {
+                    string key;
+                    long dirWrite;
+                    if (!FileIdentity.TryReadSafeEmptyDirectory(dir, out key, out dirWrite) || dirWrite > tempCutoffFileTime)
+                    {
+                        excluded++;
+                        continue;
+                    }
+                    if (seen.Add("DIR:" + dir))
+                    {
+                        var dirName = System.IO.Path.GetFileName(dir.TrimEnd('\\'));
+                        files.Add(new CleanupFile(tempSource, dirName + "（空目录）", dir,
+                            new FileIdentity { Write = dirWrite }, null, dir, true, key));
+                    }
+                }
             }
             if (recycle != null && wanted.Contains(recycle.Id))
             {
@@ -316,8 +475,91 @@ namespace DiskDesk
                 catch (IOException error) { notes.Add("回收站清单读取失败：" + error.Message); }
             }
             token.ThrowIfCancellationRequested();
-            var ordered = files.OrderBy(file => file.Group, StringComparer.CurrentCulture).ThenBy(file => file.Path, StringComparer.Ordinal).ToList();
-            return new CleanupPlan(this, ordered, notes, excluded);
+            var ordered = files
+                .OrderBy(file => file.IsDirectory ? 1 : 0)
+                .ThenBy(file => file.IsDirectory ? -file.Path.Length : 0)
+                .ThenBy(file => file.Group, StringComparer.CurrentCulture)
+                .ThenBy(file => CacheOrderRank(file))
+                .ThenBy(file => file.Path, StringComparer.Ordinal)
+                .ToList();
+            return new CleanupPlan(this, ordered, notes, excluded, tempAgeDays, tempSourcePath, tempCutoffFileTime, tempAncestorKeys, blockOwnerships, excludedCacheDirs);
+        }
+
+        private static bool IsAllowedCacheFormat(CacheFormat format, bool hasOwnership,
+            ChromiumCache.BlockCacheOwnership ownership, string path)
+        {
+            if (format == CacheFormat.None) return false;
+            if (!ChromiumCache.IsBlockCacheFormat(format)) return true;
+            if (!hasOwnership || ownership == null) return false;
+            return format != CacheFormat.BlockExternal || ownership.ContainsExternal(path);
+        }
+
+        private static bool IsAssociatedCacheFormat(CacheFormat format, bool hasOwnership,
+            ChromiumCache.BlockCacheOwnership ownership, string path)
+        {
+            if (format == CacheFormat.SimpleEntry) return true;
+            if (!hasOwnership || ownership == null) return false;
+            if (format == CacheFormat.BlockData || format == CacheFormat.BlockIndex) return true;
+            return format == CacheFormat.BlockExternal && ownership.ContainsExternal(path);
+        }
+
+        private static void CaptureTempAncestorKeys(string tempSourcePath, string filePath, DirectoryProtection protectedPaths,
+            Dictionary<string, string> ancestorKeys)
+        {
+            if (String.IsNullOrWhiteSpace(tempSourcePath) || String.IsNullOrWhiteSpace(filePath)) return;
+            var tempRootNorm = Path.GetFullPath(tempSourcePath).TrimEnd('\\');
+            var dir = Path.GetDirectoryName(filePath);
+            while (!String.IsNullOrEmpty(dir))
+            {
+                dir = dir.TrimEnd('\\');
+                if (String.Equals(dir, tempRootNorm, StringComparison.OrdinalIgnoreCase) ||
+                    !dir.StartsWith(tempRootNorm + "\\", StringComparison.OrdinalIgnoreCase))
+                    break;
+                if (!ancestorKeys.ContainsKey(dir) && !protectedPaths.Contains(dir))
+                {
+                    string key;
+                    if (FileIdentity.TryReadSafeEmptyDirectoryKey(dir, out key)) ancestorKeys[dir] = key;
+                }
+                dir = Path.GetDirectoryName(dir);
+            }
+        }
+
+        private static int CacheOrderRank(CleanupFile file)
+        {
+            if (file.IsDirectory || !file.Source.IsCache) return 0;
+            var fmt = ChromiumCache.Format(file.Path);
+            if (fmt == CacheFormat.BlockExternal) return 0;
+            if (fmt == CacheFormat.BlockIndex) return 2;
+            return 1;
+        }
+
+        private static bool IsCacheNonIndex(CleanupFile file)
+        {
+            return !file.IsDirectory && file.Source.IsCache && ChromiumCache.Format(file.Path) != CacheFormat.BlockIndex;
+        }
+
+        private static Dictionary<string, int> CountNonIndexByDirectory(IEnumerable<CleanupFile> items)
+        {
+            var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in items)
+            {
+                if (!IsCacheNonIndex(item)) continue;
+                int count;
+                map.TryGetValue(item.Source.Path, out count);
+                map[item.Source.Path] = count + 1;
+            }
+            return map;
+        }
+
+        private static bool VerifyBlockOwnership(CleanupPlan plan, string sourceDir,
+            HashSet<string> failedOwnershipDirs, HashSet<string> deletedSelfBlocks)
+        {
+            if (failedOwnershipDirs.Contains(sourceDir)) return false;
+            ChromiumCache.BlockCacheOwnership own;
+            bool ok = plan.BlockOwnerships != null && plan.BlockOwnerships.TryGetValue(sourceDir, out own) &&
+                own != null && own.VerifyUnchanged(deletedSelfBlocks);
+            if (!ok) failedOwnershipDirs.Add(sourceDir);
+            return ok;
         }
 
         private List<CleanupFile> ApprovedFiles(CleanupPlan plan, IEnumerable<CleanupFile> approved)
@@ -335,6 +577,10 @@ namespace DiskDesk
             var files = ApprovedFiles(plan, approved);
             token.ThrowIfCancellationRequested();
             var protectedPaths = DirectoryProtection.ReadVerified(protection);
+            var totalNonIndex = CountNonIndexByDirectory(plan.Files);
+            var approvedNonIndex = CountNonIndexByDirectory(files);
+            var dryFailedNonIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var failedOwnershipDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var caches = CurrentCaches(files, token);
             var details = new List<string>();
             int eligible = 0;
@@ -342,11 +588,47 @@ namespace DiskDesk
             foreach (var file in files)
             {
                 token.ThrowIfCancellationRequested();
-                CacheFormat format;
-                var reason = CheckScope(file, caches, protectedPaths, out format);
-                FileIdentity current;
-                if (reason == null && (!FileIdentity.Read(file.Path, out current, format) || !current.Matches(file.Identity)))
-                    reason = "文件已变化或无法完成只读核对";
+                string reason;
+                if (file.IsDirectory)
+                {
+                    if (protectedPaths.Contains(file.Path)) reason = "迁移或回滚目录受保护";
+                    else if (!String.Equals(Path.GetPathRoot(file.Path), drive, StringComparison.OrdinalIgnoreCase) || !file.Source.Contains(file.Path))
+                        reason = "目录已超出本次清理范围";
+                    else reason = FileIdentity.VerifySafeEmptyDirectory(file.Path, file.DirectoryKey, plan.TempCutoffFileTime);
+                }
+                else
+                {
+                    CacheFormat format;
+                    reason = CheckScope(file, caches, protectedPaths, out format);
+                    if (reason == null && ChromiumCache.IsBlockCacheFormat(format))
+                    {
+                        ChromiumCache.BlockCacheOwnership own = null;
+                        bool hasOwn = plan.BlockOwnerships != null && plan.BlockOwnerships.TryGetValue(file.Source.Path, out own) && own != null;
+                        if (!hasOwn ||
+                            (format == CacheFormat.BlockExternal && !own.ContainsExternal(file.Path)) ||
+                            !VerifyBlockOwnership(plan, file.Source.Path, failedOwnershipDirs, null))
+                            reason = "缓存索引或块文件已变化，无法确认缓存归属";
+                    }
+                    if (reason == null && format == CacheFormat.BlockIndex)
+                    {
+                        int tot, app, fail;
+                        totalNonIndex.TryGetValue(file.Source.Path, out tot);
+                        approvedNonIndex.TryGetValue(file.Source.Path, out app);
+                        dryFailedNonIndex.TryGetValue(file.Source.Path, out fail);
+                        if ((plan.ExcludedCacheDirs != null && plan.ExcludedCacheDirs.Contains(file.Source.Path)) ||
+                            app != tot || fail != 0)
+                            reason = "该缓存目录仍有未勾选、排除或跳过的关联文件，已保留缓存索引";
+                    }
+                    FileIdentity current;
+                    if (reason == null && (!FileIdentity.Read(file.Path, out current, format) || !current.Matches(file.Identity)))
+                        reason = "文件已变化或无法完成只读核对";
+                    if (reason != null && IsCacheNonIndex(file))
+                    {
+                        int prev;
+                        dryFailedNonIndex.TryGetValue(file.Source.Path, out prev);
+                        dryFailedNonIndex[file.Source.Path] = prev + 1;
+                    }
+                }
                 if (reason == null)
                 {
                     eligible++;
@@ -361,75 +643,254 @@ namespace DiskDesk
 
         public CleanupOutcome Execute(CleanupPlan plan, CancellationToken token, Action<int, int> progress, IEnumerable<CleanupFile> approved)
         {
-            var files = ApprovedFiles(plan, approved);
+            var items = ApprovedFiles(plan, approved);
             DirectoryProtection.ReadVerified(protection);
             plan.Consume();
             var result = new CleanupOutcome { FreeBefore = FreeSpace() };
+            var approvedFiles = items.Where(item => !item.IsDirectory).ToList();
+            var approvedDirs = items.Where(item => item.IsDirectory).OrderByDescending(item => item.Path.Length).ToList();
+            var totalNonIndex = CountNonIndexByDirectory(plan.Files);
+            var approvedNonIndex = CountNonIndexByDirectory(approvedFiles);
+            var deletedNonIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var failedNonIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var failedOwnershipDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var deletedSelfBlocks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var emptiedTempAncestors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var deletedDirPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int fileProcessed = 0;
+            int dirProcessed = 0;
+            List<KeyValuePair<string, string>> pendingAncestors = null;
+            int ancestorProcessed = 0;
+
             try
             {
                 var protectedPaths = DirectoryProtection.ReadVerified(protection);
-                var caches = CurrentCaches(files, token);
-                for (int i = 0; i < files.Count; i++)
+                var caches = CurrentCaches(approvedFiles, token);
+                for (int i = 0; i < approvedFiles.Count; i++)
                 {
                     if (token.IsCancellationRequested)
                     {
                         result.Cancelled = true;
-                        result.NotProcessed = files.Count - i;
                         break;
                     }
-                    var file = files[i];
-                    string message;
+                    var file = approvedFiles[i];
+                    string message = null;
+                    CacheFormat format = CacheFormat.None;
                     try
                     {
-                        message = DeleteApproved(file, caches, protectedPaths);
+                        message = CheckScope(file, caches, protectedPaths, out format);
+                        if (message == null && ChromiumCache.IsBlockCacheFormat(format))
+                        {
+                            ChromiumCache.BlockCacheOwnership own = null;
+                            bool hasOwn = plan.BlockOwnerships != null && plan.BlockOwnerships.TryGetValue(file.Source.Path, out own) && own != null;
+                            if (!hasOwn ||
+                                (format == CacheFormat.BlockExternal && !own.ContainsExternal(file.Path)) ||
+                                !VerifyBlockOwnership(plan, file.Source.Path, failedOwnershipDirs, deletedSelfBlocks))
+                                message = "缓存索引或块文件已变化，无法确认缓存归属";
+                        }
+                        if (message == null && format == CacheFormat.BlockIndex)
+                        {
+                            int tot, app, del, fail;
+                            totalNonIndex.TryGetValue(file.Source.Path, out tot);
+                            approvedNonIndex.TryGetValue(file.Source.Path, out app);
+                            deletedNonIndex.TryGetValue(file.Source.Path, out del);
+                            failedNonIndex.TryGetValue(file.Source.Path, out fail);
+                            if ((plan.ExcludedCacheDirs != null && plan.ExcludedCacheDirs.Contains(file.Source.Path)) ||
+                                app != tot || fail != 0 || del != tot)
+                                message = "该缓存目录仍有未勾选、排除或跳过的关联文件，已保留缓存索引";
+                        }
+                        if (message == null)
+                        {
+                            Func<string> check = () => DirectoryProtection.BeforeDelete(protection, file.Path);
+                            message = file.RecycleId != null ? (check() ?? RecycleItems.Delete(file)) : FileIdentity.Delete(file, format, check);
+                        }
                     }
+                    catch (ProtectionFailureException) { throw; }
                     catch (COMException error) { message = "Windows 回收站操作失败（0x" + error.ErrorCode.ToString("X8") + "）"; }
                     catch (IOException error) { message = error.Message; }
                     catch (UnauthorizedAccessException) { message = "访问被拒绝"; }
+
+                    fileProcessed++;
                     if (message == null)
                     {
                         result.Deleted++;
                         result.DeletedBytes += file.Bytes;
+                        if (format == CacheFormat.BlockData) deletedSelfBlocks.Add(file.Path);
+                        if (IsCacheNonIndex(file))
+                        {
+                            int prevDel;
+                            deletedNonIndex.TryGetValue(file.Source.Path, out prevDel);
+                            deletedNonIndex[file.Source.Path] = prevDel + 1;
+                        }
+                        if (String.Equals(file.Source.Id, "temp", StringComparison.Ordinal) && !String.IsNullOrWhiteSpace(plan.TempSourcePath))
+                        {
+                            var tempRootNorm = Path.GetFullPath(plan.TempSourcePath).TrimEnd('\\');
+                            var dir = Path.GetDirectoryName(file.Path);
+                            while (!String.IsNullOrEmpty(dir))
+                            {
+                                dir = dir.TrimEnd('\\');
+                                if (String.Equals(dir, tempRootNorm, StringComparison.OrdinalIgnoreCase) ||
+                                    !dir.StartsWith(tempRootNorm + "\\", StringComparison.OrdinalIgnoreCase))
+                                    break;
+                                string ancestorKey;
+                                if (plan.TempAncestorKeys.TryGetValue(dir, out ancestorKey) && !String.IsNullOrEmpty(ancestorKey))
+                                    emptiedTempAncestors[dir] = ancestorKey;
+                                dir = Path.GetDirectoryName(dir);
+                            }
+                        }
                     }
                     else
                     {
                         result.Skipped++;
+                        if (IsCacheNonIndex(file))
+                        {
+                            int prevFail;
+                            failedNonIndex.TryGetValue(file.Source.Path, out prevFail);
+                            failedNonIndex[file.Source.Path] = prevFail + 1;
+                        }
                         if (result.Details.Count < 250)
                             result.Details.Add(message + " · " + (file.RecycleId == null ? file.Path : file.Group + " / " + file.Name));
                     }
-                    if (progress != null && ((i + 1) % 64 == 0 || i + 1 == files.Count)) progress(i + 1, files.Count);
+                    if (progress != null && (i == 0 || (i + 1) % 64 == 0 || i + 1 == approvedFiles.Count)) progress(i + 1, approvedFiles.Count);
+                }
+
+                if (!result.Cancelled && approvedDirs.Count > 0)
+                {
+                    for (int j = 0; j < approvedDirs.Count; j++)
+                    {
+                        if (token.IsCancellationRequested)
+                        {
+                            result.Cancelled = true;
+                            break;
+                        }
+                        var dirItem = approvedDirs[j];
+                        var latestProtection = DirectoryProtection.ReadVerified(protection);
+                        string reason = null;
+                        bool deletedDir = false;
+                        if (latestProtection.Contains(dirItem.Path))
+                            reason = "迁移或回滚目录受保护";
+                        else if (!String.Equals(Path.GetPathRoot(dirItem.Path), drive, StringComparison.OrdinalIgnoreCase) ||
+                            !dirItem.Source.Contains(dirItem.Path))
+                            reason = "目录已超出本次清理范围";
+                        else
+                        {
+                            deletedDir = FileIdentity.DeleteEmptyDirectoryByHandle(dirItem.Path, dirItem.DirectoryKey,
+                                plan.TempCutoffFileTime, () => DirectoryProtection.BeforeDelete(protection, dirItem.Path), out reason);
+                        }
+                        dirProcessed++;
+                        if (deletedDir)
+                        {
+                            result.DeletedDirectories++;
+                            deletedDirPaths.Add(dirItem.Path);
+                        }
+                        else
+                        {
+                            result.Skipped++;
+                            if (result.Details.Count < 250 && !String.IsNullOrEmpty(reason))
+                                result.Details.Add(reason + " · " + dirItem.Path);
+                        }
+                    }
+                }
+
+                if (!result.Cancelled && emptiedTempAncestors.Count > 0 && !String.IsNullOrWhiteSpace(plan.TempSourcePath))
+                {
+                    pendingAncestors = emptiedTempAncestors
+                        .Where(kv => !deletedDirPaths.Contains(kv.Key))
+                        .OrderByDescending(kv => kv.Key.Length)
+                        .ToList();
+                    for (int k = 0; k < pendingAncestors.Count; k++)
+                    {
+                        if (token.IsCancellationRequested)
+                        {
+                            result.Cancelled = true;
+                            break;
+                        }
+                        var kv = pendingAncestors[k];
+                        var latestProtection = DirectoryProtection.ReadVerified(protection);
+                        if (latestProtection.Contains(kv.Key))
+                        {
+                            ancestorProcessed++;
+                            continue;
+                        }
+                        string reason;
+                        if (FileIdentity.DeleteEmptyDirectoryByHandle(kv.Key, kv.Value, null,
+                            () => DirectoryProtection.BeforeDelete(protection, kv.Key), out reason))
+                        {
+                            result.DeletedDirectories++;
+                            deletedDirPaths.Add(kv.Key);
+                        }
+                        ancestorProcessed++;
+                    }
+                }
+
+                if (result.Cancelled)
+                {
+                    result.NotProcessed = approvedFiles.Count - fileProcessed;
+                    result.NotProcessedDirectories = CountRemainingDirectories(approvedDirs, dirProcessed, emptiedTempAncestors,
+                        pendingAncestors, ancestorProcessed, deletedDirPaths);
                 }
             }
             catch (OperationCanceledException)
             {
                 result.Cancelled = true;
-                result.NotProcessed = files.Count - result.Deleted - result.Skipped;
+                result.NotProcessed = approvedFiles.Count - fileProcessed;
+                result.NotProcessedDirectories = CountRemainingDirectories(approvedDirs, dirProcessed, emptiedTempAncestors,
+                    pendingAncestors, ancestorProcessed, deletedDirPaths);
             }
-            finally { result.FreeAfter = FreeSpace(); }
-            if (auditLog != null)
+            catch (ProtectionFailureException error)
             {
-                result.AuditWarning = auditLog.TryAppend(new CleanupAuditEntry
+                result.Failure = error.Message;
+                result.NotProcessed = approvedFiles.Count - fileProcessed;
+                result.NotProcessedDirectories = CountRemainingDirectories(approvedDirs, dirProcessed, emptiedTempAncestors,
+                    pendingAncestors, ancestorProcessed, deletedDirPaths);
+                result.Details.Insert(0, "已停止：" + result.Failure);
+            }
+            finally
+            {
+                result.FreeAfter = FreeSpace();
+                long? netDelta = (result.FreeBefore.HasValue && result.FreeAfter.HasValue)
+                    ? (long?)(result.FreeAfter.Value - result.FreeBefore.Value)
+                    : null;
+                if (auditLog != null)
                 {
-                    Module = "常规安全清理",
-                    Target = drive,
-                    DeletedCount = result.Deleted,
-                    SkippedCount = result.Skipped,
-                    NotProcessedCount = result.NotProcessed,
-                    FreedBytes = result.DeletedBytes,
-                    Cancelled = result.Cancelled,
-                    Details = result.Details
-                });
+                    try
+                    {
+                        result.AuditWarning = auditLog.TryAppend(new CleanupAuditEntry
+                        {
+                            Module = "常规安全清理",
+                            Target = drive,
+                            DeletedDirectoryCount = result.DeletedDirectories,
+                            DeletedCount = result.Deleted,
+                            SkippedCount = result.Skipped,
+                            NotProcessedCount = result.NotProcessed,
+                            NotProcessedDirectoryCount = result.NotProcessedDirectories,
+                            DeletedBytes = result.DeletedBytes,
+                            FreedBytes = result.DeletedBytes,
+                            FreeSpaceDeltaBytes = netDelta,
+                            Cancelled = result.Cancelled,
+                            Details = result.Details
+                        });
+                    }
+                    catch (Exception auditError)
+                    {
+                        result.AuditWarning = "审计日志写入失败：" + auditError.Message;
+                    }
+                }
             }
             return result;
         }
 
-        private string DeleteApproved(CleanupFile file, List<CleanupSource> caches, DirectoryProtection protectedPaths)
+        private static int CountRemainingDirectories(List<CleanupFile> approvedDirs, int dirProcessed,
+            Dictionary<string, string> emptiedTempAncestors, List<KeyValuePair<string, string>> pendingAncestors,
+            int ancestorProcessed, HashSet<string> deletedDirPaths)
         {
-            CacheFormat format;
-            var reason = CheckScope(file, caches, protectedPaths, out format);
-            if (reason != null) return reason;
-            Func<string> check = () => DirectoryProtection.BeforeDelete(protection, file.Path);
-            return file.RecycleId != null ? (check() ?? RecycleItems.Delete(file)) : FileIdentity.Delete(file, format, check);
+            int remainingExplicit = Math.Max(0, approvedDirs.Count - dirProcessed);
+            int remainingAncestors;
+            if (pendingAncestors != null)
+                remainingAncestors = Math.Max(0, pendingAncestors.Count - ancestorProcessed);
+            else
+                remainingAncestors = emptiedTempAncestors.Count(kv => !deletedDirPaths.Contains(kv.Key));
+            return remainingExplicit + remainingAncestors;
         }
 
         private string CheckScope(CleanupFile file, List<CleanupSource> caches, DirectoryProtection protectedPaths, out CacheFormat format)
@@ -444,6 +905,16 @@ namespace DiskDesk
             {
                 return GpuSources().Any(gpu => String.Equals(gpu.Path, file.Source.Path, StringComparison.OrdinalIgnoreCase))
                     ? null : "着色器缓存目录已不在允许清理的范围内";
+            }
+            if (file.Source.Kind == CleanupSourceKind.DevToolCache)
+            {
+                return DevToolSources().Any(dev => String.Equals(dev.Path, file.Source.Path, StringComparison.OrdinalIgnoreCase))
+                    ? null : "开发工具缓存目录已不在允许清理的范围内";
+            }
+            if (file.Source.Kind == CleanupSourceKind.UpdaterCache)
+            {
+                return UpdaterCache.IsAllowedDirectory(drive, localCaches, file.Source.Path)
+                    ? null : "更新安装包目录已不在允许清理的范围内";
             }
             if (!file.Source.IsCache)
                 return sources.Contains(file.Source) ? null : "文件来源不在本次清理范围";
@@ -494,12 +965,22 @@ namespace DiskDesk
 
         private IEnumerable<CleanupSource> ElectronCacheSources(CancellationToken token)
         {
-            return ChromiumCache.ElectronSources(drive, roamingCaches, token);
+            return ChromiumCache.ElectronSources(drive, roamingCaches, token, scanner: scanner);
         }
 
         private IEnumerable<CleanupSource> GpuSources()
         {
             return GpuShaderCache.Sources(drive, localCaches);
+        }
+
+        private IEnumerable<CleanupSource> DevToolSources()
+        {
+            return DevToolCache.Sources(drive, localCaches);
+        }
+
+        private IEnumerable<CleanupSource> UpdaterSources(CancellationToken token)
+        {
+            return UpdaterCache.Sources(scanner, drive, localCaches, token);
         }
 
         private long? FreeSpace()
@@ -516,8 +997,11 @@ namespace DiskDesk
         private const uint ReadData = 0x1;
         private const uint DeleteAccess = 0x10000;
         private const uint OpenReparsePoint = 0x00200000;
+        private const uint BackupSemantics = 0x02000000;
         private const uint ShareAll = 7;
         private const uint OpenExisting = 3;
+        private const uint ExcludedDirAttributes = (uint)(FileAttributes.ReparsePoint | FileAttributes.Offline
+            | FileAttributes.System | FileAttributes.ReadOnly | FileAttributes.Device) | 0x40000U | 0x400000U;
 
         public long Bytes;
         public long Write;
@@ -534,7 +1018,8 @@ namespace DiskDesk
 
         public static bool Read(string path, out FileIdentity identity, CacheFormat format = CacheFormat.None)
         {
-            uint access = ReadAttributes | (format == CacheFormat.None ? 0 : ReadData);
+            bool needsHeader = format != CacheFormat.None && format != CacheFormat.BlockExternal;
+            uint access = ReadAttributes | (needsHeader ? ReadData : 0);
             using (var handle = CreateFile(NativePath(path), access, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
                 return Inspect(handle, path, out identity) && SingleStream(handle) && IsCacheFile(handle, format, path, identity.Bytes);
         }
@@ -705,7 +1190,8 @@ namespace DiskDesk
 
         public static string Delete(CleanupFile file, CacheFormat format, Func<string> check)
         {
-            uint access = ReadAttributes | DeleteAccess | (format == CacheFormat.None ? 0 : ReadData);
+            bool needsHeader = format != CacheFormat.None && format != CacheFormat.BlockExternal;
+            uint access = ReadAttributes | DeleteAccess | (needsHeader ? ReadData : 0);
             using (var handle = CreateFile(NativePath(file.Path), access, 0, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
             {
                 FileIdentity current;
@@ -724,6 +1210,197 @@ namespace DiskDesk
             return null;
         }
 
+        internal static bool TryReadBytesVerified(string path, CacheFormat format, int maxBytes, out byte[] data, out FileIdentity identity)
+        {
+            data = null;
+            identity = default(FileIdentity);
+            using (var handle = CreateFile(NativePath(path), ReadAttributes | ReadData, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            {
+                if (!Inspect(handle, path, out identity) || !SingleStream(handle)) return false;
+                if (identity.Bytes <= 0 || identity.Bytes > maxBytes) return false;
+                var buffer = new byte[(int)identity.Bytes];
+                int offset = 0;
+                while (offset < buffer.Length)
+                {
+                    uint toRead = (uint)Math.Min(65536, buffer.Length - offset);
+                    uint read;
+                    if (!ReadFile(handle, buffer, offset, toRead, out read, IntPtr.Zero)) return false;
+                    if (read == 0) break;
+                    offset += (int)read;
+                }
+                if (offset != buffer.Length) return false;
+                if (format != CacheFormat.None && format != CacheFormat.BlockExternal)
+                {
+                    int minBytes = ChromiumCache.HeaderLength(format);
+                    if (buffer.Length < minBytes || !ChromiumCache.Verify(format, path, identity.Bytes, buffer)) return false;
+                }
+                FileIdentity after;
+                if (!Inspect(handle, path, out after) || !after.Matches(identity)) return false;
+                data = buffer;
+                return true;
+            }
+        }
+
+        internal static bool TryReadHeaderVerified(string path, CacheFormat format, int headerBytes, out byte[] header, out FileIdentity identity)
+        {
+            header = null;
+            identity = default(FileIdentity);
+            using (var handle = CreateFile(NativePath(path), ReadAttributes | ReadData, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            {
+                if (!Inspect(handle, path, out identity) || !SingleStream(handle)) return false;
+                if (identity.Bytes < headerBytes || headerBytes <= 0) return false;
+                var buffer = new byte[headerBytes];
+                int offset = 0;
+                while (offset < buffer.Length)
+                {
+                    uint read;
+                    if (!ReadFile(handle, buffer, offset, (uint)(buffer.Length - offset), out read, IntPtr.Zero)) return false;
+                    if (read == 0) break;
+                    offset += (int)read;
+                }
+                if (offset != buffer.Length) return false;
+                if (format != CacheFormat.None && format != CacheFormat.BlockExternal)
+                {
+                    int minBytes = ChromiumCache.HeaderLength(format);
+                    if (buffer.Length < minBytes || !ChromiumCache.Verify(format, path, identity.Bytes, buffer)) return false;
+                }
+                FileIdentity after;
+                if (!Inspect(handle, path, out after) || !after.Matches(identity)) return false;
+                header = buffer;
+                return true;
+            }
+        }
+
+        internal static bool TryReadSafeEmptyDirectoryKey(string path, out string key)
+        {
+            long ignoredWrite;
+            return TryReadSafeEmptyDirectory(path, out key, out ignoredWrite);
+        }
+
+        internal static bool TryReadSafeEmptyDirectory(string path, out string key, out long lastWriteFileTime)
+        {
+            key = null;
+            lastWriteFileTime = 0;
+            using (var handle = CreateFile(NativePath(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint | BackupSemantics, IntPtr.Zero))
+            {
+                ByHandle data;
+                if (handle.IsInvalid || !GetFileInformationByHandle(handle, out data)) return false;
+                if ((data.Attributes & (uint)FileAttributes.Directory) == 0 || (data.Attributes & ExcludedDirAttributes) != 0) return false;
+                if (!ExactFinalPath(handle, path) || !DirectoryStreamsSafe(handle)) return false;
+                BasicInfo basic;
+                if (!GetFileInformationByHandleEx(handle, 0, out basic, Marshal.SizeOf(typeof(BasicInfo)))) return false;
+                CopyObject current;
+                if (!CopyObject.ReadHandle(handle, true, out current)) return false;
+                key = current.Key;
+                lastWriteFileTime = basic.Write;
+                return !String.IsNullOrEmpty(key);
+            }
+        }
+
+        internal static string VerifySafeEmptyDirectory(string path, string expectedKey, long maxLastWriteFileTime)
+        {
+            if (String.IsNullOrEmpty(expectedKey)) return "缺少目录身份标识，已跳过";
+            using (var handle = CreateFile(NativePath(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint | BackupSemantics, IntPtr.Zero))
+            {
+                ByHandle data;
+                if (handle.IsInvalid) return Reason(Marshal.GetLastWin32Error());
+                if (!GetFileInformationByHandle(handle, out data) ||
+                    (data.Attributes & (uint)FileAttributes.Directory) == 0 ||
+                    (data.Attributes & ExcludedDirAttributes) != 0)
+                    return "目录属性异常或存在链接，已安全保留";
+                if (!ExactFinalPath(handle, path)) return "目录路径与预期不一致，已安全保留";
+                if (!DirectoryStreamsSafe(handle)) return "目录存在附加数据流或无法核实，已安全保留";
+                BasicInfo basic;
+                if (!GetFileInformationByHandleEx(handle, 0, out basic, Marshal.SizeOf(typeof(BasicInfo))) || basic.Write > maxLastWriteFileTime)
+                    return "目录在预览后被修改，已安全保留";
+                CopyObject current;
+                if (!CopyObject.ReadHandle(handle, true, out current) || current.Key != expectedKey)
+                    return "目录身份已变化，已安全保留";
+            }
+            try
+            {
+                if (Directory.EnumerateFileSystemEntries(path).Any()) return "目录内已存在内容，已安全保留";
+            }
+            catch (IOException) { return "无法核实目录是否为空，已安全保留"; }
+            catch (UnauthorizedAccessException) { return "无法核实目录是否为空，已安全保留"; }
+            return null;
+        }
+
+        internal static bool DeleteEmptyDirectoryByHandle(string path, string expectedKey, long? maxLastWriteFileTime, Func<string> check, out string reason)
+        {
+            reason = null;
+            if (String.IsNullOrEmpty(expectedKey))
+            {
+                reason = "缺少目录身份标识，已安全跳过";
+                return false;
+            }
+            using (var handle = CreateFile(NativePath(path), ReadAttributes | DeleteAccess, 0, IntPtr.Zero, OpenExisting, OpenReparsePoint | BackupSemantics, IntPtr.Zero))
+            {
+                ByHandle data;
+                if (handle.IsInvalid)
+                {
+                    reason = Reason(Marshal.GetLastWin32Error());
+                    return false;
+                }
+                if (!GetFileInformationByHandle(handle, out data) ||
+                    (data.Attributes & (uint)FileAttributes.Directory) == 0 ||
+                    (data.Attributes & ExcludedDirAttributes) != 0)
+                {
+                    reason = "目录属性异常或存在链接，已安全跳过";
+                    return false;
+                }
+                if (!ExactFinalPath(handle, path))
+                {
+                    reason = "目录路径与预期不一致，已安全跳过";
+                    return false;
+                }
+                if (!DirectoryStreamsSafe(handle))
+                {
+                    reason = "目录存在附加数据流或无法核实，已安全跳过";
+                    return false;
+                }
+                BasicInfo basic;
+                if (!GetFileInformationByHandleEx(handle, 0, out basic, Marshal.SizeOf(typeof(BasicInfo))) ||
+                    (maxLastWriteFileTime.HasValue && basic.Write > maxLastWriteFileTime.Value))
+                {
+                    reason = "目录在预览后被修改，已安全跳过";
+                    return false;
+                }
+                CopyObject current;
+                if (!CopyObject.ReadHandle(handle, true, out current) || current.Key != expectedKey)
+                {
+                    reason = "目录身份已变化，已安全跳过";
+                    return false;
+                }
+                var stop = check != null ? check() : null;
+                if (stop != null)
+                {
+                    reason = stop;
+                    return false;
+                }
+                byte delete = 1;
+                if (!SetFileInformationByHandle(handle, 4, ref delete, 1))
+                {
+                    reason = Reason(Marshal.GetLastWin32Error());
+                    return false;
+                }
+                return true;
+            }
+        }
+
+        private static bool ExactFinalPath(SafeFileHandle handle, string path)
+        {
+            var name = new StringBuilder(512);
+            uint length = GetFinalPathNameByHandle(handle, name, name.Capacity, 0);
+            if (length >= name.Capacity && length <= 32768)
+            {
+                name.EnsureCapacity((int)length + 1);
+                length = GetFinalPathNameByHandle(handle, name, name.Capacity, 0);
+            }
+            return length > 0 && length < name.Capacity &&
+                name.ToString().Equals(NativePath(path), StringComparison.OrdinalIgnoreCase);
+        }
+
         public bool Matches(FileIdentity other)
         {
             return id == other.id && highId == other.highId && volume == other.volume && Bytes == other.Bytes && Write == other.Write
@@ -732,11 +1409,39 @@ namespace DiskDesk
 
         private static bool IsCacheFile(SafeFileHandle handle, CacheFormat format, string path, long size)
         {
-            if (format == CacheFormat.None) return true;
-            var header = new byte[12];
+            if (format == CacheFormat.None || format == CacheFormat.BlockExternal) return true;
+            var header = new byte[ChromiumCache.HeaderLength(format)];
             uint read;
             return ReadFile(handle, header, (uint)header.Length, out read, IntPtr.Zero) && read == header.Length
                 && ChromiumCache.Verify(format, path, size, header);
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IoStatusBlock
+        {
+            public IntPtr Status;
+            public UIntPtr Information;
+        }
+
+        [DllImport("ntdll.dll")]
+        private static extern int NtQueryInformationFile(SafeFileHandle handle, out IoStatusBlock status,
+            [Out] byte[] buffer, int length, int informationClass);
+
+        internal static bool DirectoryStreamsSafe(SafeFileHandle handle)
+        {
+            IoStatusBlock status;
+            var buffer = new byte[512];
+            return NtQueryInformationFile(handle, out status, buffer, buffer.Length, 22) == 0 &&
+                status.Information == UIntPtr.Zero;
+        }
+
+        private static bool ReadFile(SafeFileHandle file, byte[] buffer, int offset, uint count, out uint read, IntPtr overlapped)
+        {
+            if (offset == 0) return ReadFile(file, buffer, count, out read, overlapped);
+            var chunk = new byte[count];
+            bool ok = ReadFile(file, chunk, count, out read, overlapped);
+            if (ok && read > 0) Buffer.BlockCopy(chunk, 0, buffer, offset, (int)read);
+            return ok;
         }
 
         // FILE_STREAM_INFO: require exactly the unnamed data stream. Fail closed on unsupported volumes.

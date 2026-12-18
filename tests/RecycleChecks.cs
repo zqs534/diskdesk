@@ -1,7 +1,10 @@
 using Microsoft.VisualBasic.FileIO;
 using System;
+using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using DiskDesk;
 
@@ -24,34 +27,54 @@ internal static class RecycleChecks
         if (!String.Equals(Path.GetDirectoryName(fixture), Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)
             || !Path.GetFileName(fixture).StartsWith("DiskDeskRecycle-", StringComparison.Ordinal))
             throw new InvalidOperationException("The Shell test requires its own temporary fixture directory.");
-        Directory.CreateDirectory(fixture);
-        var drive = Path.GetPathRoot(fixture);
-        var engine = new CleanupEngine(new DiskScanner(), drive, new CleanupSource[0], true);
-        string name = "diskdesk-" + Guid.NewGuid().ToString("N") + ".test";
-        string late = "diskdesk-" + Guid.NewGuid().ToString("N") + ".test";
-        Recycle(fixture, name);
-        var plan = engine.Prepare(new[] { "recycle" }, CancellationToken.None);
-        var testItem = plan.Files.SingleOrDefault(item => item.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
-            || item.Name.Equals(Path.GetFileNameWithoutExtension(name), StringComparison.OrdinalIgnoreCase));
-        if (testItem == null) throw new Exception("Windows did not expose the generated recycled file as a verifiable Shell item. Verified: "
-            + plan.Files.Count + "; skipped: " + plan.Excluded + "; status: " + String.Join("; ", plan.Notes));
-        Recycle(fixture, late);
-        var outcome = engine.Execute(plan, CancellationToken.None, null, new[] { testItem });
-        if (outcome.Deleted != 1 || File.Exists(testItem.Path))
-            throw new Exception("Windows did not delete the exact generated recycled file: " + String.Join("; ", outcome.Details));
-        var nextPlan = engine.Prepare(new[] { "recycle" }, CancellationToken.None);
-        var lateItem = nextPlan.Files.SingleOrDefault(item => item.Name.Equals(late, StringComparison.OrdinalIgnoreCase)
-            || item.Name.Equals(Path.GetFileNameWithoutExtension(late), StringComparison.OrdinalIgnoreCase));
-        if (lateItem == null) throw new Exception("The file recycled after the approval list was captured should still be in the Recycle Bin.");
-        var tidy = engine.Execute(nextPlan, CancellationToken.None, null, new[] { lateItem });
-        if (tidy.Deleted != 1) throw new Exception("The individually approved second test file was not deleted.");
-        Console.WriteLine("PASS: Windows Shell deletes an individual approved Recycle Bin file and preserves a file added after preview.");
+        if (Directory.Exists(fixture) || File.Exists(fixture))
+            throw new IOException("Refusing to reuse pre-existing Shell fixture path: " + fixture);
+        if (!CreateDirectory(fixture, IntPtr.Zero))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Unable to create isolated Shell fixture directory: " + fixture);
+
+        var createdFiles = new List<string>();
+        try
+        {
+            var drive = Path.GetPathRoot(fixture);
+            var engine = new CleanupEngine(new DiskScanner(), drive, new CleanupSource[0], true);
+            string name = "diskdesk-" + Guid.NewGuid().ToString("N") + ".test";
+            string late = "diskdesk-" + Guid.NewGuid().ToString("N") + ".test";
+            Recycle(fixture, name, createdFiles);
+            var plan = engine.Prepare(new[] { "recycle" }, CancellationToken.None);
+            var testItem = plan.Files.SingleOrDefault(item => item.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
+                || item.Name.Equals(Path.GetFileNameWithoutExtension(name), StringComparison.OrdinalIgnoreCase));
+            if (testItem == null) throw new Exception("Windows did not expose the generated recycled file as a verifiable Shell item. Verified: "
+                + plan.Files.Count + "; skipped: " + plan.Excluded + "; status: " + String.Join("; ", plan.Notes));
+            Recycle(fixture, late, createdFiles);
+            var outcome = engine.Execute(plan, CancellationToken.None, null, new[] { testItem });
+            if (outcome.Deleted != 1 || File.Exists(testItem.Path))
+                throw new Exception("Windows did not delete the exact generated recycled file: " + String.Join("; ", outcome.Details));
+            var nextPlan = engine.Prepare(new[] { "recycle" }, CancellationToken.None);
+            var lateItem = nextPlan.Files.SingleOrDefault(item => item.Name.Equals(late, StringComparison.OrdinalIgnoreCase)
+                || item.Name.Equals(Path.GetFileNameWithoutExtension(late), StringComparison.OrdinalIgnoreCase));
+            if (lateItem == null) throw new Exception("The file recycled after the approval list was captured should still be in the Recycle Bin.");
+            var tidy = engine.Execute(nextPlan, CancellationToken.None, null, new[] { lateItem });
+            if (tidy.Deleted != 1) throw new Exception("The individually approved second test file was not deleted.");
+            Console.WriteLine("PASS: Windows Shell deletes an individual approved Recycle Bin file and preserves a file added after preview.");
+        }
+        finally
+        {
+            foreach (var ownedPath in createdFiles)
+            {
+                if (File.Exists(ownedPath)) File.Delete(ownedPath);
+            }
+            if (Directory.Exists(fixture)) Directory.Delete(fixture, false);
+        }
     }
 
-    private static void Recycle(string root, string name)
+    private static void Recycle(string root, string name, List<string> createdFiles)
     {
         var path = Path.Combine(root, name);
+        createdFiles.Add(path);
         File.WriteAllText(path, "Disposable test data generated by DiskDesk tests.");
         FileSystem.DeleteFile(path, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
     }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateDirectoryW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateDirectory(string lpPathName, IntPtr lpSecurityAttributes);
 }

@@ -94,6 +94,7 @@ internal static class ExpansionChecks
         Win32ExecutionChecks(root);
         FailClosedProtectionChecks(root);
         DevCacheMigrationChecks(root);
+        CloudRecallMigrationChecks(root);
         GeneralPartitionChecks();
         Console.WriteLine("PASS: partition resize bounds, adjacent space, encryption and paging gates, stale partition rejection, and frozen Store move preview.");
         Console.WriteLine("PASS: portable copy preview, cancellation, verified copy, collision protection, source integrity, junctions, and partition extension checks.");
@@ -633,7 +634,99 @@ internal static class ExpansionChecks
         Console.WriteLine("PASS: Win32 history, registration checks, repeated migrations, rollback, legacy records, interrupted and completed cleanup.");
         Console.WriteLine("PASS: actual Win32 migration of fixture files, persisted rollback, post-rename failure recovery, and cancellation.");
         Console.WriteLine("PASS: separate backup cleanup confirmations, preview size, stale/new data and junction protection, and verified deletion.");
+        Win32BackupAdsChecks(fixture);
     }
+
+    private static void Win32BackupAdsChecks(string fixture)
+    {
+        var adsRoot = Directory.CreateDirectory(Path.Combine(fixture, "win32-ads-check")).FullName;
+        var adsJournal = Directory.CreateDirectory(Path.Combine(adsRoot, "journal")).FullName;
+        var adsSource = Directory.CreateDirectory(Path.Combine(adsRoot, "source-app")).FullName;
+        var adsTarget = Directory.CreateDirectory(Path.Combine(adsRoot, "target")).FullName;
+        var emptySub = Directory.CreateDirectory(Path.Combine(adsSource, "empty-subdirectory")).FullName;
+        var payload = Path.Combine(adsSource, "payload.dat");
+        File.WriteAllText(payload, "win32 ads payload");
+
+        var app = new InstalledApp { Key = "CurrentUser|win32-ads", Name = "ADS Fixture", Location = adsSource };
+        Func<CancellationToken, System.Collections.Generic.IReadOnlyList<InstalledApp>> apps = token => new[] { app };
+        var migration = new Win32Migration(adsJournal, adsRoot, path => { });
+        var plan = Win32MigrationPlan.Create(apps(CancellationToken.None), app.Key, "", adsTarget, CancellationToken.None);
+        var receipt = migration.Execute(plan, apps, CancellationToken.None, null);
+        var backupEmptySub = Path.Combine(receipt.Backup, "empty-subdirectory");
+
+        // 1. Directory ADS on backup root must block preview and preserve ADS byte-for-byte.
+        var rootAds = receipt.Backup + ":FixtureAds";
+        WriteDirectoryAds(rootAds, "root-ads-payload");
+        Expect<IOException>(() => migration.PreviewBackupCleanup(receipt, apps, true, CancellationToken.None),
+            "PreviewBackupCleanup must reject named ADS on backup root directory.");
+        Require(ReadDirectoryAds(rootAds) == "root-ads-payload" && Directory.Exists(receipt.Backup),
+            "Rejected root directory ADS must remain intact.");
+        DeleteDirectoryAds(rootAds);
+
+        // 2. Directory ADS on an empty subdirectory inside backup must block preview and preserve ADS byte-for-byte.
+        var subAds = backupEmptySub + ":FixtureAds";
+        WriteDirectoryAds(subAds, "subdir-ads-payload");
+        Expect<IOException>(() => migration.PreviewBackupCleanup(receipt, apps, true, CancellationToken.None),
+            "PreviewBackupCleanup must reject named ADS on empty subdirectory in backup.");
+        Require(ReadDirectoryAds(subAds) == "subdir-ads-payload" && Directory.Exists(backupEmptySub),
+            "Rejected subdirectory ADS must remain intact.");
+        DeleteDirectoryAds(subAds);
+
+        // 3. Post-preview late ADS on backup directory must block CleanBackup and preserve ADS byte-for-byte.
+        var cleanPreview = migration.PreviewBackupCleanup(receipt, apps, true, CancellationToken.None);
+        WriteDirectoryAds(subAds, "late-ads-payload");
+        Expect<IOException>(() => migration.CleanBackup(cleanPreview, apps, true, CancellationToken.None),
+            "Post-preview directory ADS must block CleanBackup.");
+        Require(ReadDirectoryAds(subAds) == "late-ads-payload" && Directory.Exists(backupEmptySub),
+            "Post-preview directory ADS must preserve directory and ADS.");
+        DeleteDirectoryAds(subAds);
+        var lateRootPreview = migration.PreviewBackupCleanup(receipt, apps, true, CancellationToken.None);
+        WriteDirectoryAds(rootAds, "late-root-ads");
+        Expect<IOException>(() => migration.CleanBackup(lateRootPreview, apps, true, CancellationToken.None),
+            "Post-preview root directory ADS must block CleanBackup.");
+        Require(ReadDirectoryAds(rootAds) == "late-root-ads" && Directory.Exists(receipt.Backup),
+            "Post-preview root directory ADS must preserve backup root and ADS.");
+        DeleteDirectoryAds(rootAds);
+
+        var finalPreview = migration.PreviewBackupCleanup(receipt, apps, true, CancellationToken.None);
+        Require(migration.CleanBackup(finalPreview, apps, true, CancellationToken.None).Completed && !Directory.Exists(receipt.Backup),
+            "Backup without ADS should clean up normally.");
+        Console.WriteLine("PASS: Win32 backup cleanup blocks directory ADS on root, empty subdir, and post-preview changes.");
+    }
+
+    private static void WriteDirectoryAds(string streamPath, string content)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes(content);
+        using (var handle = CreateStreamFile(@"\\?\" + streamPath, 0x40000000U, 0, IntPtr.Zero, 4, 0x02000000U, IntPtr.Zero))
+        {
+            if (handle.IsInvalid) throw new IOException("Unable to create ADS: " + streamPath);
+            using (var fs = new FileStream(handle, FileAccess.Write, 1024, false))
+                fs.Write(bytes, 0, bytes.Length);
+        }
+    }
+
+    private static string ReadDirectoryAds(string streamPath)
+    {
+        using (var handle = CreateStreamFile(@"\\?\" + streamPath, 0x80000000U, 7, IntPtr.Zero, 3, 0x02000000U, IntPtr.Zero))
+        {
+            if (handle.IsInvalid) throw new IOException("Unable to open ADS: " + streamPath);
+            using (var fs = new FileStream(handle, FileAccess.Read, 1024, false))
+            using (var sr = new StreamReader(fs, System.Text.Encoding.UTF8))
+                return sr.ReadToEnd();
+        }
+    }
+
+    private static void DeleteDirectoryAds(string streamPath)
+    {
+        if (!DeleteStreamFile(@"\\?\" + streamPath))
+            throw new IOException("Unable to delete ADS: " + streamPath);
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateStreamFile(string path, uint access, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "DeleteFileW", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern bool DeleteStreamFile(string path);
 
     private static void GeneralPartitionChecks()
     {
@@ -1521,6 +1614,80 @@ function Set-Partition {
         sb.Append("\"RestoredAtUtc\":null");
         sb.Append("}");
         File.WriteAllText(Path.Combine(receiptsDir, fileStem + ".json"), sb.ToString());
+    }
+
+    private static void CloudRecallMigrationChecks(string root)
+    {
+        var work = Directory.CreateDirectory(Path.Combine(root, "CloudRecallChecks")).FullName;
+        var dstRoot = Directory.CreateDirectory(Path.Combine(work, "Targets")).FullName;
+        var srcDir = Directory.CreateDirectory(Path.Combine(work, "AppSource")).FullName;
+        var srcSub = Directory.CreateDirectory(Path.Combine(srcDir, "Sub")).FullName;
+        var srcFile = Path.Combine(srcSub, "payload.bin");
+        File.WriteAllBytes(srcFile, new byte[] { 10, 20, 30, 40 });
+
+        var backupDir = Directory.CreateDirectory(Path.Combine(work, "BackupDir")).FullName;
+        var backupSub = Directory.CreateDirectory(Path.Combine(backupDir, "Nested")).FullName;
+        var backupFile = Path.Combine(backupSub, "old.dat");
+        File.WriteAllBytes(backupFile, new byte[] { 1, 2, 3, 4 });
+
+        uint[] masks = new uint[] { 0x40000U, 0x400000U, 0x440000U };
+        int contentReads = 0;
+        CopyObject.TestOnContentRead = () => Interlocked.Increment(ref contentReads);
+        try
+        {
+            foreach (uint mask in masks)
+            {
+                // 1. Source file carries cloud recall attribute during Prepare -> zero content reads.
+                Interlocked.Exchange(ref contentReads, 0);
+                CopyObject.TestAttributeOverride = p => String.Equals(p, srcFile, StringComparison.OrdinalIgnoreCase) ? (uint?)mask : null;
+                Expect<IOException>(() => PortableCopy.Prepare(srcDir, dstRoot, CancellationToken.None),
+                    "NEW-05: Prepare must reject file with cloud recall attribute 0x" + mask.ToString("X"));
+                Require(Interlocked.CompareExchange(ref contentReads, 0, 0) == 0, "NEW-05: File attribute rejection must occur with 0 content reads.");
+
+                // 2. Source directory carries cloud recall attribute -> Prepare and ReadPlainDirectoryNoAds must reject with 0 reads.
+                CopyObject.TestAttributeOverride = p => String.Equals(p, srcSub, StringComparison.OrdinalIgnoreCase) ? (uint?)mask : null;
+                Expect<IOException>(() => PortableCopy.Prepare(srcDir, dstRoot, CancellationToken.None),
+                    "NEW-05: Prepare must reject directory with cloud recall attribute 0x" + mask.ToString("X"));
+                Expect<IOException>(() => CopyObject.ReadPlainDirectoryNoAds(srcSub),
+                    "NEW-05: ReadPlainDirectoryNoAds must reject directory with cloud recall attribute 0x" + mask.ToString("X"));
+                Require(Interlocked.CompareExchange(ref contentReads, 0, 0) == 0, "NEW-05: Directory rejection must trigger 0 content reads.");
+
+                // 3. Post-preview mutation: Prepare succeeds clean, then cloud recall attribute appears before Execute.
+                CopyObject.TestAttributeOverride = null;
+                var plan = PortableCopy.Prepare(srcDir, Directory.CreateDirectory(Path.Combine(dstRoot, "Run-" + mask.ToString("X"))).FullName,
+                    CancellationToken.None);
+                Interlocked.Exchange(ref contentReads, 0);
+                CopyObject.TestAttributeOverride = p => String.Equals(p, srcFile, StringComparison.OrdinalIgnoreCase) ? (uint?)mask : null;
+                Expect<IOException>(() => PortableCopy.Execute(plan, CancellationToken.None, null),
+                    "NEW-05: Post-preview cloud attribute flip must stop Execute cleanly.");
+                Require(Interlocked.CompareExchange(ref contentReads, 0, 0) == 0 && !Directory.Exists(plan.Destination),
+                    "NEW-05: Post-preview cloud recall flip must leave destination clean with 0 content reads.");
+
+                // 4. Backup verification and deletion reject cloud recall attributes on both backup file and directory.
+                CopyObject.TestAttributeOverride = null;
+                long alloc;
+                var cleanFileStamp = CopyObject.ReadBackupEntry(backupFile, false, out alloc);
+                var cleanDirStamp = CopyObject.ReadBackupEntry(backupSub, true, out alloc);
+
+                CopyObject.TestAttributeOverride = p => String.Equals(p, backupFile, StringComparison.OrdinalIgnoreCase) ? (uint?)mask : null;
+                Expect<IOException>(() => CopyObject.ReadBackupEntry(backupFile, false, out alloc),
+                    "NEW-05: ReadBackupEntry must reject cloud-recalled backup file.");
+                Require(!CopyObject.RemoveBackupEntry(backupFile, false, cleanFileStamp) && File.Exists(backupFile),
+                    "NEW-05: RemoveBackupEntry must refuse deleting cloud-recalled backup file.");
+
+                CopyObject.TestAttributeOverride = p => String.Equals(p, backupSub, StringComparison.OrdinalIgnoreCase) ? (uint?)mask : null;
+                Expect<IOException>(() => CopyObject.ReadBackupEntry(backupSub, true, out alloc),
+                    "NEW-05: ReadBackupEntry must reject cloud-recalled backup directory.");
+                Require(!CopyObject.RemoveBackupEntry(backupSub, true, cleanDirStamp) && Directory.Exists(backupSub),
+                    "NEW-05: RemoveBackupEntry must refuse deleting cloud-recalled backup directory.");
+            }
+        }
+        finally
+        {
+            CopyObject.TestAttributeOverride = null;
+            CopyObject.TestOnContentRead = null;
+        }
+        Console.WriteLine("PASS: NEW-05 cloud recall attributes (0x40000/0x400000/combined) blocked across copy, directory, post-preview, and backup checks with 0 reads.");
     }
 
     private static string JsonStringOrNull(string value)

@@ -3,20 +3,21 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace DiskDesk
 {
-    internal enum CacheFormat { None, BlockIndex, BlockData, SimpleEntry }
+    internal enum CacheFormat { None, BlockIndex, BlockData, SimpleEntry, BlockExternal }
 
     internal static class ChromiumCache
     {
         public const string Category = "pure-cache";
         public const string Title = "纯缓存";
-        public const string Rule = "Chrome、Edge 的网页缓存。只列出能识别格式的文件，清理前请关闭对应浏览器。";
+        public const string Rule = "Chrome、Edge 的网页缓存、JS/WASM 代码缓存与 GPU 缓存。只列出校验通过的缓存文件，清理前请关闭对应浏览器。";
         public const string ElectronCategory = "electron-cache";
         public const string ElectronTitle = "Electron 应用缓存";
-        public const string ElectronRule = "VS Code、Discord、Slack、Obsidian、飞书等 Electron 应用的 Cache / Code Cache / GPUCache 可再生缓存。仅列出校验通过的缓存文件，清理前请关闭对应应用。";
+        public const string ElectronRule = "VS Code、Discord、Slack、Obsidian、飞书等 Electron 应用的 Cache / Code Cache / CachedData / GPUCache 可再生缓存。仅列出校验通过的缓存文件，清理前请关闭对应应用。";
 
         private sealed class ElectronAppSpec
         {
@@ -41,6 +42,14 @@ namespace DiskDesk
             new ElectronAppSpec("LarkShell", "飞书内核缓存", "Feishu|Lark|LarkShell", "飞书")
         };
 
+        private static readonly string[] BrowserCacheSubfolders = new[]
+        {
+            @"Cache\Cache_Data",
+            @"Code Cache\js",
+            @"Code Cache\wasm",
+            "GPUCache"
+        };
+
         private static readonly string[] ElectronCacheSubfolders = new[]
         {
             @"Cache\Cache_Data",
@@ -60,7 +69,7 @@ namespace DiskDesk
         }
 
         public static IEnumerable<CleanupSource> ElectronSources(string drive, string roaming, CancellationToken token,
-            bool includeMissing = false)
+            bool includeMissing = false, DiskScanner scanner = null)
         {
             if (String.IsNullOrWhiteSpace(roaming)) yield break;
             foreach (var app in ElectronApps)
@@ -75,6 +84,32 @@ namespace DiskDesk
                     yield return new CleanupSource(ElectronCategory, app.Title, cachePath, app.Processes,
                         CleanupSourceKind.ElectronCache, app.ProcessLabel);
                 }
+                if (String.Equals(app.Folder, "Code", StringComparison.OrdinalIgnoreCase))
+                {
+                    var cachedData = Path.Combine(appRoot, "CachedData");
+                    if (includeMissing)
+                    {
+                        yield return new CleanupSource(ElectronCategory, app.Title, cachedData, app.Processes,
+                            CleanupSourceKind.ElectronCache, app.ProcessLabel);
+                    }
+                    else if (DirectoryExistsOnDrive(drive, cachedData))
+                    {
+                        foreach (var verDir in (scanner ?? new DiskScanner()).ChildFolders(drive, cachedData, token))
+                        {
+                            token.ThrowIfCancellationRequested();
+                            yield return new CleanupSource(ElectronCategory, app.Title, verDir, app.Processes,
+                                CleanupSourceKind.ElectronCache, app.ProcessLabel);
+                            var jsDir = Path.Combine(verDir, @"chrome\js");
+                            if (DirectoryExistsOnDrive(drive, jsDir))
+                                yield return new CleanupSource(ElectronCategory, app.Title, jsDir, app.Processes,
+                                    CleanupSourceKind.ElectronCache, app.ProcessLabel);
+                            var wasmDir = Path.Combine(verDir, @"chrome\wasm");
+                            if (DirectoryExistsOnDrive(drive, wasmDir))
+                                yield return new CleanupSource(ElectronCategory, app.Title, wasmDir, app.Processes,
+                                    CleanupSourceKind.ElectronCache, app.ProcessLabel);
+                        }
+                    }
+                }
             }
         }
 
@@ -84,8 +119,9 @@ namespace DiskDesk
             {
                 var full = Path.GetFullPath(path);
                 if (!String.Equals(Path.GetPathRoot(full), drive, StringComparison.OrdinalIgnoreCase)) return false;
-                var attrs = File.GetAttributes(full);
-                return (attrs & FileAttributes.Directory) != 0 && (attrs & FileAttributes.ReparsePoint) == 0;
+                var attrs = (uint)File.GetAttributes(full);
+                const uint excluded = (uint)(FileAttributes.ReparsePoint | FileAttributes.Offline) | 0x40000U | 0x400000U;
+                return (attrs & (uint)FileAttributes.Directory) != 0 && (attrs & excluded) == 0;
             }
             catch (IOException) { return false; }
             catch (UnauthorizedAccessException) { return false; }
@@ -102,7 +138,11 @@ namespace DiskDesk
                 if (!String.Equals(profile, "Default", StringComparison.OrdinalIgnoreCase) &&
                     !(profile.StartsWith("Profile ", StringComparison.OrdinalIgnoreCase) &&
                       profile.Length > 8 && profile.Skip(8).All(character => character >= '0' && character <= '9'))) continue;
-                yield return new CleanupSource(Category, title, Path.Combine(folder, "Cache", "Cache_Data"), process);
+                foreach (var sub in BrowserCacheSubfolders)
+                {
+                    token.ThrowIfCancellationRequested();
+                    yield return new CleanupSource(Category, title, Path.Combine(folder, sub), process);
+                }
             }
         }
 
@@ -114,20 +154,229 @@ namespace DiskDesk
                 name[5] >= '0' && name[5] <= '3') return CacheFormat.BlockData;
             if (name.Length == 18 && name[16] == '_' && (name[17] == '0' || name[17] == '1') &&
                 name.Take(16).All(Uri.IsHexDigit)) return CacheFormat.SimpleEntry;
+            if (name.Length == 8 && name.StartsWith("f_", StringComparison.OrdinalIgnoreCase) &&
+                !String.Equals(name.Substring(2), "000000", StringComparison.Ordinal) &&
+                name.Skip(2).All(Uri.IsHexDigit)) return CacheFormat.BlockExternal;
             return CacheFormat.None;
+        }
+
+        internal sealed class BlockCacheOwnership
+        {
+            public readonly string Directory;
+            public readonly FileIdentity IndexIdentity;
+            public readonly Dictionary<string, FileIdentity> BlockIdentities;
+            public readonly HashSet<string> ReferencedExternals;
+
+            public BlockCacheOwnership(string directory, FileIdentity indexIdentity,
+                Dictionary<string, FileIdentity> blockIdentities, HashSet<string> referencedExternals)
+            {
+                Directory = directory;
+                IndexIdentity = indexIdentity;
+                BlockIdentities = blockIdentities;
+                ReferencedExternals = referencedExternals;
+            }
+
+            public bool ContainsExternal(string filePath)
+            {
+                if (String.IsNullOrWhiteSpace(filePath)) return false;
+                return ReferencedExternals.Contains(Path.GetFileName(filePath));
+            }
+
+            public bool VerifyUnchanged()
+            {
+                return VerifyUnchanged(null);
+            }
+
+            public bool VerifyUnchanged(HashSet<string> expectedDeletedBlocks)
+            {
+                FileIdentity currentIndex;
+                if (!FileIdentity.Read(Path.Combine(Directory, "index"), out currentIndex, CacheFormat.BlockIndex) ||
+                    !currentIndex.Matches(IndexIdentity))
+                    return false;
+                foreach (var kv in BlockIdentities)
+                {
+                    if (expectedDeletedBlocks != null && expectedDeletedBlocks.Contains(kv.Key))
+                    {
+                        if (!ConfirmPathAbsent(kv.Key)) return false;
+                        continue;
+                    }
+                    FileIdentity currentBlock;
+                    if (!FileIdentity.Read(kv.Key, out currentBlock, CacheFormat.BlockData) ||
+                        !currentBlock.Matches(kv.Value))
+                        return false;
+                }
+                return true;
+            }
+
+            private static bool ConfirmPathAbsent(string path)
+            {
+                if (String.IsNullOrWhiteSpace(path)) return false;
+                string full = path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path : @"\\?\" + Path.GetFullPath(path);
+                uint attrs = GetFileAttributesNative(full);
+                if (attrs != 0xFFFFFFFFU) return false;
+                int err = Marshal.GetLastWin32Error();
+                return err == 2 || err == 3;
+            }
+
+            [DllImport("kernel32.dll", EntryPoint = "GetFileAttributesW", CharSet = CharSet.Unicode, SetLastError = true)]
+            private static extern uint GetFileAttributesNative(string path);
+        }
+
+        public static bool HasVerifiedBlockIndex(string directory)
+        {
+            BlockCacheOwnership ignored;
+            return TryReadBlockOwnership(directory, out ignored);
+        }
+
+        public static bool TryReadBlockOwnership(string directory, out BlockCacheOwnership ownership)
+        {
+            ownership = null;
+            if (String.IsNullOrWhiteSpace(directory)) return false;
+            var indexPath = Path.Combine(directory, "index");
+            byte[] idxBytes;
+            FileIdentity idxId;
+            if (!FileIdentity.TryReadBytesVerified(indexPath, CacheFormat.BlockIndex, 64 * 1024 * 1024, out idxBytes, out idxId))
+                return false;
+            if (idxBytes.Length < 368) return false;
+            int numEntries = BitConverter.ToInt32(idxBytes, 8);
+            int lastFile = BitConverter.ToInt32(idxBytes, 16);
+            int tableLen = BitConverter.ToInt32(idxBytes, 28);
+            if (numEntries < 0 || lastFile < 0 || tableLen < 16 || (tableLen & (tableLen - 1)) != 0)
+                return false;
+            if (368L + (long)tableLen * 4L > idxBytes.Length) return false;
+
+            var blockIdentities = new Dictionary<string, FileIdentity>(StringComparer.OrdinalIgnoreCase);
+            var blockBuffers = new Dictionary<int, byte[]>();
+            for (int n = 1; n <= 3; n++)
+            {
+                var blockPath = Path.Combine(directory, "data_" + n);
+                bool exists;
+                try { exists = File.Exists(blockPath); }
+                catch (IOException) { return false; }
+                catch (UnauthorizedAccessException) { return false; }
+                if (!exists)
+                {
+                    if (n == 1) return false;
+                    continue;
+                }
+                byte[] hdr;
+                FileIdentity blockId;
+                if (!FileIdentity.TryReadHeaderVerified(blockPath, CacheFormat.BlockData, 32, out hdr, out blockId))
+                    return false;
+                short thisFile = BitConverter.ToInt16(hdr, 8);
+                int entrySize = BitConverter.ToInt32(hdr, 12);
+                int blockEntries = BitConverter.ToInt32(hdr, 16);
+                int maxEntries = BitConverter.ToInt32(hdr, 20);
+                if (thisFile != n || entrySize <= 0 || blockEntries < 0 || maxEntries <= 0) return false;
+                if (n == 1 && entrySize != 256) return false;
+                blockIdentities[blockPath] = blockId;
+                if (entrySize == 256)
+                {
+                    byte[] fullBlock;
+                    FileIdentity fullId;
+                    if (!FileIdentity.TryReadBytesVerified(blockPath, CacheFormat.BlockData, 128 * 1024 * 1024, out fullBlock, out fullId) ||
+                        !fullId.Matches(blockId))
+                        return false;
+                    blockBuffers[n] = fullBlock;
+                }
+            }
+            if (!blockBuffers.ContainsKey(1)) return false;
+
+            var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var visited = new HashSet<uint>();
+            int steps = 0;
+            for (int i = 0; i < tableLen; i++)
+            {
+                uint addr = BitConverter.ToUInt32(idxBytes, 368 + i * 4);
+                while (addr != 0)
+                {
+                    if (!visited.Add(addr)) return false;
+                    if (++steps > 500000) return false;
+                    if ((addr & 0xF0000000U) != 0xA0000000U) return false;
+                    int fileNum = (int)((addr >> 16) & 0xFF);
+                    byte[] buf;
+                    if (!blockBuffers.TryGetValue(fileNum, out buf)) return false;
+                    int block = (int)(addr & 0xFFFF);
+                    long off = 8192L + (long)block * 256L;
+                    if (off + 256L > buf.Length) return false;
+
+                    CollectExternalFileName(BitConverter.ToUInt32(buf, (int)off + 0x24), lastFile, referenced);
+                    CollectExternalFileName(BitConverter.ToUInt32(buf, (int)off + 0x38), lastFile, referenced);
+                    CollectExternalFileName(BitConverter.ToUInt32(buf, (int)off + 0x3C), lastFile, referenced);
+                    CollectExternalFileName(BitConverter.ToUInt32(buf, (int)off + 0x40), lastFile, referenced);
+                    CollectExternalFileName(BitConverter.ToUInt32(buf, (int)off + 0x44), lastFile, referenced);
+
+                    addr = BitConverter.ToUInt32(buf, (int)off + 4);
+                }
+            }
+            ownership = new BlockCacheOwnership(directory, idxId, blockIdentities, referenced);
+            return true;
+        }
+
+        private static void CollectExternalFileName(uint addr, int lastFile, HashSet<string> referenced)
+        {
+            if ((addr & 0xFF000000U) != 0x80000000U) return;
+            uint fileNumber = addr & 0x00FFFFFFU;
+            if (fileNumber == 0) return;
+            if (lastFile > 0 && fileNumber > (uint)lastFile) return;
+            referenced.Add("f_" + fileNumber.ToString("x6"));
+        }
+
+        internal static bool IsBlockCacheFormat(CacheFormat format)
+        {
+            return format == CacheFormat.BlockIndex || format == CacheFormat.BlockData || format == CacheFormat.BlockExternal;
+        }
+
+        public static int HeaderLength(CacheFormat format)
+        {
+            if (format == CacheFormat.SimpleEntry) return 24;
+            if (format == CacheFormat.BlockIndex || format == CacheFormat.BlockData) return 32;
+            return 0;
         }
 
         public static bool Verify(CacheFormat format, string path, long length, byte[] header)
         {
-            if (format == CacheFormat.SimpleEntry) return length >= 24 && BitConverter.ToUInt64(header, 0) == 0xfcfb6d1ba7725c30UL;
+            if (header == null) return false;
+            if (format == CacheFormat.SimpleEntry)
+                return header.Length >= 24 && length >= 24 && BitConverter.ToUInt64(header, 0) == 0xfcfb6d1ba7725c30UL;
+            if (header.Length < 32) return false;
             uint magic = BitConverter.ToUInt32(header, 0);
             uint version = BitConverter.ToUInt32(header, 4);
             if (format == CacheFormat.BlockIndex)
-                return length >= 256 && magic == 0xc103cac3U && (version == 0x20000 || version == 0x20001 || version == 0x30000);
+            {
+                if (length < 368 || magic != 0xc103cac3U || (version != 0x20000 && version != 0x20001 && version != 0x30000))
+                    return false;
+                int numEntries = BitConverter.ToInt32(header, 8);
+                int lastFile = BitConverter.ToInt32(header, 16);
+                int tableLen = BitConverter.ToInt32(header, 28);
+                return numEntries >= 0 && lastFile >= 0 && tableLen >= 16 && (tableLen & (tableLen - 1)) == 0 &&
+                    368L + (long)tableLen * 4L <= length;
+            }
             if (format == CacheFormat.BlockData)
-                return length >= 8192 && magic == 0xc104cac3U && (version == 0x20000 || version == 0x30000)
-                    && BitConverter.ToUInt16(header, 8) == Path.GetFileName(path)[5] - '0';
+            {
+                if (length < 8192 || magic != 0xc104cac3U || (version != 0x20000 && version != 0x30000))
+                    return false;
+                string name = Path.GetFileName(path);
+                if (String.IsNullOrEmpty(name) || name.Length != 6) return false;
+                int expectedNum = name[5] - '0';
+                int expectedEntrySize = ExpectedBlockEntrySize(expectedNum);
+                if (expectedEntrySize <= 0) return false;
+                short thisFile = BitConverter.ToInt16(header, 8);
+                int entrySize = BitConverter.ToInt32(header, 12);
+                int blockEntries = BitConverter.ToInt32(header, 16);
+                int maxEntries = BitConverter.ToInt32(header, 20);
+                return thisFile == expectedNum && entrySize == expectedEntrySize && blockEntries >= 0 && maxEntries > 0;
+            }
             return false;
+        }
+
+        private static int ExpectedBlockEntrySize(int num)
+        {
+            if (num == 0) return 36;
+            if (num == 1) return 256;
+            if (num == 2) return 1024;
+            if (num == 3) return 4096;
+            return 0;
         }
 
         public static bool IsBrowserRunning(string name)

@@ -67,7 +67,7 @@ namespace DiskDesk
 
     internal static class PortableCopy
     {
-        private const FileAttributes UnsafeAttributes = FileAttributes.ReparsePoint | FileAttributes.Offline;
+        private const uint UnsafeAttributes = (uint)(FileAttributes.ReparsePoint | FileAttributes.Offline) | 0x40000U | 0x400000U;
         private const int ChunkSize = 256 * 1024;
         private const uint CopyFailIfExists = 0x1;
         private const uint CopySymlink = 0x800;
@@ -181,6 +181,7 @@ namespace DiskDesk
 
         private static Dictionary<string, ReadStamp> ReadStamps(string root, List<CopyEntry> entries, CancellationToken token)
         {
+            CopyObject.ReadPlainDirectoryNoAds(root);
             var stamps = new Dictionary<string, ReadStamp>(StringComparer.Ordinal);
             var bytes = new byte[ChunkSize];
             foreach (var entry in entries)
@@ -189,7 +190,7 @@ namespace DiskDesk
                 var path = Path.Combine(root, entry.Relative);
                 if (entry.IsFolder)
                 {
-                    stamps.Add(entry.Relative, new ReadStamp(CopyObject.ReadPath(path, true), null));
+                    stamps.Add(entry.Relative, new ReadStamp(CopyObject.ReadPlainDirectoryNoAds(path), null));
                     continue;
                 }
                 RequireDirectory(Path.GetDirectoryName(path));
@@ -362,6 +363,7 @@ namespace DiskDesk
                         }
                     return token.IsCancellationRequested ? ProgressStop : 0;
                 };
+                CopyObject.NotifyTestContentRead();
                 if (!CopyFileEx(NativePath(source), NativePath(destination), onCopy, IntPtr.Zero, IntPtr.Zero, CopyFailIfExists | CopySymlink))
                 {
                     int code = Marshal.GetLastWin32Error();
@@ -425,7 +427,7 @@ namespace DiskDesk
 
         private static FileStream Stream(string path)
         {
-            return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, ChunkSize, FileOptions.SequentialScan);
+            return CopyObject.OpenVerifiedReadStream(path, ChunkSize);
         }
 
         private static byte[] Hash(Stream stream, CancellationToken token, byte[] bytes)
@@ -501,9 +503,9 @@ namespace DiskDesk
 
         private static FileAttributes PlainAttributes(string path)
         {
-            var attributes = File.GetAttributes(path);
-            if ((attributes & UnsafeAttributes) != 0) throw new IOException("遇到目录链接或离线文件，无法完整复制：" + path);
-            return attributes;
+            uint attributes = CopyObject.GetRawAttributes(path);
+            if ((attributes & UnsafeAttributes) != 0) throw new IOException("遇到目录链接、云占位符或离线文件，无法完整复制：" + path);
+            return (FileAttributes)attributes;
         }
 
         private static void RequireAbsent(string path)

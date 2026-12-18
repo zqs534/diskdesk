@@ -139,6 +139,8 @@ namespace DiskDesk
             pending.Push(folder);
             using (CopyObject.PinDirectory(folder, key))
             {
+                long rootAllocated;
+                CopyObject.ReadBackupEntry(folder, true, out rootAllocated);
                 while (pending.Count != 0)
                 {
                     token.ThrowIfCancellationRequested();

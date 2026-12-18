@@ -20,7 +20,17 @@ internal static class CleanupChecks
         return file;
     }
 
-    public static void Main(string[] args)
+    public static int Main(string[] args)
+    {
+        try { Run(args); return 0; }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine(error.GetType().FullName + ": " + error.Message + Environment.NewLine + error.StackTrace);
+            return 1;
+        }
+    }
+
+    private static void Run(string[] args)
     {
         var root = args[0];
         DirectorySafetyChecks(root);
@@ -133,12 +143,15 @@ internal static class CleanupChecks
         BrowserCacheChecks(root);
         ElectronCacheChecks(root);
         GpuShaderCacheChecks(root);
+        CoverageUpgradeChecks(root);
+        ReviewAuditRegressionChecks(root);
         DuplicateFinderChecks(root);
         BuildArtifactCleanerChecks(root);
         RepoSlimEnhancementChecks(root);
         BuildArtifactV121Checks(root);
         AuditRegressionChecks(root);
         FinalGuardChecks(root);
+        SecondReviewRegressionChecks(root);
         Console.WriteLine("PASS: dry run keeps all files, ignores unapproved files, reports changed files, and leaves the plan usable.");
         Console.WriteLine("PASS: immutable selection, no preview writes, replacements, modified/locked files, exact deletion counts, free-space readings, cancellation, plan single use.");
     }
@@ -153,26 +166,32 @@ internal static class CleanupChecks
         Directory.CreateDirectory(cache);
         Directory.CreateDirectory(edge);
         Directory.CreateDirectory(invalid);
+        WriteChromiumBlockCache(cache, 1);
         var current = WriteCacheBlock(cache, 0);
-        var changed = WriteCacheBlock(cache, 1);
+        var changed = WriteExternalCacheEntry(cache, "f_000001");
+        WriteChromiumBlockCache(edge);
         var allowedEdge = WriteCacheBlock(edge, 0);
         var foreignProfile = WriteCacheBlock(invalid, 0);
         var outside = WriteCacheBlock(profile, 0);
         var linkTarget = WriteCacheBlock(root, 3);
-        var hardLink = Path.Combine(cache, "data_3");
+        var hardLink = Path.Combine(invalid, "data_3");
         Require(CreateHardLink(hardLink, linkTarget, IntPtr.Zero), "The fixture should include a hard link to data outside the allowed cache.");
-        var spoof = Path.Combine(cache, "data_2");
-        var raw = Path.Combine(cache, "f_000001");
+        var spoof = Path.Combine(cache, "data_2_other");
+        var raw = Path.Combine(cache, "f_000002");
         var cookies = Path.Combine(profile, "Cookies");
         foreach (var path in new[] { spoof, raw, cookies }) File.WriteAllText(path, "distinct data, not an identified cache block");
         bool chromeRunning = true;
         var engine = new CleanupEngine(new DiskScanner(), Path.GetPathRoot(root), new CleanupSource[0], false, local, name => chromeRunning && name == "chrome");
         var preview = engine.Preview(CancellationToken.None);
         var item = preview.Items.Single(entry => entry.Name == "纯缓存");
-        Require(!item.Picked && item.Count == 3, "Recognized fresh Chrome and Edge entries should appear in one unchecked cache category.");
+        Require(!item.Picked && item.Count == 7, "Recognized fresh Chrome and Edge entries should appear in one unchecked cache category.");
         var plan = engine.Prepare(new[] { item.Id }, CancellationToken.None);
         Require(plan.Files.Select(file => file.Path).OrderBy(path => path)
-            .SequenceEqual(new[] { current, changed, allowedEdge }.OrderBy(path => path)),
+            .SequenceEqual(new[]
+            {
+                current, changed, Path.Combine(cache, "data_1"), Path.Combine(cache, "index"),
+                allowedEdge, Path.Combine(edge, "data_1"), Path.Combine(edge, "index")
+            }.OrderBy(path => path)),
             "The cache plan must exclude unrecognized content and paths even if a candidate name looks plausible.");
         try
         {
@@ -191,17 +210,18 @@ internal static class CleanupChecks
         catch (InvalidOperationException) { rejected = true; }
         Require(rejected, "Rehearsal should also reject approval from outside the plan.");
         var rehearsal = engine.DryRun(plan, plan.Files, CancellationToken.None);
-        Require(rehearsal.Eligible == 1 && rehearsal.Skipped == 2 && rehearsal.Details.All(detail => detail.Contains("浏览器正在运行"))
+        Require(rehearsal.Eligible == 3 && rehearsal.Skipped == 4 && rehearsal.Details.All(detail => detail.Contains("浏览器正在运行"))
             && new[] { current, changed, allowedEdge }.All(File.Exists), "Dry run should report running browsers and preserve every cache file.");
         var first = engine.Execute(plan, CancellationToken.None, null, plan.Files.Where(file => file.Path == current));
         Require(first.Deleted == 0 && first.Skipped == 1 && File.Exists(current), "Cache of a running browser should be left untouched.");
         chromeRunning = false;
         var secondPlan = engine.Prepare(new[] { item.Id }, CancellationToken.None);
         File.Move(changed, changed + "-old");
-        WriteCacheBlock(cache, 1);
-        var second = engine.Execute(secondPlan, CancellationToken.None, null, secondPlan.Files.Where(file => file.Path != allowedEdge));
-        Require(second.Deleted == 1 && second.Skipped == 1 && !File.Exists(current),
-            "Only explicitly approved, still-identical cache files should be deleted.");
+        WriteExternalCacheEntry(cache, "f_000001", 2048);
+        var second = engine.Execute(secondPlan, CancellationToken.None, null, secondPlan.Files.Where(file => !file.Path.StartsWith(edge + "\\", StringComparison.OrdinalIgnoreCase)));
+        Require(second.Deleted == 2 && second.Skipped == 2 && !File.Exists(current) && !File.Exists(Path.Combine(cache, "data_1")) &&
+            File.Exists(changed) && File.Exists(Path.Combine(cache, "index")),
+            "Only explicitly approved, still-identical cache files should be deleted and BlockIndex must be preserved.");
         Require(new[] { changed, allowedEdge, foreignProfile, outside, spoof, raw, cookies, hardLink, linkTarget }.All(File.Exists), "User data, unchecked, replaced, linked and unrecognized files must remain.");
         Console.WriteLine("PASS: unchecked cache category, allowlisted directories and headers, running browser, explicit selection and replacement protection.");
     }
@@ -221,15 +241,19 @@ internal static class CleanupChecks
         foreach (var dir in new[] { codeCache, codeJs, codeUser, discordGpu, feishuCache, larkShellCache, obsidianCache, outside })
             Directory.CreateDirectory(dir);
 
+        WriteChromiumBlockCache(codeCache);
         var codeData = WriteCacheBlock(codeCache, 0);
         var simpleJs = WriteSimpleCacheEntry(codeJs, "0123456789abcdef_0");
-        var discordData = WriteCacheBlock(discordGpu, 1);
+        WriteChromiumBlockCache(discordGpu);
+        var discordData = Path.Combine(discordGpu, "data_1");
+        WriteChromiumBlockCache(feishuCache);
         var feishuData = WriteCacheBlock(feishuCache, 2);
+        WriteChromiumBlockCache(larkShellCache);
         var larkShellData = WriteCacheBlock(larkShellCache, 0);
         var outsideBlock = WriteCacheBlock(outside, 3);
-        var hardLink = Path.Combine(codeCache, "data_3");
+        var hardLink = Path.Combine(obsidianCache, "data_3");
         Require(CreateHardLink(hardLink, outsideBlock, IntPtr.Zero), "Electron fixture should include a hard link.");
-        var fakeCache = Path.Combine(codeCache, "data_1");
+        var fakeCache = Path.Combine(obsidianCache, "f_000099");
         var randomJs = Path.Combine(codeJs, "random.js");
         var userSettings = Path.Combine(codeUser, "settings.json");
         File.WriteAllText(fakeCache, "not a valid cache block");
@@ -246,16 +270,23 @@ internal static class CleanupChecks
 
             var preview = engine.Preview(CancellationToken.None);
             var item = preview.Items.Single(entry => entry.Id == ChromiumCache.ElectronCategory);
-            Require(!item.Picked && item.Category == "应用缓存" && item.Count == 5,
+            Require(!item.Picked && item.Category == "应用缓存" && item.Count == 12,
                 "Electron cache category must aggregate valid caches across supported apps and stay unchecked.");
 
             var plan = engine.Prepare(new[] { item.Id }, CancellationToken.None);
             Require(plan.Files.Select(file => file.Path).OrderBy(p => p)
-                .SequenceEqual(new[] { codeData, simpleJs, discordData, feishuData, larkShellData }.OrderBy(p => p)),
+                .SequenceEqual(new[]
+                {
+                    codeData, Path.Combine(codeCache, "data_1"), Path.Combine(codeCache, "index"),
+                    simpleJs,
+                    discordData, Path.Combine(discordGpu, "index"),
+                    feishuData, Path.Combine(feishuCache, "data_1"), Path.Combine(feishuCache, "index"),
+                    larkShellData, Path.Combine(larkShellCache, "data_1"), Path.Combine(larkShellCache, "index")
+                }.OrderBy(p => p)),
                 "Electron plan must exclude User settings, non-cache files, hard links, and junction targets.");
 
             var dry = engine.DryRun(plan, plan.Files, CancellationToken.None);
-            Require(dry.Eligible == 1 && dry.Skipped == 4 &&
+            Require(dry.Eligible == 2 && dry.Skipped == 10 &&
                 dry.Details.All(d => d.Contains("正在运行")) &&
                 new[] { codeData, simpleJs, discordData, feishuData, larkShellData }.All(File.Exists),
                 "DryRun must flag running Electron apps without touching files.");
@@ -274,9 +305,9 @@ internal static class CleanupChecks
 
             running.Clear();
             var secondPlan = engine.Prepare(new[] { item.Id }, CancellationToken.None);
-            var approved = secondPlan.Files.Where(f => f.Path == codeData || f.Path == simpleJs || f.Path == feishuData || f.Path == larkShellData).ToArray();
+            var approved = secondPlan.Files.Where(f => !f.Path.StartsWith(discordGpu + "\\", StringComparison.OrdinalIgnoreCase)).ToArray();
             var outcome = engine.Execute(secondPlan, CancellationToken.None, null, approved);
-            Require(outcome.Deleted == 4 && outcome.Skipped == 0 &&
+            Require(outcome.Deleted == 10 && outcome.Skipped == 0 &&
                 !File.Exists(codeData) && !File.Exists(simpleJs) && !File.Exists(feishuData) && !File.Exists(larkShellData),
                 "Closed Electron apps must allow verified cache deletion.");
             Require(new[] { discordData, fakeCache, randomJs, userSettings, hardLink, outsideBlock }.All(File.Exists),
@@ -294,43 +325,48 @@ internal static class CleanupChecks
         var local = Path.Combine(root, "FakeGpuLocalAppData");
         var d3d = Path.Combine(local, "D3DSCache");
         var nvDx = Path.Combine(local, @"NVIDIA\DXCache");
+        var nvGlHex = Path.Combine(local, @"NVIDIA\GLCache\c3d8fdacc93e0a263187650907cc5516\8663045b1c2d654c");
         var amdDx = Path.Combine(local, @"AMD\DxCache");
+        var amdBase = Path.Combine(local, "AMD");
         var outside = Path.Combine(root, "GpuOutside");
-        foreach (var dir in new[] { d3d, nvDx, amdDx, outside })
+        foreach (var dir in new[] { d3d, nvDx, nvGlHex, amdDx, amdBase, outside })
             Directory.CreateDirectory(dir);
 
         var oldD3d = OldFile(d3d, "old.bin", 512);
         var textFile = OldFile(d3d, "report.txt", 512);
         var nestedFile = OldFile(Directory.CreateDirectory(Path.Combine(d3d, "other")).FullName, "nested.bin", 512);
+        var nestedHexD3d = OldFile(Directory.CreateDirectory(Path.Combine(d3d, "1933c870be838b51")).FullName, "shader.dxcache", 512);
         var lockedD3d = OldFile(d3d, "locked.bin", 256);
         var youngD3d = Path.Combine(d3d, "young.bin");
         File.WriteAllBytes(youngD3d, new byte[128]);
         var oldNv = OldFile(nvDx, "shader.nv", 1024);
+        var freshNvph = Path.Combine(nvDx, "fresh.nvph");
+        File.WriteAllBytes(freshNvph, new byte[2048]);
+        var nvGlToc = OldFile(nvGlHex, "gl.toc", 640);
         var tamperedAmd = OldFile(amdDx, "amd.bin", 300);
         var outsideShader = OldFile(outside, "outside.bin", 2048);
         var hardLink = Path.Combine(nvDx, "hardlink.nv");
         Require(CreateHardLink(hardLink, outsideShader, IntPtr.Zero), "GPU fixture should include a hard link.");
 
-        var nvGlJunction = Path.Combine(local, @"NVIDIA\GLCache");
-        MigrationJunction.Create(nvGlJunction, outside);
+        var amdGlJunction = Path.Combine(amdBase, "GLCache");
+        MigrationJunction.Create(amdGlJunction, outside);
         try
         {
             var engine = new CleanupEngine(new DiskScanner(), Path.GetPathRoot(root), new CleanupSource[0], false,
                 local, name => false);
             var preview = engine.Preview(CancellationToken.None);
             var gpuItem = preview.Items.Single(entry => entry.Id == GpuShaderCache.Category);
-            Require(!gpuItem.Picked && gpuItem.Category == "GPU 缓存" && gpuItem.Count == 4,
-                "GPU shader cache must include only stale ordinary files across allowlisted folders.");
+            Require(!gpuItem.Picked && gpuItem.Category == "GPU 缓存" && gpuItem.Count == 8,
+                "GPU shader cache must include .nvph/.dxcache/hex-subdir shader files regardless of 7d age across allowlisted folders.");
 
+            var expectedPaths = new[] { oldD3d, lockedD3d, youngD3d, nestedHexD3d, oldNv, freshNvph, nvGlToc, tamperedAmd }.OrderBy(p => p).ToArray();
             var plan = engine.Prepare(new[] { gpuItem.Id }, CancellationToken.None);
-            Require(plan.Files.Select(f => f.Path).OrderBy(p => p)
-                .SequenceEqual(new[] { oldD3d, lockedD3d, oldNv, tamperedAmd }.OrderBy(p => p)),
-                "GPU plan must exclude fresh files, hard links, and junction targets.");
+            Require(plan.Files.Select(f => f.Path).OrderBy(p => p).SequenceEqual(expectedPaths),
+                "GPU plan must exclude non-hex subdirectories, hard links, and junction targets.");
 
             File.AppendAllText(tamperedAmd, "mutated");
             var dry = engine.DryRun(plan, plan.Files, CancellationToken.None);
-            Require(dry.Eligible == 3 && dry.Skipped == 1 &&
-                new[] { oldD3d, lockedD3d, oldNv, tamperedAmd }.All(File.Exists),
+            Require(dry.Eligible == 7 && dry.Skipped == 1 && expectedPaths.All(File.Exists),
                 "GPU DryRun must flag tampered file and preserve all files.");
 
             CleanupOutcome outcome;
@@ -339,16 +375,421 @@ internal static class CleanupChecks
                 outcome = engine.Execute(plan, CancellationToken.None, null,
                     plan.Files.Where(f => f.Path != oldNv));
             }
-            Require(outcome.Deleted == 1 && outcome.Skipped == 2 && !File.Exists(oldD3d),
-                "GPU cleanup must delete only approved unchanged unlocked shader cache files.");
-            Require(new[] { textFile, nestedFile, lockedD3d, youngD3d, oldNv, tamperedAmd, hardLink, outsideShader }.All(File.Exists),
-                "Locked, fresh, unchecked, tampered, hard-linked, and junction-outside files must remain.");
-            Console.WriteLine("PASS: GPU shader caches enforce 7-day cutoff, DryRun, lock/tamper skipping, and link protection.");
+            Require(outcome.Deleted == 5 && outcome.Skipped == 2 &&
+                new[] { oldD3d, youngD3d, nestedHexD3d, freshNvph, nvGlToc }.All(p => !File.Exists(p)),
+                "GPU cleanup must delete approved unchanged unlocked shader cache files including fresh .nvph and hex-subdir entries.");
+            Require(new[] { textFile, nestedFile, lockedD3d, oldNv, tamperedAmd, hardLink, outsideShader }.All(File.Exists),
+                "Locked, unchecked, tampered, non-hex nested, hard-linked, and junction-outside files must remain.");
+            Console.WriteLine("PASS: GPU shader caches cover .nvph/.dxcache/hex subdirs, DryRun, lock/tamper skipping, and link protection.");
         }
         finally
         {
-            if (Directory.Exists(nvGlJunction)) Directory.Delete(nvGlJunction);
+            if (Directory.Exists(amdGlJunction)) Directory.Delete(amdGlJunction);
         }
+    }
+
+    private static void CoverageUpgradeChecks(string root)
+    {
+        var drive = Path.GetPathRoot(root);
+        var scanner = new DiskScanner();
+
+        // 1. Browser caches: >10 files without truncation + BlockExternal (f_XXXXXX) + Code Cache + GPUCache across profiles.
+        var browserLocal = Path.Combine(root, "CoverageBrowserLocal");
+        var chromeCache = Directory.CreateDirectory(Path.Combine(browserLocal, @"Google\Chrome\User Data\Default\Cache\Cache_Data")).FullName;
+        var chromeJs = Directory.CreateDirectory(Path.Combine(browserLocal, @"Google\Chrome\User Data\Default\Code Cache\js")).FullName;
+        var edgeGpu = Directory.CreateDirectory(Path.Combine(browserLocal, @"Microsoft\Edge\User Data\Profile 2\GPUCache")).FullName;
+        var edgeUnindexed = Directory.CreateDirectory(Path.Combine(browserLocal, @"Microsoft\Edge\User Data\Profile 2\Cache\Cache_Data")).FullName;
+
+        WriteChromiumBlockCache(chromeCache, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        WriteCacheBlock(chromeCache, 0);
+        WriteCacheBlock(chromeCache, 2);
+        WriteCacheBlock(chromeCache, 3);
+        for (int i = 1; i <= 15; i++) WriteExternalCacheEntry(chromeCache, "f_" + i.ToString("x6"));
+        var zeroExternal = WriteExternalCacheEntry(chromeCache, "f_000000");
+        var badExternal = WriteExternalCacheEntry(chromeCache, "f_zzzzzz");
+
+        for (int i = 1; i <= 12; i++) WriteSimpleCacheEntry(chromeJs, i.ToString("x16") + "_0");
+        var decoyJs = Path.Combine(chromeJs, "keep.js");
+        File.WriteAllText(decoyJs, "keep");
+
+        WriteChromiumBlockCache(edgeGpu, 0x1a);
+        WriteExternalCacheEntry(edgeGpu, "f_00001a");
+        var decoyGpu = Path.Combine(edgeGpu, "readme.txt");
+        File.WriteAllText(decoyGpu, "keep");
+
+        // Edge Profile 2 Cache_Data lacks a valid BlockIndex, so f_000001 there must be ignored.
+        var unindexedExternal = WriteExternalCacheEntry(edgeUnindexed, "f_000001");
+
+        var browserEngine = new CleanupEngine(scanner, drive, new CleanupSource[0], false, browserLocal, name => false);
+        var browserPreview = browserEngine.Preview(CancellationToken.None);
+        var pureItem = browserPreview.Items.Single(entry => entry.Id == ChromiumCache.Category);
+        Require(pureItem.Count == 35 && !pureItem.Picked,
+            "Browser preview must return all 35 verified files across Cache_Data/Code Cache/GPUCache without 10-item truncation.");
+        var browserPlan = browserEngine.Prepare(new[] { ChromiumCache.Category }, CancellationToken.None);
+        Require(browserPlan.Files.Count == 35, "Browser plan must include all 35 verified files.");
+        int extPos = browserPlan.Files.ToList().FindIndex(f => f.Path == Path.Combine(chromeCache, "f_000001"));
+        int idxPos = browserPlan.Files.ToList().FindIndex(f => f.Path == Path.Combine(chromeCache, "index"));
+        Require(extPos >= 0 && idxPos > extPos, "BlockExternal f_* entries must be scheduled before BlockIndex index.");
+        var browserOutcome = browserEngine.Execute(browserPlan, CancellationToken.None, null, browserPlan.Files);
+        Require(browserOutcome.Deleted == 35 && browserOutcome.Skipped == 0,
+            "All 35 browser cache files should delete cleanly.");
+        Require(new[] { zeroExternal, badExternal, decoyJs, decoyGpu, unindexedExternal }.All(File.Exists),
+            "Invalid externals, non-cache files, and unindexed f_* files must remain.");
+
+        // 2. Electron caches: >10 files + Code\CachedData\<hash>\chrome\js & wasm.
+        var roaming = Path.Combine(root, "CoverageElectronRoaming");
+        var codeCache = Directory.CreateDirectory(Path.Combine(roaming, @"Code\Cache\Cache_Data")).FullName;
+        var codeCachedJs = Directory.CreateDirectory(Path.Combine(roaming, @"Code\CachedData\04c0d99f4fb0d8afe6ce4f0c58e31e183ac3e4b1\chrome\js")).FullName;
+        var codeCachedWasm = Directory.CreateDirectory(Path.Combine(roaming, @"Code\CachedData\04c0d99f4fb0d8afe6ce4f0c58e31e183ac3e4b1\chrome\wasm")).FullName;
+        var codeUser = Directory.CreateDirectory(Path.Combine(roaming, @"Code\User")).FullName;
+        WriteChromiumBlockCache(codeCache, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+        for (int i = 1; i <= 12; i++) WriteExternalCacheEntry(codeCache, "f_" + i.ToString("x6"));
+        for (int i = 1; i <= 6; i++) WriteSimpleCacheEntry(codeCachedJs, (0x100 + i).ToString("x16") + "_0");
+        for (int i = 1; i <= 2; i++) WriteSimpleCacheEntry(codeCachedWasm, (0x200 + i).ToString("x16") + "_1");
+        var keepCachedTxt = Path.Combine(codeCachedJs, "keep.txt");
+        File.WriteAllText(keepCachedTxt, "keep");
+        var codeSettings = Path.Combine(codeUser, "settings.json");
+        File.WriteAllText(codeSettings, "{}");
+
+        bool codeRunning = true;
+        var electronEngine = new CleanupEngine(scanner, drive, new CleanupSource[0], false,
+            null, name => codeRunning && String.Equals(name, "Code", StringComparison.OrdinalIgnoreCase), roaming);
+        var electronPreview = electronEngine.Preview(CancellationToken.None);
+        var electronItem = electronPreview.Items.Single(entry => entry.Id == ChromiumCache.ElectronCategory);
+        Require(electronItem.Count == 22 && !electronItem.Picked,
+            "Electron preview must include all 22 verified files across Cache_Data f_* and Code\\CachedData.");
+        var electronPlan = electronEngine.Prepare(new[] { ChromiumCache.ElectronCategory }, CancellationToken.None);
+        Require(electronPlan.Files.Count == 22, "Electron plan must include all 22 files.");
+        var electronDry = electronEngine.DryRun(electronPlan, electronPlan.Files, CancellationToken.None);
+        Require(electronDry.Eligible == 0 && electronDry.Skipped == 22, "Running Code must block all 22 files.");
+        codeRunning = false;
+        var electronOutcome = electronEngine.Execute(electronPlan, CancellationToken.None, null, electronPlan.Files);
+        Require(electronOutcome.Deleted == 22 && electronOutcome.Skipped == 0 &&
+            File.Exists(keepCachedTxt) && File.Exists(codeSettings),
+            "Stopped Code must allow deleting all 22 verified Electron cache files while preserving user settings.");
+
+        // 3. DevToolCache (vscode-cpptools\ipch) & UpdaterCache (*-updater default unchecked + RequiresManualReview).
+        var toolsLocal = Path.Combine(root, "CoverageToolsLocal");
+        var outsideTools = Directory.CreateDirectory(Path.Combine(root, "CoverageToolsOutside")).FullName;
+        var ipchDir = Directory.CreateDirectory(Path.Combine(toolsLocal, @"Microsoft\vscode-cpptools\ipch\abc123")).FullName;
+        var ipchFile = Path.Combine(ipchDir, "proj.ipch");
+        var mmapFile = Path.Combine(ipchDir, "mmap_address.bin");
+        var decoyCpp = Path.Combine(ipchDir, "source.cpp");
+        File.WriteAllBytes(ipchFile, new byte[2048]);
+        File.WriteAllBytes(mmapFile, new byte[512]);
+        File.WriteAllText(decoyCpp, "int main(){}");
+        var outsideIpch = Path.Combine(outsideTools, "shared.ipch");
+        File.WriteAllBytes(outsideIpch, new byte[1024]);
+        var linkedIpch = Path.Combine(ipchDir, "linked.ipch");
+        Require(CreateHardLink(linkedIpch, outsideIpch, IntPtr.Zero), "Tools fixture should include a hard link.");
+        var ipchJunction = Path.Combine(toolsLocal, @"Microsoft\vscode-cpptools\ipch\linkdir");
+        MigrationJunction.Create(ipchJunction, outsideTools);
+
+        var updaterPending = Directory.CreateDirectory(Path.Combine(toolsLocal, @"antigravity-updater\pending")).FullName;
+        var updaterRollback = Directory.CreateDirectory(Path.Combine(toolsLocal, @"antigravity-updater\rollback")).FullName;
+        var updaterBackup = Directory.CreateDirectory(Path.Combine(toolsLocal, @"antigravity-updater\backup")).FullName;
+        var updaterStaging = Directory.CreateDirectory(Path.Combine(toolsLocal, @"antigravity-updater\staging")).FullName;
+        var updater1Root = Path.Combine(toolsLocal, "antigravity-updater");
+        var updater2 = Directory.CreateDirectory(Path.Combine(toolsLocal, "@deepseek-aidsh-desktop-updater")).FullName;
+        var normalApp = Directory.CreateDirectory(Path.Combine(toolsLocal, "NormalApp")).FullName;
+        var updExe1 = Path.Combine(updater1Root, "installer.exe");
+        var updPendingExe = Path.Combine(updaterPending, "Antigravity-x64.exe");
+        var updRollbackExe = Path.Combine(updaterRollback, "rollback.exe");
+        var updBackupMsi = Path.Combine(updaterBackup, "prev.msi");
+        var updStagingNupkg = Path.Combine(updaterStaging, "stage.nupkg");
+        var updJson = Path.Combine(updater1Root, "update-info.json");
+        var updNupkg = Path.Combine(updater2, "pkg.nupkg");
+        var updExe2 = Path.Combine(updater2, "installer.exe");
+        var normalExe = Path.Combine(normalApp, "installer.exe");
+        File.WriteAllBytes(updExe1, new byte[4096]);
+        File.WriteAllBytes(updPendingExe, new byte[4096]);
+        File.WriteAllBytes(updRollbackExe, new byte[4096]);
+        File.WriteAllBytes(updBackupMsi, new byte[4096]);
+        File.WriteAllBytes(updStagingNupkg, new byte[4096]);
+        File.WriteAllText(updJson, "{}");
+        File.WriteAllBytes(updNupkg, new byte[2048]);
+        File.WriteAllBytes(updExe2, new byte[2048]);
+        File.WriteAllBytes(normalExe, new byte[4096]);
+        var updaterJunction = Path.Combine(toolsLocal, "linked-updater");
+        MigrationJunction.Create(updaterJunction, outsideTools);
+        try
+        {
+            var toolsEngine = new CleanupEngine(scanner, drive, new CleanupSource[0], false, toolsLocal, name => false);
+            var toolsPreview = toolsEngine.Preview(CancellationToken.None);
+            var devItem = toolsPreview.Items.Single(entry => entry.Id == DevToolCache.Category);
+            var updItem = toolsPreview.Items.Single(entry => entry.Id == UpdaterCache.Category);
+            Require(devItem.Count == 2 && !devItem.Picked && !devItem.RequiresManualReview && devItem.IsRecommendedPureCache,
+                "DevToolCache must count .ipch and mmap_address.bin while excluding .cpp and links.");
+            Require(updItem.Count == 3 && !updItem.Picked && updItem.RequiresManualReview && !updItem.IsRecommendedPureCache && updItem.Category == "需人工核对",
+                "UpdaterCache must stay unchecked, require manual review, and exclude rollback/backup/pending/staging/json/NormalApp/junctions.");
+            var toolsPlan = toolsEngine.Prepare(new[] { DevToolCache.Category, UpdaterCache.Category }, CancellationToken.None);
+            Require(toolsPlan.Files.Count == 5 &&
+                toolsPlan.Files.Count(f => f.RequiresManualReview) == 3 &&
+                toolsPlan.Files.Count(f => !f.RequiresManualReview) == 2,
+                "DevTool + Updater plan should contain all 5 verified files with manual-review flag on updater items.");
+            var toolsOut = toolsEngine.Execute(toolsPlan, CancellationToken.None, null, toolsPlan.Files);
+            Require(toolsOut.Deleted == 5 && !File.Exists(ipchFile) && !File.Exists(mmapFile) &&
+                !File.Exists(updExe1) && !File.Exists(updExe2) && !File.Exists(updNupkg),
+                "DevTool and approved updater files must delete safely.");
+            Require(new[] { decoyCpp, linkedIpch, updJson, updPendingExe, updRollbackExe, updBackupMsi, updStagingNupkg, normalExe, outsideIpch }.All(File.Exists),
+                "Decoys, hardlinks, pending/rollback/backup/staging packages, NormalApp, and outside files must remain intact.");
+        }
+        finally
+        {
+            if (Directory.Exists(ipchJunction)) Directory.Delete(ipchJunction);
+            if (Directory.Exists(updaterJunction)) Directory.Delete(updaterJunction);
+        }
+
+        // 4. %TEMP% threshold switch (7d vs 1d) & safe empty expired subdirectory cleanup.
+        var tempBase = Directory.CreateDirectory(Path.Combine(root, "CoverageTemp")).FullName;
+        var oldDir = Directory.CreateDirectory(Path.Combine(tempBase, "old-dir")).FullName;
+        var midDir = Directory.CreateDirectory(Path.Combine(tempBase, "mid-dir")).FullName;
+        var freshDir = Directory.CreateDirectory(Path.Combine(tempBase, "fresh-dir")).FullName;
+        var staleEmptyDir = Directory.CreateDirectory(Path.Combine(tempBase, "stale-empty-dir")).FullName;
+        var youngEmptyDir = Directory.CreateDirectory(Path.Combine(tempBase, "young-empty-dir")).FullName;
+        var tempOutside = Directory.CreateDirectory(Path.Combine(root, "CoverageTempOutside")).FullName;
+
+        var oldTempFile = OldFile(oldDir, "old.tmp", 512);
+        var midTempFile = Path.Combine(midDir, "two-day.tmp");
+        File.WriteAllBytes(midTempFile, new byte[1024]);
+        File.SetLastWriteTimeUtc(midTempFile, DateTime.UtcNow.AddDays(-2));
+        var freshTempFile = Path.Combine(freshDir, "now.tmp");
+        File.WriteAllBytes(freshTempFile, new byte[256]);
+        var outsideTempFile = OldFile(tempOutside, "outside.tmp", 512);
+        Directory.SetLastWriteTimeUtc(staleEmptyDir, DateTime.UtcNow.AddDays(-10));
+        var tempJunction = Path.Combine(tempBase, "linked-dir");
+        MigrationJunction.Create(tempJunction, tempOutside);
+        try
+        {
+            var tempEngine = new CleanupEngine(scanner, drive,
+                new[] { new CleanupSource("temp", "用户临时文件", tempBase) }, false);
+            var prev7 = tempEngine.Preview(CancellationToken.None, 7);
+            var prev1 = tempEngine.Preview(CancellationToken.None, 1);
+            Require(prev7.TempAgeDays == 7 && prev7.Items.Single(i => i.Id == "temp").Count == 2,
+                "7-day TEMP preview should include 10-day file and 10-day empty dir.");
+            Require(prev1.TempAgeDays == 1 && prev1.Items.Single(i => i.Id == "temp").Count == 3,
+                "1-day TEMP preview should include 10-day file, 2-day file, and 10-day empty dir.");
+            var tempPlan = tempEngine.Prepare(new[] { "temp" }, CancellationToken.None, 1);
+            Require(tempPlan.Files.Count == 3 && tempPlan.Files.Count(f => f.IsDirectory) == 1,
+                "1-day TEMP plan should contain 2 files + 1 explicit expired empty directory.");
+            var tempOutcome = tempEngine.Execute(tempPlan, CancellationToken.None, null, tempPlan.Files);
+            Require(tempOutcome.Deleted == 2 && tempOutcome.DeletedDirectories == 3 &&
+                !File.Exists(oldTempFile) && !File.Exists(midTempFile) &&
+                !Directory.Exists(oldDir) && !Directory.Exists(midDir) && !Directory.Exists(staleEmptyDir) &&
+                Directory.Exists(tempBase) && Directory.Exists(youngEmptyDir) &&
+                File.Exists(freshTempFile) && File.Exists(outsideTempFile),
+                "1-day TEMP execution must delete 2 files and 3 empty expired dirs while keeping fresh, young empty, root, and junction targets.");
+        }
+        finally
+        {
+            if (Directory.Exists(tempJunction)) Directory.Delete(tempJunction);
+        }
+        Console.WriteLine("PASS: browser/Electron non-truncation, Code\\CachedData, vscode-cpptools\\ipch, *-updater manual-review gate, and TEMP 1d/7d + empty-dir cleanup.");
+    }
+
+    private static void ReviewAuditRegressionChecks(string root)
+    {
+        var drive = Path.GetPathRoot(root);
+        var scanner = new DiskScanner();
+
+        // BUG-02 & BUG-03 & BUG-07 & BUG-09: Empty TEMP dir visibility, explicit opt-in, expectedKey check, mtime recheck, cancel accounting.
+        var tempBugRoot = Directory.CreateDirectory(Path.Combine(root, "ReviewTemp")).FullName;
+        var onlyEmpty = Directory.CreateDirectory(Path.Combine(tempBugRoot, "only-empty")).FullName;
+        Directory.SetLastWriteTimeUtc(onlyEmpty, DateTime.UtcNow.AddDays(-10));
+        var onlyEmptyEngine = new CleanupEngine(scanner, drive, new[] { new CleanupSource("temp", "用户临时文件", tempBugRoot) }, false);
+        var onlyEmptyPrev = onlyEmptyEngine.Preview(CancellationToken.None, 7);
+        Require(onlyEmptyPrev.Items.Single(i => i.Id == "temp").Count == 1 && !onlyEmptyPrev.Items.Single(i => i.Id == "temp").IsRecommendedPureCache,
+            "BUG-02: TEMP with only expired empty dirs must still appear in preview and never be marked recommended pure cache.");
+
+        var fileSubDir = Directory.CreateDirectory(Path.Combine(tempBugRoot, "file-sub")).FullName;
+        var tempLockedFile = OldFile(fileSubDir, "locked.tmp", 256);
+        var tempCleanFile = OldFile(fileSubDir, "clean.tmp", 256);
+        var unapprovedEmpty = Directory.CreateDirectory(Path.Combine(tempBugRoot, "unapproved-empty")).FullName;
+        var touchedEmpty = Directory.CreateDirectory(Path.Combine(tempBugRoot, "touched-empty")).FullName;
+        var cancelEmpty1 = Directory.CreateDirectory(Path.Combine(tempBugRoot, "cancel-empty-1")).FullName;
+        var cancelEmpty2 = Directory.CreateDirectory(Path.Combine(tempBugRoot, "cancel-empty-2")).FullName;
+        foreach (var d in new[] { onlyEmpty, unapprovedEmpty, touchedEmpty, cancelEmpty1, cancelEmpty2 })
+            Directory.SetLastWriteTimeUtc(d, DateTime.UtcNow.AddDays(-10));
+
+        // BUG-02: Approving only locked file (and skipping it) or unapproved empty dir must NOT delete unapproved/onlyEmpty.
+        var splitPlan = onlyEmptyEngine.Prepare(new[] { "temp" }, CancellationToken.None, 7);
+        var lockedOnlyApproved = splitPlan.Files.Where(f => f.Path == tempLockedFile).ToArray();
+        using (File.Open(tempLockedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var splitOut = onlyEmptyEngine.Execute(splitPlan, CancellationToken.None, null, lockedOnlyApproved);
+            Require(splitOut.Deleted == 0 && splitOut.Skipped == 1 && splitOut.DeletedDirectories == 0 &&
+                Directory.Exists(onlyEmpty) && Directory.Exists(unapprovedEmpty),
+                "BUG-02: Locked/skipped file approval must not delete any unapproved empty directory.");
+        }
+
+        // BUG-07: Expired empty directory touched after Prepare must be skipped in DryRun and Execute.
+        var mtimePlan = onlyEmptyEngine.Prepare(new[] { "temp" }, CancellationToken.None, 7);
+        Directory.SetLastWriteTimeUtc(touchedEmpty, DateTime.UtcNow);
+        var mtimeDry = onlyEmptyEngine.DryRun(mtimePlan, mtimePlan.Files.Where(f => f.Path == touchedEmpty), CancellationToken.None);
+        Require(mtimeDry.Eligible == 0 && mtimeDry.Skipped == 1 && mtimeDry.Details.Any(d => d.Contains("修改")),
+            "BUG-07: DryRun must reject an empty dir whose mtime became newer after Prepare.");
+        var mtimeExec = onlyEmptyEngine.Execute(mtimePlan, CancellationToken.None, null, mtimePlan.Files.Where(f => f.Path == touchedEmpty));
+        Require(mtimeExec.DeletedDirectories == 0 && mtimeExec.Skipped == 1 && Directory.Exists(touchedEmpty),
+            "BUG-07: Execute must preserve empty dir modified after Prepare.");
+
+        // BUG-03: Null/empty or mismatched expectedKey must refuse deleting empty directory; identity replacement must be skipped.
+        string keyReason;
+        Require(!FileIdentity.DeleteEmptyDirectoryByHandle(onlyEmpty, null, null, null, out keyReason) &&
+            !FileIdentity.DeleteEmptyDirectoryByHandle(onlyEmpty, "", null, null, out keyReason) &&
+            !FileIdentity.DeleteEmptyDirectoryByHandle(onlyEmpty, "WRONG_KEY", null, null, out keyReason) &&
+            Directory.Exists(onlyEmpty),
+            "BUG-03: DeleteEmptyDirectoryByHandle must refuse missing or mismatched expectedKey.");
+        var replacePlan = onlyEmptyEngine.Prepare(new[] { "temp" }, CancellationToken.None, 7);
+        Directory.Delete(onlyEmpty);
+        Directory.CreateDirectory(onlyEmpty);
+        Directory.SetLastWriteTimeUtc(onlyEmpty, DateTime.UtcNow.AddDays(-10));
+        var replaceExec = onlyEmptyEngine.Execute(replacePlan, CancellationToken.None, null, replacePlan.Files.Where(f => f.Path == onlyEmpty));
+        Require(replaceExec.DeletedDirectories == 0 && replaceExec.Skipped == 1 && Directory.Exists(onlyEmpty),
+            "BUG-03: Recreated same-named empty directory with a different CopyObject.Key must not be deleted.");
+
+        // BUG-09: Cancellation right after file deletion before directory loop must mark Cancelled=true and report NotProcessedDirectories.
+        var cancelAuditLog = new CleanupAuditLog(Path.Combine(root, "review-audit.json"));
+        var cancelEngine = new CleanupEngine(scanner, drive, new[] { new CleanupSource("temp", "用户临时文件", tempBugRoot) },
+            false, auditLog: cancelAuditLog);
+        var cancelPlan = cancelEngine.Prepare(new[] { "temp" }, CancellationToken.None, 7);
+        var cancelCts = new CancellationTokenSource();
+        var cancelApproved = cancelPlan.Files.Where(f => f.Path == tempCleanFile || f.Path == cancelEmpty1 || f.Path == cancelEmpty2).ToArray();
+        var cancelOut = cancelEngine.Execute(cancelPlan, cancelCts.Token, (done, total) => cancelCts.Cancel(), cancelApproved);
+        string auditWarn;
+        var cancelEntry = cancelAuditLog.TryRead(out auditWarn).First();
+        Require(cancelOut.Cancelled && cancelOut.Deleted == 1 && cancelOut.NotProcessedDirectories == 3 &&
+            Directory.Exists(cancelEmpty1) && Directory.Exists(cancelEmpty2) && Directory.Exists(fileSubDir) &&
+            cancelEntry.Cancelled && cancelEntry.NotProcessedDirectoryCount == 3,
+            "BUG-09/NEW-06: Cancelling before directory deletion must set Cancelled=true, count exact NotProcessedDirectories (2 explicit + 1 ancestor), and log it.");
+
+        // BUG-05 & BUG-06: Chromium EntryStore external ownership verification & partial cleanup index preservation.
+        var cacheBugLocal = Path.Combine(root, "ReviewCacheLocal");
+        var cacheA = Directory.CreateDirectory(Path.Combine(cacheBugLocal, @"Google\Chrome\User Data\Default\Cache\Cache_Data")).FullName;
+        var cacheB = Directory.CreateDirectory(Path.Combine(cacheBugLocal, @"Microsoft\Edge\User Data\Default\Cache\Cache_Data")).FullName;
+        WriteChromiumBlockCache(cacheA, 1);
+        WriteCacheBlock(cacheA, 0);
+        var ownedExtA = WriteExternalCacheEntry(cacheA, "f_000001");
+        var unownedExtA = WriteExternalCacheEntry(cacheA, "f_000099");
+        WriteChromiumBlockCache(cacheB, 2);
+        var ownedExtB = WriteExternalCacheEntry(cacheB, "f_000002");
+
+        var chromeEngine = new CleanupEngine(scanner, drive, new CleanupSource[0], false, cacheBugLocal, name => false);
+        var cachePrev = chromeEngine.Preview(CancellationToken.None);
+        var cacheItem = cachePrev.Items.Single(i => i.Id == ChromiumCache.Category);
+        Require(cacheItem.Count == 7 && cacheItem.IsRecommendedPureCache,
+            "BUG-05: Owned externals count while unowned f_000099 must be excluded.");
+        var cachePlan = chromeEngine.Prepare(new[] { ChromiumCache.Category }, CancellationToken.None);
+        Require(cachePlan.Files.Count == 7 && !cachePlan.Files.Any(f => f.Path == unownedExtA),
+            "BUG-05: Prepare must exclude unreferenced external cache file f_000099.");
+
+        // BUG-06: Partial selection on cacheA (leave cacheA\data_0 unchecked) + full selection on cacheB -> cacheA\index preserved, cacheB\index deleted.
+        var partialSelected = cachePlan.Files.Where(f => f.Path != Path.Combine(cacheA, "data_0")).ToArray();
+        var partialDry = chromeEngine.DryRun(cachePlan, partialSelected, CancellationToken.None);
+        Require(partialDry.Skipped == 1 && partialDry.Details.Any(d => d.Contains("保留缓存索引")),
+            "BUG-06: DryRun must flag preserving BlockIndex on partial directory selection.");
+        var partialExec = chromeEngine.Execute(cachePlan, CancellationToken.None, null, partialSelected);
+        Require(partialExec.Deleted == 5 && partialExec.Skipped == 1 &&
+            File.Exists(Path.Combine(cacheA, "index")) && File.Exists(Path.Combine(cacheA, "data_0")) && File.Exists(unownedExtA) &&
+            !File.Exists(ownedExtA) && !File.Exists(Path.Combine(cacheB, "index")) && !File.Exists(ownedExtB),
+            "BUG-06: Partial cleanup preserves cacheA index while full cleanup deletes cacheB index independently.");
+
+        // BUG-05: Late block modification invalidates external ownership before execution.
+        var tamperCache = Directory.CreateDirectory(Path.Combine(cacheBugLocal, @"Google\Chrome\User Data\Profile 4\Cache\Cache_Data")).FullName;
+        WriteChromiumBlockCache(tamperCache, 5);
+        var tamperExt = WriteExternalCacheEntry(tamperCache, "f_000005");
+        var tamperPlan = chromeEngine.Prepare(new[] { ChromiumCache.Category }, CancellationToken.None);
+        File.WriteAllBytes(Path.Combine(tamperCache, "data_1"), new byte[128]);
+        var tamperExec = chromeEngine.Execute(tamperPlan, CancellationToken.None, null, tamperPlan.Files);
+        Require(File.Exists(tamperExt) && File.Exists(Path.Combine(tamperCache, "index")),
+            "BUG-05: Corrupted or changed data_1 after Prepare must block external file deletion and preserve index.");
+
+        // BUG-08 & BUG-15: Mid-run protection failure preserves partial count + writes audit log; audit distinguishes DeletedBytes vs FreeSpaceDeltaBytes.
+        var bug08Dir = Directory.CreateDirectory(Path.Combine(root, "Bug08Src")).FullName;
+        var b8File1 = OldFile(bug08Dir, "first.tmp", 512);
+        var b8File2 = OldFile(bug08Dir, "second.tmp", 512);
+        int protCalls = 0;
+        Func<DirectoryProtection> midFailProt = () =>
+        {
+            protCalls++;
+            return protCalls <= 4
+                ? new DirectoryProtection()
+                : DirectoryProtection.Unverifiable("模拟中途保护记录被锁定");
+        };
+        var b8Log = new CleanupAuditLog(Path.Combine(root, "bug08-audit.json"));
+        var b8Engine = new CleanupEngine(scanner, drive, new[] { new CleanupSource("b8", "B8", bug08Dir) },
+            false, protection: midFailProt, auditLog: b8Log);
+        var b8Plan = b8Engine.Prepare(new[] { "b8" }, CancellationToken.None);
+        var b8Out = b8Engine.Execute(b8Plan, CancellationToken.None, null, b8Plan.Files);
+        var b8Entry = b8Log.TryRead(out auditWarn).First();
+        Require(b8Out.Deleted == 1 && b8Out.NotProcessed == 1 && !String.IsNullOrEmpty(b8Out.Failure) &&
+            b8Out.Failure.Contains("模拟中途保护记录被锁定") && !File.Exists(b8File1) && File.Exists(b8File2) &&
+            b8Entry.DeletedCount == 1 && b8Entry.NotProcessedCount == 1 && b8Entry.DeletedBytes == 512,
+            "BUG-08: Mid-run protection failure must stop safely, preserve Deleted/NotProcessed, populate Failure, and write audit entry.");
+
+        var b8DoubleDir = Directory.CreateDirectory(Path.Combine(root, "Bug08DoubleSrc")).FullName;
+        OldFile(b8DoubleDir, "a.tmp", 128);
+        OldFile(b8DoubleDir, "b.tmp", 128);
+        var b8BrokenAuditDir = Directory.CreateDirectory(Path.Combine(root, "Bug08BrokenAuditDir")).FullName;
+        int protCalls2 = 0;
+        var b8DoubleEngine = new CleanupEngine(scanner, drive, new[] { new CleanupSource("b8d", "B8D", b8DoubleDir) },
+            false, protection: () => (++protCalls2 <= 4 ? new DirectoryProtection() : DirectoryProtection.Unverifiable("模拟双重异常保护中止")),
+            auditLog: new CleanupAuditLog(b8BrokenAuditDir));
+        var b8DoublePlan = b8DoubleEngine.Prepare(new[] { "b8d" }, CancellationToken.None);
+        var b8DoubleOut = b8DoubleEngine.Execute(b8DoublePlan, CancellationToken.None, null, b8DoublePlan.Files);
+        Require(b8DoubleOut.Deleted == 1 && b8DoubleOut.NotProcessed == 1 &&
+            !String.IsNullOrEmpty(b8DoubleOut.Failure) && b8DoubleOut.Failure.Contains("模拟双重异常保护中止") &&
+            !String.IsNullOrEmpty(b8DoubleOut.AuditWarning),
+            "BUG-08: Broken audit log must not mask original protection Failure or partial Deleted count.");
+
+        var negAudit = new CleanupAuditEntry
+        {
+            Module = "测试", Target = "C:\\", DeletedCount = 1, DeletedBytes = 2048, FreedBytes = 2048, FreeSpaceDeltaBytes = -512
+        };
+        var nullAudit = new CleanupAuditEntry
+        {
+            Module = "测试", Target = "C:\\", DeletedCount = 1, DeletedBytes = 2048, FreedBytes = 2048, FreeSpaceDeltaBytes = null
+        };
+        Require(negAudit.DeletedSizeText == Units.Size(2048) && negAudit.FreeSpaceDeltaText == "−" + Units.Size(512) &&
+            nullAudit.FreeSpaceDeltaText == "未知",
+            "BUG-15: Audit entry must separate DeletedBytes from FreeSpaceDeltaBytes including negative and unknown deltas.");
+
+        // BUG-10, BUG-12 & BUG-14: Recommended pure cache allowlist, strict GPU path rules, and cloud recall file attributes.
+        var bug10Local = Path.Combine(root, "Bug10Local");
+        var b10Temp = Directory.CreateDirectory(Path.Combine(bug10Local, "Temp")).FullName;
+        var b10Wer = Directory.CreateDirectory(Path.Combine(bug10Local, @"Microsoft\Windows\WER\ReportArchive")).FullName;
+        OldFile(b10Temp, "a.tmp", 64);
+        OldFile(b10Wer, "a.wer", 64);
+        var b10D3dDate = Directory.CreateDirectory(Path.Combine(bug10Local, @"D3DSCache\20261218")).FullName;
+        var b10D3dGood = Directory.CreateDirectory(Path.Combine(bug10Local, @"D3DSCache\1933c870be838b51")).FullName;
+        var b10NvDx = Directory.CreateDirectory(Path.Combine(bug10Local, @"NVIDIA\DXCache")).FullName;
+        var b10NvDate = Directory.CreateDirectory(Path.Combine(b10NvDx, "20261218")).FullName;
+        var b10AmdDx = Directory.CreateDirectory(Path.Combine(bug10Local, @"AMD\DxCache")).FullName;
+        var badCacheFile1 = OldFile(b10D3dDate, "bad.dxcache", 64);
+        var badCacheFile2 = OldFile(Path.Combine(bug10Local, "D3DSCache"), "plain.cache", 64);
+        var badCacheFile3 = OldFile(b10NvDate, "nested.nvph", 64);
+        var badCacheFile4 = OldFile(b10AmdDx, "generic.cache", 64);
+        var goodGpu1 = OldFile(b10D3dGood, "ok.dxcache", 64);
+        var goodGpu2 = OldFile(b10NvDx, "ok.nvph", 64);
+
+        var b10Engine = new CleanupEngine(scanner, drive, DirectoryProtection.StandardSources(bug10Local), false, bug10Local, name => false);
+        var b10Prev = b10Engine.Preview(CancellationToken.None);
+        Require(!b10Prev.Items.Single(i => i.Id == "temp").IsRecommendedPureCache &&
+            !b10Prev.Items.Single(i => i.Id == "archive").IsRecommendedPureCache &&
+            b10Prev.Items.Single(i => i.Id == GpuShaderCache.Category).IsRecommendedPureCache &&
+            b10Prev.Items.Single(i => i.Id == ChromiumCache.Category).IsRecommendedPureCache,
+            "BUG-10: Recommended pure cache flag must exclude Temp and WER error reports.");
+        Require(b10Prev.Items.Single(i => i.Id == GpuShaderCache.Category).Count == 2,
+            "BUG-12: GPU shader cache must reject date folders and .cache files.");
+        var b10GpuPlan = b10Engine.Prepare(new[] { GpuShaderCache.Category }, CancellationToken.None);
+        Require(b10GpuPlan.Files.Select(f => f.Path).OrderBy(p => p).SequenceEqual(new[] { goodGpu1, goodGpu2 }.OrderBy(p => p)) &&
+            File.Exists(badCacheFile1) && File.Exists(badCacheFile2) && File.Exists(badCacheFile3) && File.Exists(badCacheFile4),
+            "BUG-12: GPU Prepare must select only strict vendor shader paths.");
+
+        Require(!CleanupAttributes.Ordinary(0x40000U) && !CleanupAttributes.Ordinary(0x400000U) &&
+            !CleanupAttributes.Ordinary((uint)FileAttributes.Offline),
+            "BUG-14: CleanupAttributes.Ordinary must reject RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS, and Offline.");
+
+        Console.WriteLine("PASS: audit regressions BUG-02,03,05,06,07,08,09,10,11,12,14,15 verified cleanly.");
     }
 
     private static void BuildArtifactCleanerChecks(string root)
@@ -1814,6 +2255,281 @@ internal static class CleanupChecks
         Console.WriteLine("PASS: directory streams at prepare, preview and execution, stale empty trees, protected venv and audit.");
     }
 
+    private static void SecondReviewRegressionChecks(string root)
+    {
+        var drive = Path.GetPathRoot(root);
+        var scanner = new DiskScanner();
+
+        // NEW-01: Corrupted BlockIndex/EntryStore chains must fail-closed (no partial ownership).
+        var n1Base = Directory.CreateDirectory(Path.Combine(root, "New01Chains")).FullName;
+        var n1Valid = Directory.CreateDirectory(Path.Combine(n1Base, @"Google\Chrome\User Data\Default\Cache\Cache_Data")).FullName;
+        var n1Trunc = Directory.CreateDirectory(Path.Combine(n1Base, @"Google\Chrome\User Data\Profile 1\Cache\Cache_Data")).FullName;
+        var n1Type = Directory.CreateDirectory(Path.Combine(n1Base, @"Google\Chrome\User Data\Profile 2\Cache\Cache_Data")).FullName;
+        var n1Oob = Directory.CreateDirectory(Path.Combine(n1Base, @"Google\Chrome\User Data\Profile 3\Cache\Cache_Data")).FullName;
+        var n1Cycle = Directory.CreateDirectory(Path.Combine(n1Base, @"Google\Chrome\User Data\Profile 4\Cache\Cache_Data")).FullName;
+
+        WriteChromiumBlockCache(n1Valid, 1, 2);
+        WriteExternalCacheEntry(n1Valid, "f_000001");
+        WriteExternalCacheEntry(n1Valid, "f_000002");
+
+        // Truncated chain: entry 0 references missing data_2 block
+        WriteChromiumBlockCache(n1Trunc, 1);
+        var truncD1 = File.ReadAllBytes(Path.Combine(n1Trunc, "data_1"));
+        Buffer.BlockCopy(BitConverter.GetBytes(0xA0020000U), 0, truncD1, 8192 + 4, 4);
+        File.WriteAllBytes(Path.Combine(n1Trunc, "data_1"), truncD1);
+        WriteExternalCacheEntry(n1Trunc, "f_000001");
+
+        // Invalid block type: entry 0 next pointer has 0xB0010000U
+        WriteChromiumBlockCache(n1Type, 1);
+        var typeD1 = File.ReadAllBytes(Path.Combine(n1Type, "data_1"));
+        Buffer.BlockCopy(BitConverter.GetBytes(0xB0010000U), 0, typeD1, 8192 + 4, 4);
+        File.WriteAllBytes(Path.Combine(n1Type, "data_1"), typeD1);
+        WriteExternalCacheEntry(n1Type, "f_000001");
+
+        // Out-of-bounds offset: 0xA00100FFU beyond data_1 length
+        WriteChromiumBlockCache(n1Oob, 1);
+        var oobD1 = File.ReadAllBytes(Path.Combine(n1Oob, "data_1"));
+        Buffer.BlockCopy(BitConverter.GetBytes(0xA00100FFU), 0, oobD1, 8192 + 4, 4);
+        File.WriteAllBytes(Path.Combine(n1Oob, "data_1"), oobD1);
+        WriteExternalCacheEntry(n1Oob, "f_000001");
+
+        // Cyclic chain: entry 0 -> entry 1 -> entry 0
+        WriteChromiumBlockCache(n1Cycle, 1, 2);
+        var cycD1 = File.ReadAllBytes(Path.Combine(n1Cycle, "data_1"));
+        Buffer.BlockCopy(BitConverter.GetBytes(0xA0010000U), 0, cycD1, 8192 + 256 + 4, 4);
+        File.WriteAllBytes(Path.Combine(n1Cycle, "data_1"), cycD1);
+        WriteExternalCacheEntry(n1Cycle, "f_000001");
+        WriteExternalCacheEntry(n1Cycle, "f_000002");
+
+        ChromiumCache.BlockCacheOwnership own;
+        Require(ChromiumCache.TryReadBlockOwnership(n1Valid, out own) &&
+            own.ContainsExternal(Path.Combine(n1Valid, "f_000001")) &&
+            own.ContainsExternal(Path.Combine(n1Valid, "f_000002")),
+            "NEW-01: Valid EntryStore chain must resolve ownership.");
+        Require(!ChromiumCache.TryReadBlockOwnership(n1Trunc, out own) &&
+            !ChromiumCache.TryReadBlockOwnership(n1Type, out own) &&
+            !ChromiumCache.TryReadBlockOwnership(n1Oob, out own) &&
+            !ChromiumCache.TryReadBlockOwnership(n1Cycle, out own),
+            "NEW-01: Truncated, invalid-type, OOB, and cyclic EntryStore chains must fail-closed.");
+
+        var n1Engine = new CleanupEngine(scanner, drive, new CleanupSource[0], false, n1Base, name => false);
+        var n1Plan = n1Engine.Prepare(new[] { ChromiumCache.Category }, CancellationToken.None);
+        Require(n1Plan.Files.All(f => f.Source.Path == n1Valid) && n1Plan.Files.Count == 4,
+            "NEW-01: Corrupted chain dirs must be completely rejected without affecting valid dir.");
+        var n1Exec = n1Engine.Execute(n1Plan, CancellationToken.None, null, n1Plan.Files);
+        Require(n1Exec.Deleted == 4 && !File.Exists(Path.Combine(n1Valid, "index")) &&
+            File.Exists(Path.Combine(n1Trunc, "f_000001")) && File.Exists(Path.Combine(n1Cycle, "f_000001")) &&
+            File.Exists(Path.Combine(n1Oob, "index")) && File.Exists(Path.Combine(n1Type, "index")),
+            "NEW-01: Clean dir deletes while all malformed chain dirs remain completely untouched.");
+
+        // NEW-02: Mid-batch ownership mutation must stop remaining externals and index in mutated dir only.
+        var n2Base = Directory.CreateDirectory(Path.Combine(root, "New02MidMutate")).FullName;
+        var n2DirA = Directory.CreateDirectory(Path.Combine(n2Base, @"Google\Chrome\User Data\Default\Cache\Cache_Data")).FullName;
+        var n2DirB = Directory.CreateDirectory(Path.Combine(n2Base, @"Microsoft\Edge\User Data\Default\Cache\Cache_Data")).FullName;
+        WriteChromiumBlockCache(n2DirA, 1, 2);
+        var n2ExtA1 = WriteExternalCacheEntry(n2DirA, "f_000001");
+        var n2ExtA2 = WriteExternalCacheEntry(n2DirA, "f_000002");
+        WriteChromiumBlockCache(n2DirB, 3);
+        var n2ExtB = WriteExternalCacheEntry(n2DirB, "f_000003");
+        var n2Engine = new CleanupEngine(scanner, drive, new CleanupSource[0], false, n2Base, name => false);
+        var n2Plan = n2Engine.Prepare(new[] { ChromiumCache.Category }, CancellationToken.None);
+        bool mutatedA = false;
+        var n2Out = n2Engine.Execute(n2Plan, CancellationToken.None, (done, total) =>
+        {
+            if (!mutatedA && done == 1)
+            {
+                mutatedA = true;
+                File.WriteAllBytes(Path.Combine(n2DirA, "index"), new byte[64]);
+            }
+        }, n2Plan.Files);
+        Require(mutatedA && !File.Exists(n2ExtA1) && File.Exists(n2ExtA2) &&
+            File.Exists(Path.Combine(n2DirA, "data_1")) && File.Exists(Path.Combine(n2DirA, "index")) &&
+            n2Out.Details.Any(d => d.Contains("缓存索引或块文件已变化")) &&
+            !File.Exists(n2ExtB) && !File.Exists(Path.Combine(n2DirB, "data_1")) && !File.Exists(Path.Combine(n2DirB, "index")),
+            "NEW-02: Mid-batch index mutation must preserve remaining dirA files/index and still complete dirB.");
+
+        // NEW-02 recreated block file: after data_1 is deleted in-batch, recreating data_1 at same path must halt data_2 and index.
+        var n2RecBase = Directory.CreateDirectory(Path.Combine(root, "New02RecreatedBlock")).FullName;
+        var n2RecDir = Directory.CreateDirectory(Path.Combine(n2RecBase, @"Google\Chrome\User Data\Default\Cache\Cache_Data")).FullName;
+        var n2CleanDir = Directory.CreateDirectory(Path.Combine(n2RecBase, @"Microsoft\Edge\User Data\Default\Cache\Cache_Data")).FullName;
+        WriteChromiumBlockCache(n2RecDir);
+        var n2RecData2 = WriteCacheBlock(n2RecDir, 2);
+        WriteChromiumBlockCache(n2CleanDir);
+        var n2RecEngine = new CleanupEngine(scanner, drive, new CleanupSource[0], false, n2RecBase, name => false);
+        var n2RecPlan = n2RecEngine.Prepare(new[] { ChromiumCache.Category }, CancellationToken.None);
+        bool recreatedData1 = false;
+        var n2RecOut = n2RecEngine.Execute(n2RecPlan, CancellationToken.None, (done, total) =>
+        {
+            if (!recreatedData1 && done == 1)
+            {
+                recreatedData1 = true;
+                WriteCacheBlock(n2RecDir, 1);
+            }
+        }, n2RecPlan.Files);
+        Require(recreatedData1 && File.Exists(Path.Combine(n2RecDir, "data_1")) &&
+            File.Exists(n2RecData2) && File.Exists(Path.Combine(n2RecDir, "index")) &&
+            n2RecOut.Details.Any(d => d.Contains("缓存索引或块文件已变化")) &&
+            !File.Exists(Path.Combine(n2CleanDir, "data_1")) && !File.Exists(Path.Combine(n2CleanDir, "index")),
+            "NEW-02: Recreated data_1 after in-batch deletion must fail ownership check, keep data_2/index, and still clean independent dir.");
+
+        // NEW-03: Excluded associated file during Prepare must preserve dir index in both DryRun and Execute.
+        var n3Base = Directory.CreateDirectory(Path.Combine(root, "New03Excluded")).FullName;
+        var n3RoDir = Directory.CreateDirectory(Path.Combine(n3Base, @"Google\Chrome\User Data\Default\Cache\Cache_Data")).FullName;
+        var n3BadHdrDir = Directory.CreateDirectory(Path.Combine(n3Base, @"Google\Chrome\User Data\Profile 1\Cache\Cache_Data")).FullName;
+        var n3CleanDir = Directory.CreateDirectory(Path.Combine(n3Base, @"Microsoft\Edge\User Data\Default\Cache\Cache_Data")).FullName;
+        WriteChromiumBlockCache(n3RoDir, 1);
+        WriteExternalCacheEntry(n3RoDir, "f_000001");
+        var n3RoData0 = WriteCacheBlock(n3RoDir, 0);
+        File.SetAttributes(n3RoData0, FileAttributes.ReadOnly);
+        WriteChromiumBlockCache(n3BadHdrDir, 1);
+        WriteExternalCacheEntry(n3BadHdrDir, "f_000001");
+        var n3CorruptData0 = Path.Combine(n3BadHdrDir, "data_0");
+        File.WriteAllBytes(n3CorruptData0, new byte[8192]);
+        WriteChromiumBlockCache(n3CleanDir, 2);
+        WriteExternalCacheEntry(n3CleanDir, "f_000002");
+        try
+        {
+            var n3Engine = new CleanupEngine(scanner, drive, new CleanupSource[0], false, n3Base, name => false);
+            var n3Plan = n3Engine.Prepare(new[] { ChromiumCache.Category }, CancellationToken.None);
+            var n3Dry = n3Engine.DryRun(n3Plan, n3Plan.Files, CancellationToken.None);
+            Require(n3Dry.Skipped == 2 && n3Dry.Details.Count(d => d.Contains("保留缓存索引")) == 2,
+                "NEW-03: DryRun must report preserving BlockIndex when any associated file was excluded in Prepare.");
+            var n3Exec = n3Engine.Execute(n3Plan, CancellationToken.None, null, n3Plan.Files);
+            Require(n3Exec.Skipped == 2 && File.Exists(Path.Combine(n3RoDir, "index")) && File.Exists(n3RoData0) &&
+                File.Exists(Path.Combine(n3BadHdrDir, "index")) && File.Exists(n3CorruptData0) &&
+                !File.Exists(Path.Combine(n3CleanDir, "index")) && !File.Exists(Path.Combine(n3CleanDir, "f_000002")),
+                "NEW-03: Execute must preserve BlockIndex in dirs with Prepare exclusions while deleting clean dir completely.");
+        }
+        finally
+        {
+            if (File.Exists(n3RoData0)) File.SetAttributes(n3RoData0, FileAttributes.Normal);
+        }
+
+        // NEW-04: Reject BlockIndex and BlockData together when ownership fails; SimpleCache stays unaffected.
+        var n4Base = Directory.CreateDirectory(Path.Combine(root, "New04BlockAll")).FullName;
+        var n4MissingD1 = Directory.CreateDirectory(Path.Combine(n4Base, @"Google\Chrome\User Data\Default\Cache\Cache_Data")).FullName;
+        var n4TruncIdx = Directory.CreateDirectory(Path.Combine(n4Base, @"Google\Chrome\User Data\Profile 1\Cache\Cache_Data")).FullName;
+        var n4BadEntrySize = Directory.CreateDirectory(Path.Combine(n4Base, @"Google\Chrome\User Data\Profile 2\Cache\Cache_Data")).FullName;
+        var n4Simple = Directory.CreateDirectory(Path.Combine(n4Base, @"Google\Chrome\User Data\Default\Code Cache\js")).FullName;
+
+        WriteChromiumBlockCache(n4MissingD1);
+        WriteCacheBlock(n4MissingD1, 0);
+        File.Delete(Path.Combine(n4MissingD1, "data_1"));
+
+        WriteChromiumBlockCache(n4TruncIdx);
+        var idxBytes = new byte[384];
+        Buffer.BlockCopy(BitConverter.GetBytes(0xC103CAC3U), 0, idxBytes, 0, 4);
+        Buffer.BlockCopy(BitConverter.GetBytes(0x00030000U), 0, idxBytes, 4, 4);
+        Buffer.BlockCopy(BitConverter.GetBytes(64), 0, idxBytes, 28, 4);
+        File.WriteAllBytes(Path.Combine(n4TruncIdx, "index"), idxBytes);
+
+        WriteChromiumBlockCache(n4BadEntrySize);
+        var badD1 = File.ReadAllBytes(Path.Combine(n4BadEntrySize, "data_1"));
+        Buffer.BlockCopy(BitConverter.GetBytes(512), 0, badD1, 12, 4);
+        File.WriteAllBytes(Path.Combine(n4BadEntrySize, "data_1"), badD1);
+
+        var n4SimpleFile = WriteSimpleCacheEntry(n4Simple, "abcdef0123456789_0");
+
+        var n4Engine = new CleanupEngine(scanner, drive, new CleanupSource[0], false, n4Base, name => false);
+        var n4Prev = n4Engine.Preview(CancellationToken.None);
+        var n4Item = n4Prev.Items.Single(i => i.Id == ChromiumCache.Category);
+        Require(n4Item.Count == 1, "NEW-04: Preview must include only SimpleCache entry and reject all broken block dirs.");
+        var n4Plan = n4Engine.Prepare(new[] { ChromiumCache.Category }, CancellationToken.None);
+        Require(n4Plan.Files.Count == 1 && n4Plan.Files[0].Path == n4SimpleFile,
+            "NEW-04: Prepare must exclude all BlockIndex and BlockData when ownership fails.");
+        var n4Out = n4Engine.Execute(n4Plan, CancellationToken.None, null, n4Plan.Files);
+        Require(n4Out.Deleted == 1 && !File.Exists(n4SimpleFile) &&
+            File.Exists(Path.Combine(n4MissingD1, "index")) && File.Exists(Path.Combine(n4MissingD1, "data_0")) &&
+            File.Exists(Path.Combine(n4TruncIdx, "index")) && File.Exists(Path.Combine(n4TruncIdx, "data_1")) &&
+            File.Exists(Path.Combine(n4BadEntrySize, "index")) && File.Exists(Path.Combine(n4BadEntrySize, "data_1")),
+            "NEW-04: SimpleCache cleans normally while missing-data_1, truncated-index, and bad-entrySize block files remain.");
+
+        // NEW-06: Exact NotProcessedDirectories when ProtectionFailureException throws inside DeleteEmptyDirectoryByHandle BeforeDelete.
+        var n6SingleRoot = Directory.CreateDirectory(Path.Combine(root, "New06Single")).FullName;
+        var n6SingleSub = Directory.CreateDirectory(Path.Combine(n6SingleRoot, "only-anc")).FullName;
+        OldFile(n6SingleSub, "f.tmp", 128);
+        int sCalls = 0;
+        var sAudit = new CleanupAuditLog(Path.Combine(root, "n6-single-audit.json"));
+        var n6SingleEngine = new CleanupEngine(scanner, drive, new[] { new CleanupSource("temp", "用户临时文件", n6SingleRoot) },
+            false, protection: () => { sCalls++; return sCalls == 6 ? DirectoryProtection.Unverifiable("单祖先最后检查锁定") : new DirectoryProtection(); },
+            auditLog: sAudit);
+        var n6SinglePlan = n6SingleEngine.Prepare(new[] { "temp" }, CancellationToken.None, 7);
+        var n6SingleOut = n6SingleEngine.Execute(n6SinglePlan, CancellationToken.None, null, n6SinglePlan.Files);
+        string n6Warn;
+        var sEntry = sAudit.TryRead(out n6Warn).First();
+        Require(!String.IsNullOrEmpty(n6SingleOut.Failure) && !n6SingleOut.Cancelled &&
+            n6SingleOut.Deleted == 1 && n6SingleOut.DeletedDirectories == 0 &&
+            n6SingleOut.NotProcessed == 0 && n6SingleOut.NotProcessedDirectories == 1 &&
+            sEntry.NotProcessedDirectoryCount == 1 && Directory.Exists(n6SingleSub),
+            "NEW-06: Single ancestor failure inside BeforeDelete must count 1 NotProcessedDirectory.");
+
+        var n6MultiRoot = Directory.CreateDirectory(Path.Combine(root, "New06Multi")).FullName;
+        var n6Outer = Directory.CreateDirectory(Path.Combine(n6MultiRoot, "outer")).FullName;
+        var n6Inner = Directory.CreateDirectory(Path.Combine(n6Outer, "inner")).FullName;
+        OldFile(n6Inner, "f.tmp", 128);
+        int mCalls = 0;
+        var mAudit = new CleanupAuditLog(Path.Combine(root, "n6-multi-audit.json"));
+        // Call sequence: 1=Prepare, 2=Execute entry, 3=Execute loop Start, 4=file BeforeDelete, 5=inner ReadVerified, 6=inner BeforeDelete, 7=outer ReadVerified, 8=outer BeforeDelete
+        var n6MultiEngine = new CleanupEngine(scanner, drive, new[] { new CleanupSource("temp", "用户临时文件", n6MultiRoot) },
+            false, protection: () => { mCalls++; return mCalls == 8 ? DirectoryProtection.Unverifiable("多祖先外层BeforeDelete锁定") : new DirectoryProtection(); },
+            auditLog: mAudit);
+        var n6MultiPlan = n6MultiEngine.Prepare(new[] { "temp" }, CancellationToken.None, 7);
+        var n6MultiOut = n6MultiEngine.Execute(n6MultiPlan, CancellationToken.None, null, n6MultiPlan.Files);
+        var mEntry = mAudit.TryRead(out n6Warn).First();
+        Require(!String.IsNullOrEmpty(n6MultiOut.Failure) && !n6MultiOut.Cancelled &&
+            n6MultiOut.DeletedDirectories == 1 && n6MultiOut.NotProcessedDirectories == 1 &&
+            mEntry.NotProcessedDirectoryCount == 1 && !Directory.Exists(n6Inner) && Directory.Exists(n6Outer),
+            "NEW-06: Multi-ancestor failure on outer BeforeDelete after inner deletion must count remaining outer directory accurately.");
+
+        // NEW-07: Safe Int64.MinValue formatting without OverflowException.
+        var deltaNull = new CleanupAuditEntry { FreeSpaceDeltaBytes = null };
+        var deltaZero = new CleanupAuditEntry { FreeSpaceDeltaBytes = 0L };
+        var deltaPos = new CleanupAuditEntry { FreeSpaceDeltaBytes = 512L };
+        var deltaNeg = new CleanupAuditEntry { FreeSpaceDeltaBytes = -512L };
+        var deltaMax = new CleanupAuditEntry { FreeSpaceDeltaBytes = long.MaxValue };
+        var deltaMin = new CleanupAuditEntry { FreeSpaceDeltaBytes = long.MinValue };
+        Require(deltaNull.FreeSpaceDeltaText == "未知" &&
+            deltaZero.FreeSpaceDeltaText == "0 B" &&
+            deltaPos.FreeSpaceDeltaText == "+512 B" &&
+            deltaNeg.FreeSpaceDeltaText == "−512 B" &&
+            deltaMax.FreeSpaceDeltaText.StartsWith("+") &&
+            deltaMin.FreeSpaceDeltaText.StartsWith("−") &&
+            Units.SignedSize(long.MinValue).StartsWith("−"),
+            "NEW-07: FreeSpaceDeltaText must format null/0/+512/-512/MaxValue/MinValue safely without OverflowException.");
+
+        // BUG-15 completion: True v1.3.7 legacy JSON round-trip with v1.3.8+ append.
+        var v137Path = Path.Combine(root, "v137-legacy-audit.json");
+        var v137Json = "{\"SchemaVersion\":1,\"Entries\":[{\"Id\":\"legacy-137\",\"TimestampUtc\":\"2026-12-01T00:00:00.0000000Z\",\"Module\":\"安全清理\",\"Target\":\"C:\\\\\\\\\",\"DeletedDirectoryCount\":1,\"DeletedItemCount\":1,\"DeletedCount\":2,\"SkippedCount\":0,\"NotProcessedCount\":0,\"FreedBytes\":2048,\"Cancelled\":false,\"Details\":[\"legacy ok\"]}]}";
+        File.WriteAllText(v137Path, v137Json);
+        var v137Log = new CleanupAuditLog(v137Path);
+        string v137Warn;
+        var initialLegacy = v137Log.TryRead(out v137Warn);
+        Require(String.IsNullOrEmpty(v137Warn) && initialLegacy.Count == 1 &&
+            initialLegacy[0].DeletedBytes == 0 && initialLegacy[0].FreedBytes == 2048 &&
+            initialLegacy[0].DeletedSizeText == "2.0 KiB" && initialLegacy[0].FreeSpaceDeltaText == "未知",
+            "BUG-15: Reading real v1.3.7 JSON must map legacy FreedBytes cleanly and show 未知 for FreeSpaceDeltaText.");
+        string appendWarn = v137Log.TryAppend(new CleanupAuditEntry
+        {
+            Id = "new-138",
+            TimestampUtc = "2026-12-18T12:00:00.0000000Z",
+            Module = "重复文件",
+            Target = "D:\\Data",
+            DeletedCount = 3,
+            DeletedBytes = 4096,
+            FreedBytes = 4096,
+            FreeSpaceDeltaBytes = long.MinValue
+        });
+        Require(String.IsNullOrEmpty(appendWarn),
+            "BUG-15: Appending a v1.3.8+ audit entry after v1.3.7 legacy file must succeed.");
+        var roundTrip = v137Log.TryRead(out v137Warn);
+        Require(String.IsNullOrEmpty(v137Warn) && roundTrip.Count == 2 &&
+            roundTrip[0].Id == "new-138" && roundTrip[0].DeletedBytes == 4096 && roundTrip[0].FreeSpaceDeltaBytes == long.MinValue &&
+            roundTrip[1].Id == "legacy-137" && roundTrip[1].DeletedSizeText == "2.0 KiB" && roundTrip[1].FreeSpaceDeltaText == "未知",
+            "BUG-15: Re-reading after append must preserve both legacy v1.3.7 entry and new v1.3.8+ entry without overflow.");
+
+        Console.WriteLine("PASS: second-round audit fixes (NEW-01..04, NEW-06..07, and v1.3.7 audit round-trip) verified.");
+    }
+
     private static void WriteGitIndexV2(string indexPath, params string[] trackedRelPaths)
     {
         WriteGitIndexV2WithExtension(indexPath, trackedRelPaths, null, null);
@@ -1868,6 +2584,48 @@ internal static class CleanupChecks
         bw.Write((byte)(value & 0xFF));
     }
 
+    private static void WriteChromiumBlockCache(string directory, params uint[] externalFileNumbers)
+    {
+        int count = externalFileNumbers == null ? 0 : externalFileNumbers.Length;
+        int maxEntries = Math.Max(16, count);
+        uint lastFile = 0;
+        for (int i = 0; i < count; i++)
+            if (externalFileNumbers[i] > lastFile) lastFile = externalFileNumbers[i];
+
+        var data1 = new byte[8192 + maxEntries * 256];
+        Buffer.BlockCopy(BitConverter.GetBytes(0xC104CAC3U), 0, data1, 0, 4);
+        Buffer.BlockCopy(BitConverter.GetBytes(0x00020000U), 0, data1, 4, 4);
+        Buffer.BlockCopy(BitConverter.GetBytes((short)1), 0, data1, 8, 2);
+        Buffer.BlockCopy(BitConverter.GetBytes(256), 0, data1, 12, 4);
+        Buffer.BlockCopy(BitConverter.GetBytes(count), 0, data1, 16, 4);
+        Buffer.BlockCopy(BitConverter.GetBytes(maxEntries), 0, data1, 20, 4);
+        for (int i = 0; i < count; i++)
+        {
+            int off = 8192 + i * 256;
+            if (i + 1 < count)
+                Buffer.BlockCopy(BitConverter.GetBytes(0xA0010000U | (uint)(i + 1)), 0, data1, off + 4, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(0x80000000U | (externalFileNumbers[i] & 0x00FFFFFFU)), 0, data1, off + 0x38, 4);
+        }
+        File.WriteAllBytes(Path.Combine(directory, "data_1"), data1);
+
+        var idx = new byte[368 + 16 * 4];
+        Buffer.BlockCopy(BitConverter.GetBytes(0xC103CAC3U), 0, idx, 0, 4);
+        Buffer.BlockCopy(BitConverter.GetBytes(0x00030000U), 0, idx, 4, 4);
+        Buffer.BlockCopy(BitConverter.GetBytes(count), 0, idx, 8, 4);
+        Buffer.BlockCopy(BitConverter.GetBytes((int)lastFile), 0, idx, 16, 4);
+        Buffer.BlockCopy(BitConverter.GetBytes(16), 0, idx, 28, 4);
+        if (count > 0)
+            Buffer.BlockCopy(BitConverter.GetBytes(0xA0010000U), 0, idx, 368, 4);
+        File.WriteAllBytes(Path.Combine(directory, "index"), idx);
+    }
+
+    private static string WriteExternalCacheEntry(string directory, string name, int length = 4096)
+    {
+        var path = Path.Combine(directory, name);
+        File.WriteAllBytes(path, new byte[length]);
+        return path;
+    }
+
     private static string WriteSimpleCacheEntry(string directory, string name)
     {
         var path = Path.Combine(directory, name);
@@ -1884,6 +2642,9 @@ internal static class CleanupChecks
         Buffer.BlockCopy(BitConverter.GetBytes(0xC104CAC3U), 0, bytes, 0, 4);
         Buffer.BlockCopy(BitConverter.GetBytes(0x00020000U), 0, bytes, 4, 4);
         bytes[8] = number;
+        int entrySize = number == 0 ? 36 : (number == 1 ? 256 : (number == 2 ? 1024 : 4096));
+        Buffer.BlockCopy(BitConverter.GetBytes(entrySize), 0, bytes, 12, 4);
+        Buffer.BlockCopy(BitConverter.GetBytes(16), 0, bytes, 20, 4);
         File.WriteAllBytes(path, bytes);
         return path;
     }

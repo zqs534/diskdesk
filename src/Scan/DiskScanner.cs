@@ -77,18 +77,27 @@ namespace DiskDesk
         public long Count { get; set; }
         public string Rule { get; set; }
         public bool Picked { get; set; }
+        public bool RequiresManualReview { get; set; }
+        public bool IsRecommendedPureCache { get; set; }
         public string Size { get { return Units.Size(Bytes); } }
     }
 
     internal sealed class CleanupPreview
     {
+        private int tempAgeDays = 7;
         public readonly List<CleanupItem> Items = new List<CleanupItem>();
         public readonly List<string> Notes = new List<string>();
+        public int TempAgeDays { get { return tempAgeDays; } set { tempAgeDays = value; } }
     }
 
     internal static class Units
     {
         public static string Size(long bytes)
+        {
+            return bytes < 0 ? "−" + Size(UnsignedMagnitude(bytes)) : Size((ulong)bytes);
+        }
+
+        public static string Size(ulong bytes)
         {
             var units = new[] { "B", "KiB", "MiB", "GiB", "TiB" };
             double amount = bytes;
@@ -99,6 +108,17 @@ namespace DiskDesk
                 unit++;
             }
             return amount.ToString(unit == 0 ? "N0" : "N1") + " " + units[unit];
+        }
+
+        public static ulong UnsignedMagnitude(long delta)
+        {
+            return delta < 0 ? (ulong)(-(delta + 1)) + 1UL : (ulong)delta;
+        }
+
+        public static string SignedSize(long delta)
+        {
+            string sign = delta < 0 ? "−" : delta > 0 ? "+" : "";
+            return sign + Size(UnsignedMagnitude(delta));
         }
     }
 
@@ -175,7 +195,8 @@ namespace DiskDesk
         }
 
         internal CandidateMeasurement MeasureCandidate(string root, string path, DateTime cutoffUtc, CancellationToken token,
-            Action<string> eligible = null, bool topLevelOnly = false, Func<string, bool> constructCandidate = null)
+            Action<string> eligible = null, bool topLevelOnly = false, Func<string, bool> constructCandidate = null,
+            Action<string> skipped = null)
         {
             token.ThrowIfCancellationRequested();
             var scan = new ScanResult();
@@ -193,7 +214,12 @@ namespace DiskDesk
             long cutoff = cutoffUtc.ToFileTimeUtc();
             Action<FindData, string> inspect = (entry, filePath) =>
             {
-                if (entry.IsDirectory || entry.LastWrite > cutoff || !CleanupAttributes.Ordinary(entry.Attributes)) return;
+                if (entry.IsDirectory) return;
+                if (entry.LastWrite > cutoff || !CleanupAttributes.Ordinary(entry.Attributes))
+                {
+                    if (skipped != null) skipped(filePath);
+                    return;
+                }
                 if (constructCandidate != null && !constructCandidate(filePath)) return;
                 measurement.Bytes += entry.Length;
                 measurement.Count++;
@@ -204,6 +230,42 @@ namespace DiskDesk
             if (scan.ErrorCount + scan.LinkCount > 0)
                 measurement.Note = "跳过 " + scan.ErrorCount + " 个无法读取的位置和 " + scan.LinkCount + " 个链接。";
             return measurement;
+        }
+
+        internal List<string> CollectExpiredEmptyDirectories(string root, string path, DateTime cutoffUtc, CancellationToken token, Func<string, bool> allow)
+        {
+            token.ThrowIfCancellationRequested();
+            var emptyDirs = new List<string>();
+            var scan = new ScanResult();
+            if (!IsWithin(root, path) || !Reachable(path, scan, true)) return emptyDirs;
+            var rootDir = Path.GetFullPath(path).TrimEnd('\\');
+            long cutoff = cutoffUtc.ToFileTimeUtc();
+            const uint disallowedDirAttrs = (uint)(FileAttributes.ReadOnly | FileAttributes.System) | LinkOrCloudAttributes;
+            var pending = new Stack<KeyValuePair<string, FindData>>();
+            pending.Push(new KeyValuePair<string, FindData>(rootDir, default(FindData)));
+            while (pending.Count != 0)
+            {
+                token.ThrowIfCancellationRequested();
+                var current = pending.Pop();
+                var folder = current.Key;
+                bool isRoot = String.Equals(folder, rootDir, StringComparison.OrdinalIgnoreCase);
+                if (!isRoot && !DirectorySafe(folder, scan, false)) continue;
+                int beforeIssues = scan.ErrorCount + scan.LinkCount;
+                int childEntries = 0;
+                bool visited = Visit(folder, scan, token, (entry, entryPath) =>
+                {
+                    childEntries++;
+                    if (entry.IsDirectory) pending.Push(new KeyValuePair<string, FindData>(entryPath, entry));
+                });
+                if (!isRoot && visited && childEntries == 0 && scan.ErrorCount + scan.LinkCount == beforeIssues &&
+                    current.Value.LastWrite <= cutoff && (current.Value.Attributes & disallowedDirAttrs) == 0 &&
+                    (allow == null || allow(folder)))
+                {
+                    emptyDirs.Add(folder);
+                }
+            }
+            emptyDirs.Sort((a, b) => b.Length.CompareTo(a.Length));
+            return emptyDirs;
         }
 
         internal List<string> ChildFolders(string root, string parent, CancellationToken token)

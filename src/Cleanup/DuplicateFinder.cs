@@ -530,7 +530,11 @@ namespace DiskDesk
                         DeletedCount = outcome.Deleted,
                         SkippedCount = outcome.Skipped,
                         NotProcessedCount = outcome.NotProcessed,
+                        DeletedBytes = outcome.DeletedBytes,
                         FreedBytes = outcome.DeletedBytes,
+                        FreeSpaceDeltaBytes = (outcome.FreeBefore.HasValue && outcome.FreeAfter.HasValue)
+                            ? (long?)(outcome.FreeAfter.Value - outcome.FreeBefore.Value)
+                            : null,
                         Cancelled = outcome.Cancelled,
                         Details = outcome.Details
                     });

@@ -20,7 +20,10 @@ namespace DiskDesk
         [DataMember] public int DeletedCount { get; set; }
         [DataMember] public int SkippedCount { get; set; }
         [DataMember] public int NotProcessedCount { get; set; }
+        [DataMember] public int NotProcessedDirectoryCount { get; set; }
         [DataMember] public long FreedBytes { get; set; }
+        [DataMember] public long DeletedBytes { get; set; }
+        [DataMember] public long? FreeSpaceDeltaBytes { get; set; }
         [DataMember] public bool Cancelled { get; set; }
         [DataMember] public List<string> Details { get; set; }
 
@@ -41,9 +44,29 @@ namespace DiskDesk
         }
 
         [IgnoreDataMember]
+        public string DeletedSizeText
+        {
+            get
+            {
+                long value = DeletedBytes > 0 ? DeletedBytes : FreedBytes;
+                return Units.Size(Math.Max(0L, value));
+            }
+        }
+
+        [IgnoreDataMember]
+        public string FreeSpaceDeltaText
+        {
+            get
+            {
+                if (!FreeSpaceDeltaBytes.HasValue) return "未知";
+                return Units.SignedSize(FreeSpaceDeltaBytes.Value);
+            }
+        }
+
+        [IgnoreDataMember]
         public string FreedSize
         {
-            get { return Units.Size(Math.Max(0L, FreedBytes)); }
+            get { return DeletedSizeText; }
         }
 
         [IgnoreDataMember]
@@ -51,7 +74,10 @@ namespace DiskDesk
         {
             get
             {
-                if (NotProcessedCount > 0 && !Cancelled) return "已中断";
+                if (NotProcessedCount > 0 || NotProcessedDirectoryCount > 0)
+                {
+                    if (!Cancelled) return "已中断";
+                }
                 if (Cancelled) return "已中途停止";
                 if (SkippedCount > 0) return "部分跳过";
                 return "已完成";
@@ -332,7 +358,10 @@ namespace DiskDesk
                 DeletedCount = Math.Max(0, entry.DeletedCount),
                 SkippedCount = Math.Max(0, entry.SkippedCount),
                 NotProcessedCount = Math.Max(0, entry.NotProcessedCount),
-                FreedBytes = Math.Max(0L, entry.FreedBytes),
+                NotProcessedDirectoryCount = Math.Max(0, entry.NotProcessedDirectoryCount),
+                DeletedBytes = Math.Max(0L, entry.DeletedBytes),
+                FreedBytes = Math.Max(0L, entry.FreedBytes > 0 ? entry.FreedBytes : entry.DeletedBytes),
+                FreeSpaceDeltaBytes = entry.FreeSpaceDeltaBytes,
                 Cancelled = entry.Cancelled,
                 Details = details
             };

@@ -6,10 +6,8 @@ $systemLetter = if ($configuredSystemDrive -match '^[a-z]:[\\/]?$') { $configure
 $systemName = $systemLetter.Substring(0, 1) + ' 盘'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $root = Join-Path $env:TEMP ('DiskDeskLive-' + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $root | Out-Null
-$exe = Join-Path $root 'DiskDesk.exe'
-Copy-Item -LiteralPath $Program -Destination $exe
-$process = Start-Process -FilePath $exe -ArgumentList ('"' + $root + '"') -WindowStyle Hidden -PassThru
+$process = $null
+$createdRoot = $false
 
 function Wait-Until([scriptblock]$Check, [string]$Label, [int]$Seconds = 30) {
     $timeout = [DateTime]::UtcNow.AddSeconds($Seconds)
@@ -75,12 +73,40 @@ function Snapshot-Files {
 
 function Write-TestCacheBlock([string]$Directory, [byte]$Index) {
     $file = Join-Path $Directory "data_$Index"
-    $bytes = [byte[]]::new(8192)
+    $entrySize = switch ($Index) { 0 { 36 } 1 { 256 } 2 { 1024 } default { 4096 } }
+    $maxEntries = 16
+    $bytes = [byte[]]::new(8192 + $maxEntries * $entrySize)
     [Array]::Copy([BitConverter]::GetBytes([uint32]3238316739), $bytes, 4)
     [Array]::Copy([BitConverter]::GetBytes([uint32]131072), 0, $bytes, 4, 4)
     $bytes[8] = $Index
+    [Array]::Copy([BitConverter]::GetBytes([int32]$entrySize), 0, $bytes, 12, 4)
+    [Array]::Copy([BitConverter]::GetBytes([int32]$maxEntries), 0, $bytes, 20, 4)
     [IO.File]::WriteAllBytes($file, $bytes)
     $file
+}
+
+function Write-TestCacheIndex([string]$Directory, [uint32]$ExternalNumber) {
+    $d1 = Join-Path $Directory 'data_1'
+    $d1Bytes = [byte[]]::new(8192 + 16 * 256)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]0xC104CAC3), $d1Bytes, 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]0x00020000), 0, $d1Bytes, 4, 4)
+    [Array]::Copy([BitConverter]::GetBytes([int16]1), 0, $d1Bytes, 8, 2)
+    [Array]::Copy([BitConverter]::GetBytes([int32]256), 0, $d1Bytes, 12, 4)
+    [Array]::Copy([BitConverter]::GetBytes([int32]1), 0, $d1Bytes, 16, 4)
+    [Array]::Copy([BitConverter]::GetBytes([int32]16), 0, $d1Bytes, 20, 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32](0x80000000 -bor ($ExternalNumber -band 0x00FFFFFF))), 0, $d1Bytes, 8192 + 0x38, 4)
+    [IO.File]::WriteAllBytes($d1, $d1Bytes)
+
+    $idx = Join-Path $Directory 'index'
+    $idxBytes = [byte[]]::new(368 + 16 * 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]0xC103CAC3), $idxBytes, 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]0x00030000), 0, $idxBytes, 4, 4)
+    [Array]::Copy([BitConverter]::GetBytes([int32]1), 0, $idxBytes, 8, 4)
+    [Array]::Copy([BitConverter]::GetBytes([int32]$ExternalNumber), 0, $idxBytes, 16, 4)
+    [Array]::Copy([BitConverter]::GetBytes([int32]16), 0, $idxBytes, 28, 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]0xA0010000), 0, $idxBytes, 368, 4)
+    [IO.File]::WriteAllBytes($idx, $idxBytes)
+    $d1
 }
 
 function Open-CleaningOptions {
@@ -144,6 +170,11 @@ function Format-Size([long]$Bytes) {
 }
 
 try {
+    New-Item -ItemType Directory -Path $root | Out-Null
+    $createdRoot = $true
+    $exe = Join-Path $root 'DiskDesk.exe'
+    Copy-Item -LiteralPath $Program -Destination $exe
+    $process = Start-Process -FilePath $exe -ArgumentList ('"' + $root + '"') -WindowStyle Hidden -PassThru
     $handle = Wait-Until { $process.Refresh(); if ($process.MainWindowHandle -ne [IntPtr]::Zero) { $process.MainWindowHandle } } 'window'
     $window = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
     if ($ElevationPreview) {
@@ -361,10 +392,11 @@ try {
         if ($CacheFixture) {
             $dir = Join-Path $root 'FakeLocalAppData/Google/Chrome/User Data/Default/Cache/Cache_Data'
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            $keep = Write-TestCacheIndex $dir 1
             $remove = Write-TestCacheBlock $dir 0
-            $keep = Write-TestCacheBlock $dir 1
-            $replace = Write-TestCacheBlock $dir 2
-            $unknown = Join-Path $dir 'data_3'
+            $replace = Join-Path $dir 'f_000001'
+            [IO.File]::WriteAllBytes($replace, [byte[]]::new(1024))
+            $unknown = Join-Path $dir 'f_000099'
             [IO.File]::WriteAllText($unknown, 'not a valid cache file')
         }
         Open-CleaningOptions
@@ -378,14 +410,15 @@ try {
             if ($button -and $button.Current.IsEnabled) { $button }
         } 'pure cache approval screen'
         if ($CacheFixture) {
-            if (Find-Control 'data_3' ([System.Windows.Automation.ControlType]::CheckBox)) { throw 'Invalid signature appeared in preview.' }
+            if (Find-Control 'f_000099' ([System.Windows.Automation.ControlType]::CheckBox)) { throw 'Unowned external file appeared in preview.' }
             (Get-Checkbox 'data_1').Toggle()
             Move-Item -LiteralPath $replace -Destination (Join-Path $root 'previewed-cache-block.dat')
-            $null = Write-TestCacheBlock $dir 2
+            [IO.File]::WriteAllBytes($replace, [byte[]]::new(2048))
             Invoke-Control '确认清理'
             $null = Wait-Until { Find-Control "${systemName}实际可用空间变化" } 'cache cleanup result'
             if ((Test-Path -LiteralPath $remove) -or -not (Test-Path -LiteralPath $keep) -or
-                -not (Test-Path -LiteralPath $replace) -or -not (Test-Path -LiteralPath $unknown)) {
+                -not (Test-Path -LiteralPath $replace) -or -not (Test-Path -LiteralPath $unknown) -or
+                -not (Test-Path -LiteralPath (Join-Path $dir 'index'))) {
                 throw 'Cache confirmation deleted a file outside the still-checked and unchanged set.'
             }
             Write-Output 'PASS: native cache confirmation deletes only explicitly checked and still-identical Cache_Data fixture files.'
@@ -551,7 +584,43 @@ try {
     $process.Refresh()
     Write-Output ('Working set after the live workflow: {0:N1} MiB.' -f ($process.WorkingSet64 / 1MB))
 } finally {
-    if (-not $process.HasExited) {
-        if (-not $process.CloseMainWindow()) { Stop-Process -Id $process.Id }
+    $cleanupFailures = [System.Collections.Generic.List[string]]::new()
+    $hostStillRunning = $false
+    if ($process -and -not $process.HasExited) {
+        $null = $process.CloseMainWindow()
+        if (-not $process.WaitForExit(5000)) {
+            try { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue } catch {}
+            if (-not $process.WaitForExit(5000)) {
+                $hostStillRunning = $true
+                $cleanupFailures.Add("Failed to stop test host process ($($process.Id)).")
+            }
+        }
+    }
+    if ($createdRoot -and (Test-Path -LiteralPath $root)) {
+        $base = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $env:TEMP).Path)
+        $resolved = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $root).Path)
+        if ((Split-Path -Parent $resolved) -eq $base -and (Split-Path -Leaf $resolved) -match '^DiskDeskLive-[a-f0-9]{32}$') {
+            if ($hostStillRunning) {
+                $residual = @($resolved) + @(Get-ChildItem -LiteralPath $resolved -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+                $cleanupFailures.Add("Residual test directory preserved while host is still running:`n" + ($residual -join "`n"))
+            } else {
+                try {
+                    Get-ChildItem -LiteralPath $resolved -Directory -Recurse -Force -ErrorAction Stop |
+                        Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 } |
+                        Sort-Object { $_.FullName.Length } -Descending |
+                        ForEach-Object { [IO.Directory]::Delete($_.FullName) }
+                    Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction Stop
+                } catch {
+                    $cleanupFailures.Add("LiveChecks cleanup error: $($_.Exception.Message)")
+                }
+                if (Test-Path -LiteralPath $resolved) {
+                    $residual = @($resolved) + @(Get-ChildItem -LiteralPath $resolved -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+                    $cleanupFailures.Add("LiveChecks cleanup failed; residual paths remain:`n" + ($residual -join "`n"))
+                }
+            }
+        }
+    }
+    if ($cleanupFailures.Count -gt 0) {
+        throw ($cleanupFailures -join "`n")
     }
 }

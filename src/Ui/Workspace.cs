@@ -50,6 +50,10 @@ namespace DiskDesk
         private string scanStatus = "";
         private TextBlock scanStatusLabel;
         private string largeFileCategoryFilter = LargeFileClassifier.All;
+        private int tempCleanupDays = 7;
+        private bool refreshingCleanup;
+        private int cleanupRefreshSeq;
+        private CancellationTokenSource cleanupRefreshOp;
         private bool closed;
 
         private readonly UiComponents ui;
@@ -120,6 +124,9 @@ namespace DiskDesk
                 if (healthOperation != null) healthOperation.Cancel();
                 if (duplicateOperation != null) duplicateOperation.Cancel();
                 if (artifactOperation != null) artifactOperation.Cancel();
+                cleanupRefreshSeq++;
+                refreshingCleanup = false;
+                if (cleanupRefreshOp != null) cleanupRefreshOp.Cancel();
             };
             Render();
             window.Loaded += async (sender, args) =>
@@ -221,6 +228,11 @@ namespace DiskDesk
             rehearsal = null;
             rehearsalStatus = null;
             cleanupOutcome = null;
+            var previousRefresh = cleanupRefreshOp;
+            cleanupRefreshOp = null;
+            cleanupRefreshSeq++;
+            refreshingCleanup = false;
+            if (previousRefresh != null) previousRefresh.Cancel();
             var previousDiagnostics = diagnosticsOperation;
             diagnosticsOperation = null;
             if (previousDiagnostics != null) previousDiagnostics.Cancel();
@@ -822,16 +834,55 @@ namespace DiskDesk
                 panel.Children.Add(ui.Text("完成扫描后，将显示所选卷内符合规则的清理候选项。", 14, ui.Muted));
                 return;
             }
-            ui.LabelIn(panel, "勾选需要清理的类别，下一步可逐个核对文件。此处显示的是逻辑大小。", 13, ui.Muted, new Thickness(0, 0, 0, 12));
+            ui.LabelIn(panel, "勾选需要清理的类别，下一步可逐个核对文件。此处显示的是逻辑大小。", 13, ui.Muted, new Thickness(0, 0, 0, 10));
+            var cleanupBar = new WrapPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 12) };
+            var tempLabel = ui.Text("%TEMP% 时间门槛：", 13, ui.Ink, true);
+            tempLabel.VerticalAlignment = VerticalAlignment.Center;
+            tempLabel.Margin = new Thickness(0, 0, 6, 4);
+            cleanupBar.Children.Add(tempLabel);
+            var btn7Days = ui.Button("7 天前（默认）", () => ChangeTempCleanupDays(7), primary: tempCleanupDays == 7, available: !refreshingCleanup && NativeIdle);
+            btn7Days.Padding = new Thickness(10, 5, 10, 5);
+            btn7Days.MinHeight = 30;
+            btn7Days.Margin = new Thickness(0, 0, 6, 4);
+            cleanupBar.Children.Add(btn7Days);
+            var btn1Day = ui.Button("1 天前", () => ChangeTempCleanupDays(1), primary: tempCleanupDays == 1, available: !refreshingCleanup && NativeIdle);
+            btn1Day.Padding = new Thickness(10, 5, 10, 5);
+            btn1Day.MinHeight = 30;
+            btn1Day.Margin = new Thickness(0, 0, 14, 4);
+            cleanupBar.Children.Add(btn1Day);
+            var pickSafeBtn = ui.Button("勾选推荐纯缓存", () =>
+            {
+                foreach (var entry in cleanup.Items)
+                    if (entry.Count > 0 && entry.IsRecommendedPureCache)
+                        entry.Picked = true;
+                Render();
+            }, available: !refreshingCleanup && NativeIdle && cleanup.Items.Any(entry => entry.Count > 0 && entry.IsRecommendedPureCache));
+            pickSafeBtn.Padding = new Thickness(10, 5, 10, 5);
+            pickSafeBtn.MinHeight = 30;
+            pickSafeBtn.Margin = new Thickness(0, 0, 6, 4);
+            cleanupBar.Children.Add(pickSafeBtn);
+            var clearBtn = ui.Button("取消全选", () =>
+            {
+                foreach (var entry in cleanup.Items) entry.Picked = false;
+                Render();
+            }, available: !refreshingCleanup && NativeIdle && cleanup.Items.Any(entry => entry.Picked));
+            clearBtn.Padding = new Thickness(10, 5, 10, 5);
+            clearBtn.MinHeight = 30;
+            clearBtn.Margin = new Thickness(0, 0, 0, 4);
+            cleanupBar.Children.Add(clearBtn);
+            panel.Children.Add(cleanupBar);
+            if (refreshingCleanup)
+                ui.LabelIn(panel, "正在按 " + tempCleanupDays + " 天门槛重新统计可清理项…", 13, ui.BlueInk, new Thickness(0, 0, 0, 8), true);
             foreach (var item in cleanup.Items)
             {
-                var box = new CheckBox { IsChecked = item.Picked, IsEnabled = item.Count > 0, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 11, 0) };
+                var box = new CheckBox { IsChecked = item.Picked, IsEnabled = item.Count > 0 && !refreshingCleanup, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 11, 0) };
                 AutomationProperties.SetName(box, item.Name);
                 var detail = new StackPanel();
                 var titleLine = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
                 if (!String.IsNullOrEmpty(item.Category))
                 {
-                    var pill = ui.Pill(item.Category, item.Id == GpuShaderCache.Category ? "BadgeNeutral" : "BadgeInfo");
+                    var badgeTheme = item.RequiresManualReview ? "BadgeWarning" : (item.Id == GpuShaderCache.Category ? "BadgeNeutral" : "BadgeInfo");
+                    var pill = ui.Pill(item.Category, badgeTheme);
                     pill.Margin = new Thickness(0, 0, 8, 0);
                     pill.VerticalAlignment = VerticalAlignment.Center;
                     titleLine.Children.Add(pill);
@@ -841,6 +892,8 @@ namespace DiskDesk
                 titleLine.Children.Add(itemTitle);
                 detail.Children.Add(titleLine);
                 detail.Children.Add(ui.Text(String.IsNullOrEmpty(item.Path) ? item.Rule : item.Path + "\n" + item.Rule, 12, ui.Muted));
+                if (item.RequiresManualReview)
+                    ui.LabelIn(detail, "默认不勾选 · 请先确认对应软件已完成更新再勾选", 12, ui.Brush("BadgeWarningText"), new Thickness(0, 3, 0, 0), true);
                 panel.Children.Add(ui.DetailRow(box, detail, ui.Text(item.Size + " · " + item.Count.ToString("N0") + " 项", 13, ui.Ink, true)));
                 box.Checked += (sender, args) => { item.Picked = true; UpdatePicked(panel); };
                 box.Unchecked += (sender, args) => { item.Picked = false; UpdatePicked(panel); };
@@ -854,18 +907,74 @@ namespace DiskDesk
             var count = ui.Text("", 13, ui.BlueInk, true);
             count.VerticalAlignment = VerticalAlignment.Center;
             footer.Children.Add(count);
-            panel.Tag = new Tuple<TextBlock, Button>(count, view);
+            panel.Tag = new Tuple<TextBlock, Button, Button>(count, view, clearBtn);
             panel.Children.Add(footer);
             UpdatePicked(panel);
         }
 
+        private async void ChangeTempCleanupDays(int days)
+        {
+            if (tempCleanupDays == days || !NativeIdle || cleanupEngine == null || refreshingCleanup) return;
+            var engine = cleanupEngine;
+            var previousDays = tempCleanupDays;
+            var seq = ++cleanupRefreshSeq;
+            var operation = new CancellationTokenSource();
+            cleanupRefreshOp = operation;
+            tempCleanupDays = days;
+            refreshingCleanup = true;
+            cleanupPlan = null;
+            cleanupChoices = null;
+            rehearsal = null;
+            rehearsalStatus = null;
+            Render();
+            try
+            {
+                var refreshed = await Task.Run(() => engine.Preview(operation.Token, days));
+                operation.Token.ThrowIfCancellationRequested();
+                if (!closed && seq == cleanupRefreshSeq && cleanupEngine == engine)
+                {
+                    cleanup = refreshed;
+                    cleanupBlockError = null;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                if (!closed && seq == cleanupRefreshSeq && cleanupEngine == engine)
+                    tempCleanupDays = previousDays;
+            }
+            catch (IOException error)
+            {
+                if (!closed && seq == cleanupRefreshSeq && cleanupEngine == engine)
+                {
+                    cleanup = null;
+                    cleanupBlockError = error.Message;
+                }
+            }
+            catch (Exception error)
+            {
+                if (!closed && seq == cleanupRefreshSeq && cleanupEngine == engine)
+                {
+                    tempCleanupDays = previousDays;
+                    scanStatus = "刷新可清理项失败：" + error.Message;
+                }
+            }
+            finally
+            {
+                if (cleanupRefreshOp == operation) cleanupRefreshOp = null;
+                operation.Dispose();
+                if (seq == cleanupRefreshSeq) refreshingCleanup = false;
+                if (!closed && seq == cleanupRefreshSeq) Render();
+            }
+        }
+
         private void UpdatePicked(StackPanel panel)
         {
-            var controls = panel.Tag as Tuple<TextBlock, Button>;
+            var controls = panel.Tag as Tuple<TextBlock, Button, Button>;
             if (controls == null) return;
             var picked = cleanup.Items.Where(item => item.Picked && item.Count > 0).ToArray();
             controls.Item1.Text = "已选 " + picked.Length + " 类 · 文件大小合计 " + Units.Size(picked.Sum(item => item.Bytes));
-            controls.Item2.IsEnabled = picked.Length != 0 && NativeIdle;
+            controls.Item2.IsEnabled = picked.Length != 0 && NativeIdle && !refreshingCleanup;
+            controls.Item3.IsEnabled = !refreshingCleanup && NativeIdle && cleanup.Items.Any(item => item.Picked);
         }
 
         private async void StartScan(string path, bool quick, bool drill)
@@ -895,7 +1004,7 @@ namespace DiskDesk
                     string previewError = null;
                     if (!drill)
                     {
-                        try { preview = engine.Preview(token); }
+                        try { preview = engine.Preview(token, tempCleanupDays); }
                         catch (IOException error) { previewError = error.Message; }
                     }
                     token.ThrowIfCancellationRequested();

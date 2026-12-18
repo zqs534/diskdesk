@@ -4,8 +4,10 @@ $testRoot = Join-Path $base ('DiskDeskFixture-' + [Guid]::NewGuid().ToString('N'
 $fixture = Join-Path $testRoot 'tree'
 $target = Join-Path $testRoot 'outside'
 $nested = Join-Path $fixture 'Temp/Nested'
-New-Item -ItemType Directory -Path $nested,$target -Force | Out-Null
+$createdRoot = $false
 try {
+    New-Item -ItemType Directory -Path $nested,$target -Force | Out-Null
+    $createdRoot = $true
     [IO.File]::WriteAllBytes((Join-Path $fixture 'root.bin'), [byte[]]::new(9))
     [IO.File]::WriteAllBytes((Join-Path $nested 'old.bin'), [byte[]]::new(17))
     [IO.File]::WriteAllBytes((Join-Path $fixture 'Temp/young.bin'), [byte[]]::new(5))
@@ -57,10 +59,19 @@ try {
         if ($LASTEXITCODE) { throw "Fixture tests failed (exit $LASTEXITCODE)." }
     }
 } finally {
-    $resolved = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $testRoot).Path)
-    if ((Split-Path -Parent $resolved) -eq $base -and (Split-Path -Leaf $resolved) -match '^DiskDeskFixture-[a-f0-9]{32}$') {
-        $link = Join-Path $fixture 'Link'
-        if (Test-Path -LiteralPath $link) { [IO.Directory]::Delete($link) }
-        Remove-Item -LiteralPath $resolved -Recurse -Force
+    if ($createdRoot -and (Test-Path -LiteralPath $testRoot)) {
+        $resolved = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $testRoot).Path)
+        if ((Split-Path -Parent $resolved) -eq $base -and (Split-Path -Leaf $resolved) -match '^DiskDeskFixture-[a-f0-9]{32}$') {
+            $link = Join-Path $fixture 'Link'
+            if (Test-Path -LiteralPath $link) { [IO.Directory]::Delete($link) }
+            Get-ChildItem -LiteralPath $resolved -Directory -Recurse -Force -ErrorAction Stop |
+                Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 } |
+                Sort-Object { $_.FullName.Length } -Descending |
+                ForEach-Object { [IO.Directory]::Delete($_.FullName) }
+            Remove-Item -LiteralPath $resolved -Recurse -Force
+            if (Test-Path -LiteralPath $resolved) {
+                throw "FixtureChecks cleanup failed: residual directory remains at $resolved"
+            }
+        }
     }
 }

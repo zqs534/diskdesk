@@ -6,6 +6,12 @@ using System.Threading;
 
 namespace DiskDesk
 {
+    internal sealed class ProtectionFailureException : IOException
+    {
+        public ProtectionFailureException(string message) : base(message) { }
+        public ProtectionFailureException(string message, Exception inner) : base(message, inner) { }
+    }
+
     // A snapshot is rebuilt at scan, rehearsal and execution boundaries.
     internal sealed class DirectoryProtection
     {
@@ -31,7 +37,7 @@ namespace DiskDesk
 
         internal void RequireVerified()
         {
-            if (IsUnverifiable) throw new IOException(UnverifiableReason);
+            if (IsUnverifiable) throw new ProtectionFailureException(UnverifiableReason);
         }
 
         internal static DirectoryProtection ReadVerified(Func<DirectoryProtection> protection)
@@ -44,10 +50,10 @@ namespace DiskDesk
             }
             catch (Exception error)
             {
-                throw new IOException("迁移保护记录无法核实（文件被占用或已损坏），已暂停删除操作以防误删软件文件：" + error.Message, error);
+                throw new ProtectionFailureException("迁移保护记录无法核实（文件被占用或已损坏），已暂停删除操作以防误删软件文件：" + error.Message, error);
             }
             if (guarded == null)
-                throw new IOException("迁移保护记录无法核实（保护状态为空），已暂停删除操作以防误删软件文件。");
+                throw new ProtectionFailureException("迁移保护记录无法核实（保护状态为空），已暂停删除操作以防误删软件文件。");
             guarded.RequireVerified();
             return guarded;
         }
@@ -104,7 +110,9 @@ namespace DiskDesk
         internal static string MigrationBlock(string local, params string[] paths)
         {
             if (String.IsNullOrWhiteSpace(local)) return "无法核实缓存目录范围。";
-            var unsafeRoots = StandardSources(local).Concat(GpuShaderCache.Sources(Path.GetPathRoot(local), local))
+            var unsafeRoots = StandardSources(local)
+                .Concat(GpuShaderCache.Sources(Path.GetPathRoot(local), local))
+                .Concat(DevToolCache.Sources(Path.GetPathRoot(local), local))
                 .Select(source => source.Path).ToList();
             unsafeRoots.Add(Path.Combine(local, @"Google\Chrome\User Data"));
             unsafeRoots.Add(Path.Combine(local, @"Microsoft\Edge\User Data"));
@@ -117,10 +125,25 @@ namespace DiskDesk
                     unsafeRoots.AddRange(ChromiumCache.ElectronSources(Path.GetPathRoot(roaming), roaming,
                         CancellationToken.None, includeMissing: true).Select(source => source.Path));
             }
+            var normalizedLocal = Path.GetFullPath(local).TrimEnd('\\');
             foreach (var path in paths)
+            {
                 if (path.IndexOf(@"\.DiskDesk-", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     unsafeRoots.Any(root => PortableCopy.Within(root, path) || PortableCopy.Within(path, root)))
                     return "迁移路径与临时文件、缓存或迁移工作目录重叠：" + path;
+                if (PortableCopy.Within(normalizedLocal, path))
+                {
+                    var normalizedPath = Path.GetFullPath(path).TrimEnd('\\');
+                    if (normalizedPath.Length > normalizedLocal.Length + 1)
+                    {
+                        var rel = normalizedPath.Substring(normalizedLocal.Length + 1);
+                        int slash = rel.IndexOf('\\');
+                        var topSegment = slash >= 0 ? rel.Substring(0, slash) : rel;
+                        if (UpdaterCache.IsUpdaterFolderName(topSegment))
+                            return "迁移路径与临时文件、缓存或迁移工作目录重叠：" + path;
+                    }
+                }
+            }
             return null;
         }
     }
