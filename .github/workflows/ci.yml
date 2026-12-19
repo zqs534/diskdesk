@@ -176,12 +176,49 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
+          EXPECTED_SHA: ${{ github.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
+          function Assert-RemoteTagMatchesCommit {
+            param(
+              [string]$TagName,
+              [string]$ExpectedSha
+            )
+            if ([string]::IsNullOrWhiteSpace($ExpectedSha)) {
+              throw "EXPECTED_SHA is empty; refusing to publish $TagName."
+            }
+            $refMain = "refs/tags/$TagName"
+            $refPeeled = "refs/tags/$TagName^{}"
+            $lsOutput = & git ls-remote --tags origin $refMain $refPeeled 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to query remote tag $TagName (exit $LASTEXITCODE): $($lsOutput -join '; ')"
+            }
+            $directSha = $null
+            $peeledSha = $null
+            foreach ($line in @($lsOutput)) {
+              $text = [string]$line
+              if ($text -match '^([0-9a-fA-F]{40})\s+(.+)$') {
+                $sha = $Matches[1].ToLowerInvariant()
+                $ref = $Matches[2].Trim()
+                if ($ref -ceq $refPeeled) { $peeledSha = $sha }
+                elseif ($ref -ceq $refMain) { $directSha = $sha }
+              }
+            }
+            $resolvedSha = if ($peeledSha) { $peeledSha } else { $directSha }
+            if ([string]::IsNullOrWhiteSpace($resolvedSha)) {
+              throw "Remote tag $TagName does not exist or could not be resolved; aborting publish."
+            }
+            if ($resolvedSha -ine $ExpectedSha) {
+              throw "Remote tag $TagName resolves to $resolvedSha, which does not match expected build commit $ExpectedSha; aborting publish."
+            }
+          }
+
           $releaseDir = Join-Path $PWD 'release-assets'
           $releaseExe = Join-Path $releaseDir "DiskDesk-$env:TAG_NAME.exe"
           $setupExe = Join-Path $releaseDir "DiskDesk-$env:TAG_NAME-Setup.exe"
           $sumsFile = Join-Path $releaseDir 'SHA256SUMS.txt'
+
+          Assert-RemoteTagMatchesCommit -TagName $env:TAG_NAME -ExpectedSha $env:EXPECTED_SHA
 
           $psi = [System.Diagnostics.ProcessStartInfo]::new('gh')
           foreach ($arg in @('release', 'view', $env:TAG_NAME, '--json', 'assets,isDraft,isPrerelease,tagName')) {
@@ -221,9 +258,11 @@ jobs:
             if ($existingNames.Count -gt 0) {
               throw "Refusing to upload to GitHub Release $env:TAG_NAME because asset(s) already exist ($($existingNames -join ', ')). Verify manually or bump version and push a new tag."
             }
+            Assert-RemoteTagMatchesCommit -TagName $env:TAG_NAME -ExpectedSha $env:EXPECTED_SHA
             gh release upload "$env:TAG_NAME" $releaseExe $setupExe $sumsFile
           } elseif ($stderrText -imatch 'release not found') {
-            gh release create "$env:TAG_NAME" $releaseExe $setupExe $sumsFile --title "DiskDesk $env:TAG_NAME" --generate-notes
+            Assert-RemoteTagMatchesCommit -TagName $env:TAG_NAME -ExpectedSha $env:EXPECTED_SHA
+            gh release create "$env:TAG_NAME" $releaseExe $setupExe $sumsFile --verify-tag --title "DiskDesk $env:TAG_NAME" --generate-notes
           } else {
             throw "Unable to verify existing GitHub Release state for $env:TAG_NAME (exit $viewExit): $stderrText"
           }

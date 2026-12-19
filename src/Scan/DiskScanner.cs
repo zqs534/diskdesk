@@ -65,6 +65,7 @@ namespace DiskDesk
         public string Root;
         public string Mode;
         public DateTime CompletedAt;
+        public bool Stale;
     }
 
     internal sealed class CleanupItem

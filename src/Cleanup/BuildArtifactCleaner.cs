@@ -96,8 +96,9 @@ namespace DiskDesk
         public DateTime ProjectLastActiveUtc { get; set; }
         public readonly List<BuildArtifactEntry> Artifacts = new List<BuildArtifactEntry>();
 
-        public long TotalBytes { get { return Artifacts.Sum(item => item.Bytes); } }
-        public int TotalFileCount { get { return Artifacts.Sum(item => item.FileCount); } }
+        public long TotalBytes { get { return Artifacts.Where(item => item.CanDelete).Sum(item => item.Bytes); } }
+        public int TotalFileCount { get { return Artifacts.Where(item => item.CanDelete).Sum(item => item.FileCount); } }
+        public int CleanableItemCount { get { return Artifacts.Count(item => item.CanDelete); } }
         public string TotalSize { get { return Units.Size(TotalBytes); } }
         public int SelectedCount { get { return Artifacts.Count(item => item.Selected); } }
         public string LastActiveText
@@ -122,7 +123,8 @@ namespace DiskDesk
         public readonly List<BuildArtifactEntry> Items = new List<BuildArtifactEntry>();
         public readonly List<BuildArtifactProjectGroup> Projects = new List<BuildArtifactProjectGroup>();
 
-        public long TotalBytes { get { return Items.Sum(item => item.Bytes); } }
+        public long TotalBytes { get { return Items.Where(item => item.CanDelete).Sum(item => item.Bytes); } }
+        public int CleanableItemCount { get { return Items.Count(item => item.CanDelete); } }
 
         public void ApplyKeepRustRelease(bool keepRustRelease)
         {
@@ -169,6 +171,7 @@ namespace DiskDesk
     {
         public BuildArtifactEntry Entry;
         public bool PreserveRustRelease;
+        public CopyObject ProjectDirStamp;
         public readonly List<LockedArtifactFile> Files = new List<LockedArtifactFile>();
         public readonly Dictionary<string, CopyObject> Markers = new Dictionary<string, CopyObject>();
         public readonly Dictionary<string, string> DirectoryKeys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -382,6 +385,8 @@ namespace DiskDesk
         public int DeletedItems;
         public int SkippedItems;
         public int NotProcessed;
+        public int NotProcessedFiles;
+        public int NotProcessedDirectories;
         public int DeletedFiles;
         public int SkippedFiles;
         public int DeletedDirectories;
@@ -456,7 +461,7 @@ namespace DiskDesk
             }
         }
 
-        private sealed class ParentMarkers
+        internal sealed class ParentMarkers
         {
             public string PackageJson;
             public string CargoToml;
@@ -465,9 +470,12 @@ namespace DiskDesk
             public string GradleMarker;
             public string PythonEnvMarker;
             public string PythonSourceFile;
+            public bool HasUnverifiedCargoToml;
+            public bool EnumerationIncomplete;
 
             public bool HasCargoToml { get { return CargoToml != null; } }
             public bool HasPomXml { get { return PomXml != null; } }
+            public bool IsPotentialRustProject { get { return HasCargoToml || HasUnverifiedCargoToml || EnumerationIncomplete; } }
 
             public bool HasAnyProjectMarker
             {
@@ -587,7 +595,7 @@ namespace DiskDesk
                 var parentTopWriteUtc = DateTime.MinValue;
                 bool hasGitEntryHere = false;
 
-                VisitDirectory(folder, result, token, (entry, entryPath) =>
+                bool dirEnumComplete = VisitDirectory(folder, result, token, (entry, entryPath) =>
                 {
                     if (DuplicateFinder.IsHardcodedSensitiveName(entry.Name))
                     {
@@ -611,10 +619,21 @@ namespace DiskDesk
                         return;
                     }
 
-                    if (!IsSafeMarkerFile(entry.Attributes)) return;
+                    if (!IsSafeMarkerFile(entry.Attributes))
+                    {
+                        if (EqualsIgnoreCase(entry.Name, "Cargo.toml"))
+                            markers.HasUnverifiedCargoToml = true;
+                        return;
+                    }
                     if (writeUtc > parentTopWriteUtc) parentTopWriteUtc = writeUtc;
                     markers.Observe(entry.Name);
+                }, (unsafeEntry, unsafePath) =>
+                {
+                    if (!unsafeEntry.IsDirectory && EqualsIgnoreCase(unsafeEntry.Name, "Cargo.toml"))
+                        markers.HasUnverifiedCargoToml = true;
                 });
+                if (!dirEnumComplete)
+                    markers.EnumerationIncomplete = true;
 
                 markerPresenceCache[folder] = markers.HasAnyProjectMarker;
 
@@ -654,7 +673,7 @@ namespace DiskDesk
                         }
 
                         if (progress != null) progress("正在统计产物大小  " + sub.Path);
-                        bool isRustTarget = EqualsIgnoreCase(sub.Name, "target") && markers.HasCargoToml;
+                        bool isRustTarget = EqualsIgnoreCase(sub.Name, "target") && markers.IsPotentialRustProject;
                         long rawBytes;
                         int rawFiles;
                         int dirCount;
@@ -686,9 +705,18 @@ namespace DiskDesk
                             if (sub.WriteUtc > lastActive) lastActive = sub.WriteUtc;
                         }
 
-                        var repoRoot = GitIndexReader.FindEnclosingRepoRoot(folder);
-                        bool hasGitRepo = !String.IsNullOrEmpty(repoRoot);
-                        var gitBlock = CheckGitBlockForRepo(repoRoot, sub.Path, gitIndexCache);
+                        string gitTraversalError;
+                        var repoRoots = GitIndexReader.FindAllEnclosingRepoRoots(folder, out gitTraversalError);
+                        bool hasGitRepo = repoRoots.Count > 0;
+                        var gitBlock = gitTraversalError;
+                        if (gitBlock == null)
+                        {
+                            for (int r = 0; r < repoRoots.Count; r++)
+                            {
+                                gitBlock = CheckGitBlockForRepo(repoRoots[r], sub.Path, gitIndexCache);
+                                if (gitBlock != null) break;
+                            }
+                        }
                         bool requiresManualReview = GenericArtifactNames.Contains(sub.Name);
                         string manualNotice = !requiresManualReview ? null : (hasGitRepo
                             ? "通用构建目录，请预演核对文件清单确认不含未提交手写文件"
@@ -909,10 +937,12 @@ namespace DiskDesk
             var outcome = new BuildArtifactDeleteOutcome { FreeBefore = ReadFreeSpace(plan.Scan.DriveRoot) };
 
             int i = 0;
+            ArtifactItemProgress itemProgress = null;
             try
             {
                 for (; i < plan.LockedItems.Count; i++)
                 {
+                    itemProgress = new ArtifactItemProgress();
                     try
                     {
                         token.ThrowIfCancellationRequested();
@@ -948,12 +978,17 @@ namespace DiskDesk
                             AddDetail(outcome.Details, (block ?? "无法核实 Git 索引") + " · " + item.Path);
                             continue;
                         }
-                        DeleteLockedArtifactItem(locked, guarded, plan.Scan, revision, outcome, token);
+                        DeleteLockedArtifactItem(locked, guarded, plan.Scan, revision, outcome, itemProgress, token);
                     }
                     catch (OperationCanceledException)
                     {
                         outcome.Cancelled = true;
                         outcome.NotProcessed = plan.LockedItems.Count - i;
+                        int remFiles;
+                        int remDirs;
+                        ComputeRemainingUnprocessed(plan.LockedItems, i, itemProgress, out remFiles, out remDirs);
+                        outcome.NotProcessedFiles = remFiles;
+                        outcome.NotProcessedDirectories = remDirs;
                         if (i < plan.LockedItems.Count)
                         {
                             var cancelledItem = plan.LockedItems[i].Entry;
@@ -977,6 +1012,11 @@ namespace DiskDesk
                 if (outcome.Failure != null)
                 {
                     outcome.NotProcessed = plan.LockedItems.Count - i;
+                    int remFiles;
+                    int remDirs;
+                    ComputeRemainingUnprocessed(plan.LockedItems, i, itemProgress, out remFiles, out remDirs);
+                    outcome.NotProcessedFiles = remFiles;
+                    outcome.NotProcessedDirectories = remDirs;
                     outcome.Details.Insert(0, "已停止：" + outcome.Failure);
                     if (i < plan.LockedItems.Count)
                     {
@@ -996,7 +1036,8 @@ namespace DiskDesk
                         DeletedDirectoryCount = outcome.DeletedDirectories + outcome.DeletedItemPaths.Count,
                         DeletedItemCount = outcome.DeletedItems,
                         SkippedCount = outcome.SkippedItems,
-                        NotProcessedCount = outcome.NotProcessed,
+                        NotProcessedCount = outcome.NotProcessedFiles,
+                        NotProcessedDirectoryCount = outcome.NotProcessedDirectories,
                         DeletedBytes = outcome.DeletedBytes,
                         FreedBytes = outcome.DeletedBytes,
                         FreeSpaceDeltaBytes = (outcome.FreeBefore.HasValue && outcome.FreeAfter.HasValue)
@@ -1118,8 +1159,15 @@ namespace DiskDesk
 
         private static string CheckGitBlockForArtifact(string projectDir, string artifactPath, Dictionary<string, GitIndexSnapshot> gitCache)
         {
-            var repoRoot = GitIndexReader.FindEnclosingRepoRoot(projectDir);
-            return CheckGitBlockForRepo(repoRoot, artifactPath, gitCache);
+            string traversalError;
+            var repoRoots = GitIndexReader.FindAllEnclosingRepoRoots(projectDir, out traversalError);
+            if (!String.IsNullOrEmpty(traversalError)) return traversalError;
+            for (int i = 0; i < repoRoots.Count; i++)
+            {
+                var block = CheckGitBlockForRepo(repoRoots[i], artifactPath, gitCache);
+                if (block != null) return block;
+            }
+            return null;
         }
 
         private static string CheckGitBlockForRepo(string repoRoot, string artifactPath, Dictionary<string, GitIndexSnapshot> gitCache)
@@ -1170,20 +1218,32 @@ namespace DiskDesk
             {
                 return "无权访问构建产物目录";
             }
-            if (item.HasGitRepo && GitIndexReader.FindEnclosingRepoRoot(item.ProjectDir) == null)
+            string gitTraversalError;
+            var repoRoots = GitIndexReader.FindAllEnclosingRepoRoots(item.ProjectDir, out gitTraversalError);
+            if (!String.IsNullOrEmpty(gitTraversalError))
+                return gitTraversalError;
+            if (item.HasGitRepo && repoRoots.Count == 0)
                 return "无法再定位原 Git 仓库";
-            if (!VerifyParentMarker(item.ProjectDir, item.Name))
-                return "父目录不再存在对应的项目特征文件";
+            var markerBlock = VerifyParentMarkerUnchanged(item);
+            if (markerBlock != null)
+                return markerBlock;
             if (IsVirtualEnvName(item.Name) && !HasPlainPyvenvCfg(item.Path))
                 return "虚拟环境目录缺少有效的 pyvenv.cfg 标识文件";
-            var gitBlock = CheckGitBlockForArtifact(item.ProjectDir, item.Path, gitCache);
-            if (gitBlock != null)
-                return gitBlock;
+            for (int i = 0; i < repoRoots.Count; i++)
+            {
+                var gitBlock = CheckGitBlockForRepo(repoRoots[i], item.Path, gitCache);
+                if (gitBlock != null)
+                    return gitBlock;
+            }
             return null;
         }
 
+        internal static Func<string, ParentMarkers> TestParentMarkerReader { get; set; }
+
         private static ParentMarkers ReadParentMarkers(string projectDir)
         {
+            if (TestParentMarkerReader != null)
+                return TestParentMarkerReader(projectDir);
             var markers = new ParentMarkers();
             var prefix = projectDir.EndsWith("\\", StringComparison.Ordinal) ? projectDir : projectDir + "\\";
             FindData entry;
@@ -1197,21 +1257,38 @@ namespace DiskDesk
                 {
                     if (entry.Name == "." || entry.Name == ".." || entry.IsDirectory) continue;
                     if (DuplicateFinder.IsHardcodedSensitiveName(entry.Name)) continue;
+                    if (EqualsIgnoreCase(entry.Name, "Cargo.toml") &&
+                        (!IsSafeMarkerFile(entry.Attributes) || entry.IsUnsafeLinkOrCloud))
+                    {
+                        markers.HasUnverifiedCargoToml = true;
+                        continue;
+                    }
                     if (!IsSafeMarkerFile(entry.Attributes)) continue;
                     markers.Observe(entry.Name);
                 } while (FindNextFile(handle, out entry));
+                int lastError = Marshal.GetLastWin32Error();
+                if (lastError != 18) return null;
             }
             finally { FindClose(handle); }
             return markers;
         }
 
-        private static bool VerifyParentMarker(string projectDir, string artifactName)
+        private static string VerifyParentMarkerUnchanged(BuildArtifactEntry item)
         {
-            var markers = ReadParentMarkers(projectDir);
-            if (markers == null) return false;
+            var markers = ReadParentMarkers(item.ProjectDir);
+            if (markers == null) return "无法完整核实父目录项目特征文件，已停止清理";
             string category;
             string marker;
-            return TryMatchArtifact(artifactName, markers, out category, out marker);
+            if (!TryMatchArtifact(item.Name, markers, out category, out marker))
+                return "父目录不再存在对应的项目特征文件";
+            bool currentIsRustTarget = EqualsIgnoreCase(item.Name, "target") && markers.IsPotentialRustProject;
+            if (currentIsRustTarget != item.IsRustCargoTarget ||
+                !String.Equals(category, item.Category, StringComparison.Ordinal) ||
+                !String.Equals(marker, item.MarkerFile, StringComparison.OrdinalIgnoreCase))
+            {
+                return "父目录项目类型或特征文件在扫描后已变化，请重新扫描";
+            }
+            return null;
         }
 
         private static bool HasPlainPyvenvCfg(string venvDir)
@@ -1266,6 +1343,12 @@ namespace DiskDesk
                 {
                     category = "Rust / Maven 构建";
                     markerFile = "Cargo.toml + pom.xml";
+                    return true;
+                }
+                if (markers.HasUnverifiedCargoToml && markers.HasPomXml)
+                {
+                    category = "Rust / Maven 构建";
+                    markerFile = "Cargo.toml(未核实) + pom.xml";
                     return true;
                 }
                 if (markers.HasCargoToml)
@@ -1484,12 +1567,16 @@ namespace DiskDesk
             var locked = new LockedArtifactItem
             {
                 Entry = item,
-                PreserveRustRelease = preserveRustRelease
+                PreserveRustRelease = preserveRustRelease,
+                ProjectDirStamp = CopyObject.ReadPath(item.ProjectDir, true)
             };
             var activeEnv = env ?? DuplicatePathEnvironment.FromSystem();
             var rootPath = item.Path.TrimEnd('\\');
             string[] markerNames = item.MarkerFile == "Cargo.toml + pom.xml"
-                ? new[] { "Cargo.toml", "pom.xml" } : new[] { item.MarkerFile };
+                ? new[] { "Cargo.toml", "pom.xml" }
+                : item.MarkerFile == "Cargo.toml(未核实) + pom.xml"
+                    ? new[] { "pom.xml" }
+                    : new[] { item.MarkerFile };
             foreach (var name in markerNames)
             {
                 string markerPath = Path.Combine(item.ProjectDir, name);
@@ -1641,23 +1728,49 @@ namespace DiskDesk
             return attrs != UInt32.MaxValue || Marshal.GetLastWin32Error() != 2;
         }
 
-        // Read the full index once per item. Reject replacement or mutation during deletion.
+        // Read every enclosing repo index once per item. Reject replacement, new/removed repo, or mutation during deletion.
         private static Func<bool> GitRevision(string project)
         {
-            var repo = GitIndexReader.FindEnclosingRepoRoot(project);
-            if (repo == null) return () => GitIndexReader.FindEnclosingRepoRoot(project) == null;
-            string git, error;
-            if (!GitIndexReader.TryResolveGitDirectory(repo, out git, out error)) return null;
-            string index = Path.Combine(git, "index");
-            if (!File.Exists(index)) return null;
-            var original = CopyObject.ReadPath(index, false);
+            string traversalError;
+            var repos = GitIndexReader.FindAllEnclosingRepoRoots(project, out traversalError);
+            if (!String.IsNullOrEmpty(traversalError)) return null;
+            if (repos.Count == 0)
+            {
+                return () =>
+                {
+                    string curErr;
+                    var currentRepos = GitIndexReader.FindAllEnclosingRepoRoots(project, out curErr);
+                    return String.IsNullOrEmpty(curErr) && currentRepos.Count == 0;
+                };
+            }
+
+            var snapshots = new List<Tuple<string, string, string, CopyObject>>(repos.Count);
+            for (int i = 0; i < repos.Count; i++)
+            {
+                string repo = repos[i];
+                string git, error;
+                if (!GitIndexReader.TryResolveGitDirectory(repo, out git, out error)) return null;
+                string index = Path.Combine(git, "index");
+                if (!File.Exists(index)) return null;
+                snapshots.Add(Tuple.Create(repo, git, index, CopyObject.ReadPath(index, false)));
+            }
+
             return () =>
             {
-                string current, reason;
-                if (!EqualsIgnoreCase(repo, GitIndexReader.FindEnclosingRepoRoot(project)) ||
-                    !GitIndexReader.TryResolveGitDirectory(repo, out current, out reason) ||
-                    !EqualsIgnoreCase(git, current)) return false;
-                return File.Exists(index) && original.SameRevision(CopyObject.ReadPath(index, false));
+                string curErr;
+                var currentRepos = GitIndexReader.FindAllEnclosingRepoRoots(project, out curErr);
+                if (!String.IsNullOrEmpty(curErr) || currentRepos.Count != snapshots.Count) return false;
+                for (int i = 0; i < snapshots.Count; i++)
+                {
+                    var expected = snapshots[i];
+                    if (!EqualsIgnoreCase(expected.Item1, currentRepos[i])) return false;
+                    string currentGit, reason;
+                    if (!GitIndexReader.TryResolveGitDirectory(expected.Item1, out currentGit, out reason) ||
+                        !EqualsIgnoreCase(expected.Item2, currentGit)) return false;
+                    if (!File.Exists(expected.Item3) ||
+                        !expected.Item4.SameRevision(CopyObject.ReadPath(expected.Item3, false))) return false;
+                }
+                return true;
             };
         }
 
@@ -1684,6 +1797,11 @@ namespace DiskDesk
             foreach (var marker in item.Markers)
                 if (!marker.Value.SameRevision(CopyObject.ReadPath(marker.Key, false)))
                     return "项目标识在预演后已变化";
+            if (!item.ProjectDirStamp.SameRevision(CopyObject.ReadPath(entry.ProjectDir, true)))
+            {
+                var changedMarker = VerifyParentMarkerUnchanged(entry);
+                if (changedMarker != null) return changedMarker;
+            }
             if (!directory && IsVirtualEnvName(entry.Name) && !HasPlainPyvenvCfg(entry.Path))
                 return "虚拟环境标识已变化";
             return DirectoryProtection.BeforeDelete(scan.Protection, path);
@@ -1721,8 +1839,63 @@ namespace DiskDesk
             return "虚拟环境仍有内容或无法核实，保留 pyvenv.cfg";
         }
 
+        private sealed class ArtifactItemProgress
+        {
+            public int FileIndex;
+            public bool MarkerDeferred;
+            public bool MarkerHandled;
+            public int DirIndex;
+        }
+
+        private static HashSet<string> BuildEffectivePreservedAncestors(LockedArtifactItem locked)
+        {
+            var preserved = new HashSet<string>(locked.PreservedAncestors, StringComparer.OrdinalIgnoreCase);
+            var rootPath = locked.Entry.Path.TrimEnd('\\');
+            for (int i = 0; i < locked.Files.Count; i++)
+            {
+                var f = locked.Files[i];
+                if (f.Excluded)
+                    AddPreservedAncestors(preserved, rootPath, Path.GetDirectoryName(f.Path));
+            }
+            return preserved;
+        }
+
+        private static void ComputeRemainingUnprocessed(IReadOnlyList<LockedArtifactItem> items, int currentIndex,
+            ArtifactItemProgress currentProgress, out int remainingFiles, out int remainingDirs)
+        {
+            remainingFiles = 0;
+            remainingDirs = 0;
+            if (items == null) return;
+            for (int idx = currentIndex; idx < items.Count; idx++)
+            {
+                var locked = items[idx];
+                if (!locked.Actionable) continue;
+                var rootPath = locked.Entry.Path.TrimEnd('\\');
+                var preserved = BuildEffectivePreservedAncestors(locked);
+                int startFile = (idx == currentIndex && currentProgress != null) ? currentProgress.FileIndex : 0;
+                int startDir = (idx == currentIndex && currentProgress != null) ? currentProgress.DirIndex : 0;
+                for (int f = startFile; f < locked.Files.Count; f++)
+                {
+                    var lockedFile = locked.Files[f];
+                    if (!lockedFile.Excluded && lockedFile.Active)
+                        remainingFiles++;
+                }
+                if (idx == currentIndex && currentProgress != null && currentProgress.MarkerDeferred &&
+                    !currentProgress.MarkerHandled && !preserved.Contains(rootPath))
+                {
+                    remainingFiles++;
+                }
+                for (int d = startDir; d < locked.DirectoriesBottomUp.Count; d++)
+                {
+                    if (!preserved.Contains(locked.DirectoriesBottomUp[d]))
+                        remainingDirs++;
+                }
+            }
+        }
+
         private static void DeleteLockedArtifactItem(LockedArtifactItem locked, DirectoryProtection guarded,
-            BuildArtifactScanResult scan, Func<bool> revision, BuildArtifactDeleteOutcome outcome, CancellationToken token)
+            BuildArtifactScanResult scan, Func<bool> revision, BuildArtifactDeleteOutcome outcome,
+            ArtifactItemProgress itemProgress, CancellationToken token)
         {
             var env = scan.Env;
             var rootPath = locked.Entry.Path.TrimEnd('\\');
@@ -1730,7 +1903,7 @@ namespace DiskDesk
             bool hadSkipped = locked.SkippedAtPrepare > 0;
             int excludedFiles = 0;
             LockedArtifactFile marker = null;
-            var effectivePreservedAncestors = new HashSet<string>(locked.PreservedAncestors, StringComparer.OrdinalIgnoreCase);
+            var effectivePreservedAncestors = BuildEffectivePreservedAncestors(locked);
             outcome.SkippedFiles += locked.SkippedAtPrepare;
             for (int i = 0; i < locked.PrepareNotes.Count; i++)
                 AddDetail(outcome.Details, locked.PrepareNotes[i]);
@@ -1743,8 +1916,8 @@ namespace DiskDesk
                 if (lockedFile.Excluded)
                 {
                     excludedFiles++;
-                    AddPreservedAncestors(effectivePreservedAncestors, rootPath, Path.GetDirectoryName(lockedFile.Path));
                     AddDetail(outcome.Details, "已按用户排除保留文件 · " + lockedFile.Path);
+                    itemProgress.FileIndex = i + 1;
                     continue;
                 }
                 if (!lockedFile.Active)
@@ -1752,11 +1925,14 @@ namespace DiskDesk
                     hadSkipped = true;
                     outcome.SkippedFiles++;
                     AddDetail(outcome.Details, "预演未通过或标识受保护，已保留 · " + lockedFile.Path);
+                    itemProgress.FileIndex = i + 1;
                     continue;
                 }
                 if (lockedFile.MarkerOwner != null)
                 {
                     marker = lockedFile;
+                    itemProgress.MarkerDeferred = true;
+                    itemProgress.FileIndex = i + 1;
                     continue;
                 }
                 long deletedBytes;
@@ -1773,6 +1949,7 @@ namespace DiskDesk
                     outcome.SkippedFiles++;
                     AddDetail(outcome.Details, reason + " · " + lockedFile.Path);
                 }
+                itemProgress.FileIndex = i + 1;
             }
 
             bool rootDeleted = false;
@@ -1782,7 +1959,10 @@ namespace DiskDesk
                 token.ThrowIfCancellationRequested();
                 var dirPath = locked.DirectoriesBottomUp[i];
                 if (effectivePreservedAncestors.Contains(dirPath))
+                {
+                    itemProgress.DirIndex = i + 1;
                     continue;
+                }
 
                 if (marker != null && EqualsIgnoreCase(dirPath, rootPath))
                 {
@@ -1791,11 +1971,13 @@ namespace DiskDesk
                         ? "虚拟环境清理不完整，保留标识"
                         : FileIdentity.DeleteArtifactVerified(marker.Path, marker.Identity, out bytes,
                             () => CheckFinal(locked, scan, revision, marker.Path, token) ?? VerifyLastMarker(rootPath, marker.Path));
+                    itemProgress.MarkerHandled = true;
                     if (problem != null)
                     {
                         hadSkipped = true;
                         outcome.SkippedFiles++;
                         AddDetail(outcome.Details, problem + " · " + marker.Path);
+                        itemProgress.DirIndex = i + 1;
                         continue;
                     }
                     outcome.DeletedFiles++;
@@ -1814,6 +1996,7 @@ namespace DiskDesk
                     hadUnremovedNonRelease = true;
                     AddDetail(outcome.Details, (dirReason ?? "保留目录") + " · " + dirPath);
                 }
+                itemProgress.DirIndex = i + 1;
             }
 
             if (rootDeleted)
@@ -2048,7 +2231,8 @@ namespace DiskDesk
             return (attrs & DirectoryAttribute) != 0;
         }
 
-        private static void VisitDirectory(string folder, BuildArtifactScanResult result, CancellationToken token, Action<FindData, string> yieldEntry)
+        private static bool VisitDirectory(string folder, BuildArtifactScanResult result, CancellationToken token,
+            Action<FindData, string> yieldEntry, Action<FindData, string> onUnsafeEntry = null)
         {
             var prefix = folder.EndsWith("\\", StringComparison.Ordinal) ? folder : folder + "\\";
             FindData entry;
@@ -2062,7 +2246,7 @@ namespace DiskDesk
             if (handle == InvalidHandle)
             {
                 result.SkippedErrors++;
-                return;
+                return false;
             }
             try
             {
@@ -2070,11 +2254,20 @@ namespace DiskDesk
                 {
                     token.ThrowIfCancellationRequested();
                     if (entry.Name == "." || entry.Name == "..") continue;
-                    if (entry.IsUnsafeLinkOrCloud) result.SkippedLinksOrCloud++;
+                    if (entry.IsUnsafeLinkOrCloud)
+                    {
+                        result.SkippedLinksOrCloud++;
+                        if (onUnsafeEntry != null) onUnsafeEntry(entry, prefix + entry.Name);
+                    }
                     else yieldEntry(entry, prefix + entry.Name);
                 } while (FindNextFile(handle, out entry));
                 last = Marshal.GetLastWin32Error();
-                if (last != 18) result.SkippedErrors++;
+                if (last != 18)
+                {
+                    result.SkippedErrors++;
+                    return false;
+                }
+                return true;
             }
             finally { FindClose(handle); }
         }

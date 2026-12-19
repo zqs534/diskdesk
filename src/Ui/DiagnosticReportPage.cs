@@ -125,9 +125,10 @@ namespace DiskDesk
                     data.SnapshotDiff = SnapshotStore.CompareDetailed(beforeSnap, afterSnap);
                 }
             }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-            catch (System.Runtime.Serialization.SerializationException) { }
+            catch (InvalidDataException) { data.SnapshotLoadWarning = "最近的环境快照包含无效或损坏数据，已跳过快照对比（其余报告章节正常导出）。"; }
+            catch (IOException) { data.SnapshotLoadWarning = "读取环境快照失败，已跳过快照对比（其余报告章节正常导出）。"; }
+            catch (UnauthorizedAccessException) { data.SnapshotLoadWarning = "无权读取环境快照，已跳过快照对比（其余报告章节正常导出）。"; }
+            catch (System.Runtime.Serialization.SerializationException) { data.SnapshotLoadWarning = "环境快照反序列化失败，已跳过快照对比（其余报告章节正常导出）。"; }
             return data;
         }
 

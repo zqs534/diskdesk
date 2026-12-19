@@ -209,18 +209,31 @@ namespace DiskDesk
 
             Action refreshSelectionSummary = () =>
             {
-                if (duplicateDryRun != null && !duplicateDryRun.MatchesSelection(scan))
+                bool hasValidDryRun = duplicateDryRun != null && duplicateDryRun.MatchesSelection(scan);
+                if (!hasValidDryRun && duplicateDryRun != null)
                     InvalidateDuplicatePreview(preview);
                 int selectedCount = scan.SelectedCount;
                 int selectedGroups = scan.Groups.Count(g => g.SelectedCount > 0);
                 long selectedBytes = scan.SelectedBytes;
                 bool hasEmptyKeepGroup = scan.Groups.Any(g => g.Entries.Count > 0 && g.KeptCount == 0);
-                selectedSummary.Text = "当前已勾选 " + selectedGroups + " 组共 " + selectedCount + " 个待删副本 · 预计释放 " + Units.Size(selectedBytes) +
-                    "（硬性校验：每组至少保留 1 份未勾选副本）";
+                bool canExecute = hasValidDryRun && duplicateDryRun != null &&
+                    duplicateDryRun.ExecutionPlan != null && duplicateDryRun.Eligible > 0;
+                if (hasValidDryRun && duplicateDryRun != null)
+                {
+                    selectedSummary.Text = "当前已勾选 " + selectedGroups + " 组共 " + selectedCount +
+                        " 个副本 · 预演锁定待删 " + duplicateDryRun.Eligible + " 个（预计释放 " +
+                        Units.Size(duplicateDryRun.EligibleBytes) +
+                        (duplicateDryRun.Skipped > 0 ? "，跳过 " + duplicateDryRun.Skipped + " 个" : "") + "）";
+                }
+                else
+                {
+                    selectedSummary.Text = "当前已勾选 " + selectedGroups + " 组共 " + selectedCount + " 个待删副本 · 预计释放 " + Units.Size(selectedBytes) +
+                        "（请先点击「仅预演」锁定通过校验的文件集合）";
+                }
                 guardWarning.Visibility = hasEmptyKeepGroup ? Visibility.Visible : Visibility.Collapsed;
                 bool ready = NativeIdle && selectedCount > 0 && !hasEmptyKeepGroup;
                 dryRunBtn.IsEnabled = ready;
-                deleteBtn.IsEnabled = ready;
+                deleteBtn.IsEnabled = ready && canExecute;
             };
 
             for (int i = 0; i < shownCount; i++)
@@ -428,6 +441,7 @@ namespace DiskDesk
         private async void RunDuplicateDryRun()
         {
             if (!NativeIdle || duplicateScan == null) return;
+            duplicateDryRun = null;
             DuplicatePlan plan;
             try
             {
@@ -444,7 +458,6 @@ namespace DiskDesk
 
             var operation = new CancellationTokenSource();
             duplicateOperation = operation;
-            duplicateDryRun = null;
             duplicateStatusDanger = false;
             duplicateStatus = "正在逐文件句柄校验与 SHA-256 只读演练…";
             Render();
@@ -483,23 +496,23 @@ namespace DiskDesk
         private async void ExecuteDuplicateCleanup()
         {
             if (!NativeIdle || duplicateScan == null) return;
-            DuplicatePlan plan;
-            try
+            var dryRun = duplicateDryRun;
+            bool validDryRun = dryRun != null && dryRun.MatchesSelection(duplicateScan) &&
+                dryRun.ExecutionPlan != null && dryRun.Eligible > 0;
+            if (!validDryRun)
             {
-                var selected = duplicateScan.Groups.SelectMany(g => g.Entries.Where(e => e.Selected)).ToList();
-                plan = DuplicateFinder.Prepare(duplicateScan, selected);
-            }
-            catch (Exception error)
-            {
+                duplicateDryRun = null;
                 duplicateStatusDanger = true;
-                duplicateStatus = "去重前置拦截：" + error.Message;
+                duplicateStatus = "请先点击「仅预演 (DryRun)」锁定通过校验的文件集合后再执行删除。";
                 Render();
                 return;
             }
 
-            int affectedGroups = duplicateScan.Groups.Count(g => g.SelectedCount > 0);
+            var plan = dryRun.ExecutionPlan;
+            int affectedGroups = plan.Files.Select(f => f.GroupHash).Distinct(StringComparer.Ordinal).Count();
             var summary = "扫描目录：" + duplicateScan.Root +
-                "\n即将删除：" + affectedGroups + " 组共 " + plan.Files.Count + " 个勾选副本" +
+                "\n即将删除：" + affectedGroups + " 组共 " + plan.Files.Count + " 个预演通过的副本" +
+                (dryRun.Skipped > 0 ? "（预演跳过的 " + dryRun.Skipped + " 个文件已排除）" : "") +
                 "\n预计释放：" + Units.Size(plan.Bytes) +
                 "\n\n每组须先锁定并核验至少一份未勾选副本，否则跳过整组。删除前会复核所选文件的身份和 SHA-256，内容或路径变化将自动跳过。";
             if (!ui.ConfirmCommand("确认永久删除所选重复副本", "文件将直接从磁盘移除（不经过回收站），请确认每组保留的文件符合预期。", summary, "确认安全删除"))
@@ -532,6 +545,8 @@ namespace DiskDesk
                 var outcome = await Task.Run(() => DuplicateFinder.Execute(plan, operation.Token, ((IProgress<string>)progress).Report, auditLog));
                 if (duplicateOperation != operation) return;
                 duplicateOutcome = outcome;
+                if (outcome != null && outcome.Deleted > 0)
+                    InvalidateDriveScanCache(plan.Scan.DriveRoot);
                 RemoveDeletedEntriesFromScan(plan, outcome);
                 duplicateStatusDanger = outcome.Failure != null;
                 duplicateStatus = outcome.Failure != null ? "去重已中断，已删除 " + outcome.Deleted + " 个文件。" + outcome.Failure : outcome.Cancelled

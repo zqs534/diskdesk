@@ -21,6 +21,7 @@ namespace DiskDesk
         public Snapshot SnapshotBefore { get; set; }
         public Snapshot SnapshotAfter { get; set; }
         public SnapshotDiff SnapshotDiff { get; set; }
+        public string SnapshotLoadWarning { get; set; }
 
         public DiagnosticReportData()
         {
@@ -80,11 +81,23 @@ namespace DiskDesk
                 }
             }
 
+            var expandedProfiles = new List<string>();
+            for (int i = 0; i < profiles.Count; i++)
+            {
+                AddDistinct(expandedProfiles, profiles[i]);
+                var shortProfile = TryGetShortPath(profiles[i]);
+                if (!String.IsNullOrWhiteSpace(shortProfile))
+                {
+                    AddDistinct(expandedProfiles, shortProfile);
+                    AddDistinct(names, LastPathSegment(shortProfile));
+                }
+            }
+
             string result = text;
             // A profile leaf can include spaces. Match the whole segment before considering known aliases.
             const string usersSegment = @"([A-Za-z]:[\\/]Users[\\/])(?!(?:<USER>|Public|Default|Default User|All Users)(?:[\\/]|$))(?:(?![A-Za-z]:[\\/])[^\\/\r\n""<>|:])+";
             result = Regex.Replace(result, usersSegment, "$1<USER>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-            foreach (var profile in profiles)
+            foreach (var profile in expandedProfiles)
             {
                 if (String.IsNullOrWhiteSpace(profile)) continue;
                 var trimmedProfile = profile.Trim().TrimEnd('\\', '/');
@@ -94,13 +107,15 @@ namespace DiskDesk
                 var parent = trimmedProfile.Substring(0, sep);
                 var leaf = trimmedProfile.Substring(sep + 1);
                 if (String.IsNullOrWhiteSpace(parent) || String.IsNullOrWhiteSpace(leaf)) continue;
-                var profilePattern = "(" + EscapePathSeparators(parent) + @"[\\/])" + Regex.Escape(leaf) + @"(?=[\\/]|$|\s|""|'|\)|\]|\||,|;)";
+                var parentPattern = BuildParentPatternWithShortAliases(parent);
+                var leafPattern = BuildShortAliasAlternation(leaf);
+                var profilePattern = "(" + parentPattern + @"[\\/])" + leafPattern + @"(?=[\\/]|$|\s|""|'|\)|\]|\||,|;)";
                 result = Regex.Replace(result, profilePattern, "$1<USER>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
             }
             foreach (var name in names)
             {
                 if (String.IsNullOrWhiteSpace(name)) continue;
-                var pattern = @"((?:[A-Za-z]:)?[\\/]Users[\\/])" + Regex.Escape(name) + @"(?=[\\/]|$|\s|""|'|\)|\]|\||,|;)";
+                var pattern = @"((?:[A-Za-z]:)?[\\/]Users[\\/])" + BuildShortAliasAlternation(name) + @"(?=[\\/]|$|\s|""|'|\)|\]|\||,|;)";
                 result = Regex.Replace(result, pattern, "$1<USER>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
             }
             return result;
@@ -402,7 +417,9 @@ namespace DiskDesk
             sb.AppendLine();
             if (report.SnapshotBefore == null || report.SnapshotAfter == null)
             {
-                sb.AppendLine("本地少于两份环境快照，暂无对比差异摘要。");
+                sb.AppendLine(!String.IsNullOrWhiteSpace(report.SnapshotLoadWarning)
+                    ? MdCell(report.SnapshotLoadWarning, opts)
+                    : "本地少于两份环境快照，暂无对比差异摘要。");
             }
             else
             {
@@ -410,6 +427,14 @@ namespace DiskDesk
                 sb.AppendLine("- 基准快照：" + report.SnapshotBefore.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"));
                 sb.AppendLine("- 较新快照：" + report.SnapshotAfter.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"));
                 sb.AppendLine();
+                if (diff.GeneralChanges != null && diff.GeneralChanges.Count > 0)
+                {
+                    sb.AppendLine("### 系统、硬件与分区变化");
+                    sb.AppendLine();
+                    foreach (var line in diff.GeneralChanges)
+                        sb.AppendLine("- " + MdCell(line, opts));
+                    sb.AppendLine();
+                }
                 if (diff.VolumeChanges.Count > 0)
                 {
                     sb.AppendLine("### 卷容量变化");
@@ -767,13 +792,22 @@ namespace DiskDesk
             sb.AppendLine("<div class=\"card\"><h2>7. 最近两次环境快照变化摘要</h2>");
             if (report.SnapshotBefore == null || report.SnapshotAfter == null)
             {
-                sb.AppendLine("<p class=\"muted\">本地少于两份环境快照，暂无对比差异摘要。</p>");
+                sb.AppendLine("<p class=\"muted\">" + (!String.IsNullOrWhiteSpace(report.SnapshotLoadWarning)
+                    ? SafeHtml(report.SnapshotLoadWarning, opts)
+                    : "本地少于两份环境快照，暂无对比差异摘要。") + "</p>");
             }
             else
             {
                 var diff = report.SnapshotDiff ?? SnapshotStore.CompareDetailed(report.SnapshotBefore, report.SnapshotAfter);
                 sb.AppendLine("<p class=\"muted\">基准快照：" + report.SnapshotBefore.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") +
                     " → 较新快照：" + report.SnapshotAfter.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") + "</p>");
+                if (diff.GeneralChanges != null && diff.GeneralChanges.Count > 0)
+                {
+                    sb.AppendLine("<h3>系统、硬件与分区变化</h3><ul>");
+                    foreach (var line in diff.GeneralChanges)
+                        sb.AppendLine("<li>" + SafeHtml(line, opts) + "</li>");
+                    sb.AppendLine("</ul>");
+                }
                 if (diff.VolumeChanges.Count > 0)
                 {
                     sb.AppendLine("<h3>卷容量变化</h3><ul>");
@@ -915,7 +949,7 @@ namespace DiskDesk
         private static string MdCell(string raw, DiagnosticExportOptions opts)
         {
             var text = SafeText(raw, opts).Replace("\r", " ").Replace("\n", " ");
-            return Regex.Replace(text, @"([\\\x60*_\[\]|~<>])", @"\$1");
+            return Regex.Replace(text, @"([&\\\x60*_\[\]|~<>])", @"\$1");
         }
 
         private static string MdCode(string raw, DiagnosticExportOptions opts)
@@ -941,6 +975,120 @@ namespace DiskDesk
             }
             return sb.ToString();
         }
+
+        private static string BuildParentPatternWithShortAliases(string parent)
+        {
+            if (String.IsNullOrEmpty(parent)) return "";
+            var normalized = parent.Replace('/', '\\').TrimEnd('\\');
+            var parts = normalized.Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) return EscapePathSeparators(parent);
+            var sb = new StringBuilder();
+            for (int i = 0; i < parts.Length; i++)
+            {
+                if (i > 0) sb.Append(@"[\\/]");
+                if (i == 0 && parts[i].Length == 2 && parts[i][1] == ':')
+                    sb.Append(Regex.Escape(parts[i]));
+                else
+                    sb.Append(BuildShortAliasAlternation(parts[i]));
+            }
+            return sb.ToString();
+        }
+
+        private static string ShortTildeSuffix(int prefixLength)
+        {
+            if (prefixLength >= 6) return @"~[1-9]";
+            int extra = 6 - prefixLength;
+            return extra == 1 ? @"~[1-9]\d?" : @"~[1-9]\d{0," + extra + "}";
+        }
+
+        private static string Compact83Chars(string value)
+        {
+            if (String.IsNullOrEmpty(value)) return "";
+            var sb = new StringBuilder(value.Length);
+            for (int i = 0; i < value.Length; i++)
+            {
+                char ch = value[i];
+                if (ch == ' ' || ch == '.' || ch == ',' || ch == '+' || ch == '=' || ch == '[' || ch == ']' || ch == ';')
+                    continue;
+                if (ch >= 0x21 && ch <= 0x7E)
+                    sb.Append(ch);
+            }
+            return sb.ToString();
+        }
+
+        private static string BuildShortAliasAlternation(string segment)
+        {
+            var alternatives = new List<string>();
+            AddDistinct(alternatives, Regex.Escape(segment));
+            bool mayHaveShortAlias = segment.Length > 8 || segment.IndexOf(' ') >= 0 || segment.IndexOf('.') >= 0;
+            if (mayHaveShortAlias)
+            {
+                var compact = Compact83Chars(segment);
+                if (compact.Length >= 6)
+                {
+                    AddDistinct(alternatives, Regex.Escape(compact.Substring(0, 6)) + ShortTildeSuffix(6));
+                    AddDistinct(alternatives, Regex.Escape(compact.Substring(0, 5)) + ShortTildeSuffix(5));
+                }
+                else if (compact.Length >= 2)
+                {
+                    AddDistinct(alternatives, Regex.Escape(compact) + ShortTildeSuffix(compact.Length));
+                }
+
+                int lastDot = segment.LastIndexOf('.');
+                if (lastDot > 0 && lastDot < segment.Length - 1)
+                {
+                    var baseCompact = Compact83Chars(segment.Substring(0, lastDot));
+                    var extCompact = Compact83Chars(segment.Substring(lastDot + 1));
+                    var extShort = extCompact.Length > 3 ? extCompact.Substring(0, 3) : extCompact;
+                    if (baseCompact.Length >= 1 && extShort.Length >= 1)
+                    {
+                        string extSuffix = @"\." + Regex.Escape(extShort);
+                        if (baseCompact.Length >= 6)
+                        {
+                            AddDistinct(alternatives, Regex.Escape(baseCompact.Substring(0, 6)) + ShortTildeSuffix(6) + extSuffix);
+                            AddDistinct(alternatives, Regex.Escape(baseCompact.Substring(0, 5)) + ShortTildeSuffix(5) + extSuffix);
+                        }
+                        else
+                        {
+                            AddDistinct(alternatives, Regex.Escape(baseCompact) + ShortTildeSuffix(baseCompact.Length) + extSuffix);
+                            if (baseCompact.Length >= 2)
+                                AddDistinct(alternatives, Regex.Escape(baseCompact.Substring(0, baseCompact.Length - 1)) + ShortTildeSuffix(baseCompact.Length - 1) + extSuffix);
+                        }
+                    }
+                }
+            }
+            if (alternatives.Count == 1) return alternatives[0];
+            return "(?:" + String.Join("|", alternatives.ToArray()) + ")";
+        }
+
+        private static string TryGetShortPath(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) return null;
+            try
+            {
+                var buffer = new StringBuilder(1024);
+                uint len = GetShortPathName(path, buffer, (uint)buffer.Capacity);
+                if (len == 0) return null;
+                if (len >= buffer.Capacity)
+                {
+                    buffer = new StringBuilder((int)len + 1);
+                    len = GetShortPathName(path, buffer, (uint)buffer.Capacity);
+                    if (len == 0 || len >= buffer.Capacity) return null;
+                }
+                var shortPath = buffer.ToString().TrimEnd('\\', '/');
+                if (String.Equals(shortPath, path.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+                    return null;
+                return shortPath;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "GetShortPathNameW",
+            CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetShortPathName(string longPath, StringBuilder shortPath, uint bufferLength);
 
         private static string LastPathSegment(string path)
         {

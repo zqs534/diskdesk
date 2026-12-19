@@ -89,6 +89,8 @@ internal static class ReadOnlyChecks
         LargeFileClassifierChecks();
         DiskHealthMonitorChecks();
         AppDataPathsChecks(Path.GetDirectoryName(root));
+        P1ReadOnlyChecks();
+        P2ReadOnlyChecks(Path.GetDirectoryName(root));
         Console.WriteLine("PASS: full and quick size totals, junction, stale file preview, cancellation, and snapshot round trip/diff.");
     }
 
@@ -726,7 +728,7 @@ internal static class ReadOnlyChecks
         Require(redactedMd.IndexOf("AliceDev", StringComparison.OrdinalIgnoreCase) < 0 &&
             redactedMd.Contains(@"C:\Users\<USER>\Projects") &&
             redactedMd.Contains(@"c:\users\<USER>\Downloads") &&
-            redactedMd.Contains(@"NVMe \<Disk\> & Test") &&
+            redactedMd.Contains(@"NVMe \<Disk\> \& Test") &&
             redactedMd.Contains("pip cache purge") &&
             redactedMd.Contains(@"C:\Users\<USER>\AppData\Local\Temp") &&
             redactedMd.Contains("新增软件"),
@@ -1034,7 +1036,7 @@ internal static class ReadOnlyChecks
         };
         Require(NvmeHealth.Parse(multiAlertPage, 560, multiAlertDisk) &&
             multiAlertDisk.TelemetryWarnings.Count == 4 &&
-            multiAlertDisk.TelemetryWarning.Contains("NVMe 温度或备用空间数据无效") &&
+            multiAlertDisk.TelemetryWarning.Contains("NVMe 温度数据无效") &&
             multiAlertDisk.TelemetryWarning.Contains("NVMe 可用备用空间 3% 低于阈值 10%") &&
             multiAlertDisk.TelemetryWarning.Contains("NVMe 通电时间异常，已忽略") &&
             multiAlertDisk.TelemetryWarning.Contains("WMI 磨损度已达 95%") &&
@@ -1532,5 +1534,386 @@ internal static class ReadOnlyChecks
             "InitialSize alone must populate ConfiguredInitialBytes without fabricating AllocatedBytes.");
 
         Console.WriteLine("PASS: unified pagefile parsing, deduplication, overflow protection, and ?: auto-managed semantics.");
+    }
+
+    private static void P1ReadOnlyChecks()
+    {
+        // BUG-08: Out-of-range NVMe AvailableSpare (101 / 255) must NOT discard independent valid high-temperature or conflict alerts.
+        byte[] spareValues = new byte[] { 101, 255 };
+        int[] tempsC = new int[] { 64, 65, 70 };
+        foreach (byte badSpare in spareValues)
+        {
+            foreach (int nvmeC in tempsC)
+            {
+                var page = new byte[560];
+                page[0] = page[4] = 48;
+                page[8] = 3;
+                page[12] = page[16] = 2;
+                page[24] = 40;
+                page[29] = 2;
+                ushort kelvin = (ushort)(nvmeC + 273);
+                Buffer.BlockCopy(BitConverter.GetBytes(kelvin), 0, page, 49, 2);
+                page[51] = badSpare; // invalid spare > 100
+                page[52] = 10;
+                page[53] = 5;
+                Buffer.BlockCopy(BitConverter.GetBytes(500UL), 0, page, 48 + 128, 8);
+
+                var disk = new DiskHealthInfo
+                {
+                    DeviceId = "0",
+                    FriendlyName = "NVMe Test",
+                    BusType = "NVMe",
+                    MediaType = "SSD",
+                    TemperatureCelsius = 35,
+                    PhysicalHealthStatus = 0
+                };
+                Require(NvmeHealth.Parse(page, 560, disk),
+                    "BUG-08: Valid NVMe temperature (" + nvmeC + "°C) with bad spare (" + badSpare + ") must still parse.");
+                DiskHealthMonitor.Evaluate(disk);
+                Require(disk.Level == DiskHealthLevel.Warning &&
+                    disk.TemperatureCelsius == nvmeC &&
+                    !String.IsNullOrEmpty(disk.DataSourceNote) &&
+                    disk.DataSourceNote.Contains("35°C") &&
+                    disk.DataSourceNote.Contains(nvmeC + "°C") &&
+                    disk.TelemetryWarning.Contains("备用空间"),
+                    "BUG-08: Bad spare (" + badSpare + ") + NVMe " + nvmeC + "°C vs WMI 35°C must evaluate Warning and preserve conflict note.");
+            }
+        }
+        Console.WriteLine("PASS: BUG-08 invalid NVMe spare (101/255) preserves valid high-temperature warnings and WMI conflicts.");
+
+        // BUG-09: Redact non-standard custom user profile directories including 8.3 short aliases, spaces, mixed case/slashes, and snapshot app paths.
+        var customOpts = new DiagnosticExportOptions
+        {
+            RedactUserPaths = true,
+            UserProfileOverride = @"R:\Profiles\AliceWander"
+        };
+        var customSample = @"R:\Profiles\AliceWander\docs\a.txt | r:/profiles/ALICEW~1/bin/x.exe | R:\Profiles\alicew~2\cache";
+        var customRedacted = DiagnosticReportExporter.RedactText(customSample, customOpts);
+        Require(customRedacted.IndexOf("AliceWander", StringComparison.OrdinalIgnoreCase) < 0 &&
+            customRedacted.IndexOf("ALICEW~1", StringComparison.OrdinalIgnoreCase) < 0 &&
+            customRedacted.IndexOf("alicew~2", StringComparison.OrdinalIgnoreCase) < 0,
+            "BUG-09: Custom profile and 8.3 short aliases must be redacted regardless of case or slash direction.");
+
+        var spacedOpts = new DiagnosticExportOptions
+        {
+            RedactUserPaths = true,
+            UserProfileOverride = @"D:\Custom Profiles\Alice Wander"
+        };
+        var spacedSample = @"D:\Custom Profiles\Alice Wander\App\tool.exe | d:/CUSTOM~1/ALICEW~1/app.exe | C:\Users\ALICEW~1\file.log | C:\Users\Alice Wander\file.log";
+        var spacedRedacted = DiagnosticReportExporter.RedactText(spacedSample, spacedOpts);
+        Require(spacedRedacted.IndexOf("Alice Wander", StringComparison.OrdinalIgnoreCase) < 0 &&
+            spacedRedacted.IndexOf("ALICEW~1", StringComparison.OrdinalIgnoreCase) < 0,
+            "BUG-09: Spaced custom parent/leaf and short aliases must be redacted.");
+
+        // Legacy snapshot install location leakage check across both Markdown and HTML exports.
+        var snapBefore = new Snapshot
+        {
+            CapturedAt = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc),
+            Windows = "Windows 11",
+            Apps = { new InstalledApp { Key = "CurrentUser|Registry64|old-app", Name = "OldApp", Version = "1.0", Location = @"R:\Profiles\ALICEW~1\App\app.exe" } }
+        };
+        var snapAfter = new Snapshot
+        {
+            CapturedAt = new DateTime(2026, 12, 2, 0, 0, 0, DateTimeKind.Utc),
+            Windows = "Windows 11"
+        };
+        var reportData = new DiagnosticReportData
+        {
+            TargetDrive = @"R:\",
+            SnapshotBefore = snapBefore,
+            SnapshotAfter = snapAfter,
+            SnapshotDiff = SnapshotStore.CompareDetailed(snapBefore, snapAfter)
+        };
+        reportData.Scan = new ScanResult
+        {
+            Root = @"R:\Profiles\ALICEW~1",
+            Mode = "快速扫描",
+            LargeFiles = { new SizeRow { Name = "dump.bin", Path = @"R:\Profiles\ALICEW~1\App\app.exe", Bytes = 1024 } }
+        };
+        var md = DiagnosticReportExporter.ToMarkdown(reportData, customOpts);
+        var html = DiagnosticReportExporter.ToHtml(reportData, customOpts);
+        Require(md.IndexOf("ALICEW~1", StringComparison.OrdinalIgnoreCase) < 0 &&
+            md.IndexOf("AliceWander", StringComparison.OrdinalIgnoreCase) < 0 &&
+            html.IndexOf("ALICEW~1", StringComparison.OrdinalIgnoreCase) < 0 &&
+            html.IndexOf("AliceWander", StringComparison.OrdinalIgnoreCase) < 0,
+            "BUG-09: Markdown and HTML reports must redact custom profile short aliases in scan and snapshot paths.");
+        Console.WriteLine("PASS: BUG-09 diagnostic redaction covers standard, custom, spaced, mixed-case/slash, and 8.3 short profile aliases.");
+    }
+
+    private static void P2ReadOnlyChecks(string testRoot)
+    {
+        // BUG-11: Stale scan result must never be reused by SnapshotStore or Inventory.Capture.
+        var freshScan = new ScanResult
+        {
+            Root = @"C:\",
+            Mode = "快速扫描",
+            Tree = new DirectoryNode { Name = @"C:\", Path = @"C:\", TotalBytes = 50L * 1024 * 1024, TotalFileCount = 10 }
+        };
+        Require(SnapshotStore.CanReuseScan(freshScan, @"C:\"), "BUG-11: Fresh scan must be reusable.");
+        freshScan.Stale = true;
+        Require(!SnapshotStore.CanReuseScan(freshScan, @"C:\"), "BUG-11: Stale scan must NOT be reusable.");
+        Console.WriteLine("PASS: BUG-11 stale scan tree is excluded from snapshot reuse.");
+
+        // BUG-12: SnapshotStore.Load rejects negative counts/sizes; CompareDetailed diff & sort are overflow-safe.
+        var negDir = Directory.CreateDirectory(Path.Combine(testRoot, "p2-neg-snapshots")).FullName;
+        var negStore = new SnapshotStore(negDir);
+        var negSamples = new[]
+        {
+            new Snapshot { MemoryBytes = -1 },
+            new Snapshot { Volumes = { new VolumeInfo { Root = @"C:\", Total = -1, Free = 10 } } },
+            new Snapshot { Volumes = { new VolumeInfo { Root = @"C:\", Total = 100, Free = -5 } } },
+            new Snapshot { Disks = { new PhysicalDisk { Index = 0, Bytes = -10 } } },
+            new Snapshot { Disks = { new PhysicalDisk { Index = 0, Bytes = 100, Partitions = { new PartitionInfo { Index = 1, Bytes = -1 } } } } },
+            new Snapshot { Disks = { new PhysicalDisk { Index = 0, Bytes = 100, Partitions = { new PartitionInfo { Index = 1, Offset = -1, Bytes = 10 } } } } },
+            new Snapshot { Directories = new System.Collections.Generic.List<DirectorySummary> { new DirectorySummary { Path = @"C:\A", Bytes = -1, FileCount = 1, Depth = 1 } } },
+            new Snapshot { Directories = new System.Collections.Generic.List<DirectorySummary> { new DirectorySummary { Path = @"C:\A", Bytes = 100, FileCount = -2, Depth = 1 } } },
+            new Snapshot { Directories = new System.Collections.Generic.List<DirectorySummary> { new DirectorySummary { Path = @"C:\A", Bytes = 100, FileCount = 1, Depth = -1 } } }
+        };
+        for (int s = 0; s < negSamples.Length; s++)
+        {
+            negSamples[s].CapturedAt = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+            var badFile = Path.Combine(negDir, "bad-" + s + ".json");
+            using (var stream = new FileStream(badFile, FileMode.Create, FileAccess.Write, FileShare.None))
+                new System.Runtime.Serialization.Json.DataContractJsonSerializer(typeof(Snapshot)).WriteObject(stream, negSamples[s]);
+            bool rejected = false;
+            try { negStore.Load(badFile); }
+            catch (InvalidDataException) { rejected = true; }
+            Require(rejected, "BUG-12: Negative snapshot sample #" + s + " must be rejected on Load.");
+        }
+
+        var extremeBefore = new Snapshot
+        {
+            DirectoryRoot = @"C:\",
+            Directories = new System.Collections.Generic.List<DirectorySummary>
+            {
+                new DirectorySummary { Path = @"C:\MaxSurge", Bytes = long.MinValue, FileCount = 1, Depth = 1 },
+                new DirectorySummary { Path = @"C:\SmallSurge", Bytes = 10, FileCount = 1, Depth = 1 },
+                new DirectorySummary { Path = @"C:\MaxShrink", Bytes = long.MaxValue, FileCount = 1, Depth = 1 },
+                new DirectorySummary { Path = @"C:\SmallShrink", Bytes = 500, FileCount = 1, Depth = 1 }
+            }
+        };
+        var extremeAfter = new Snapshot
+        {
+            DirectoryRoot = @"C:\",
+            Directories = new System.Collections.Generic.List<DirectorySummary>
+            {
+                new DirectorySummary { Path = @"C:\MaxSurge", Bytes = long.MaxValue, FileCount = 1, Depth = 1 },
+                new DirectorySummary { Path = @"C:\SmallSurge", Bytes = 100, FileCount = 1, Depth = 1 },
+                new DirectorySummary { Path = @"C:\MaxShrink", Bytes = long.MinValue, FileCount = 1, Depth = 1 },
+                new DirectorySummary { Path = @"C:\SmallShrink", Bytes = 100, FileCount = 1, Depth = 1 }
+            }
+        };
+        var extremeDiff = SnapshotStore.CompareDetailed(extremeBefore, extremeAfter);
+        var originalCulture = System.Threading.Thread.CurrentThread.CurrentCulture;
+        try
+        {
+            foreach (var cultureName in new[] { "zh-CN", "en-US", "de-DE", "fr-FR" })
+            {
+                var culture = System.Globalization.CultureInfo.GetCultureInfo(cultureName);
+                System.Threading.Thread.CurrentThread.CurrentCulture = culture;
+                string expectedExact = ulong.MaxValue.ToString("N0", culture);
+                Require(extremeDiff.SurgingDirectories.Count == 2 &&
+                    extremeDiff.SurgingDirectories[0].Path == @"C:\MaxSurge" &&
+                    extremeDiff.SurgingDirectories[0].DeltaMagnitude == ulong.MaxValue &&
+                    extremeDiff.SurgingDirectories[0].SignedDelta.StartsWith("+") &&
+                    extremeDiff.ShrunkDirectories.Count == 2 &&
+                    extremeDiff.ShrunkDirectories[0].Path == @"C:\MaxShrink" &&
+                    extremeDiff.ShrunkDirectories[0].DeltaMagnitude == ulong.MaxValue &&
+                    extremeDiff.ShrunkDirectories[0].SignedDelta.StartsWith("−") &&
+                    extremeDiff.ShrunkDirectories[0].ExactDelta.Contains(expectedExact),
+                    "NEW-08/BUG-12: Extreme directory deltas must compute and format cleanly under " + cultureName + ".");
+            }
+        }
+        finally
+        {
+            System.Threading.Thread.CurrentThread.CurrentCulture = originalCulture;
+        }
+        Console.WriteLine("PASS: BUG-12/NEW-08 negative snapshot fields rejected and extreme deltas are overflow-safe across zh-CN/en-US/de-DE/fr-FR.");
+
+        // BUG-13: Directory path normalization must be consistent for matching and output.
+        var normBefore = new Snapshot
+        {
+            DirectoryRoot = @"C:\",
+            Directories = new System.Collections.Generic.List<DirectorySummary>
+            {
+                new DirectorySummary { Path = @"  C:\Temp\Logs  ", Bytes = 20L * 1024 * 1024, FileCount = 3, Depth = 2 }
+            }
+        };
+        var normAfter = new Snapshot
+        {
+            DirectoryRoot = @"c:/",
+            Directories = new System.Collections.Generic.List<DirectorySummary>
+            {
+                new DirectorySummary { Path = @"c:/temp/logs\\", Bytes = 40L * 1024 * 1024, FileCount = 5, Depth = 2 }
+            }
+        };
+        var normDiff = SnapshotStore.CompareDetailed(normBefore, normAfter);
+        Require(normDiff.HasDirectorySummaries &&
+            normDiff.AddedLargeDirectories.Count == 0 &&
+            normDiff.ExitedLargeDirectories.Count == 0 &&
+            normDiff.SurgingDirectories.Count == 1 &&
+            normDiff.SurgingDirectories[0].Kind == DirectoryDeltaKind.Matched &&
+            normDiff.SurgingDirectories[0].DeltaBytes == 20L * 1024 * 1024,
+            "BUG-13: Paths differing only by whitespace, slashes, trailing backslashes, or case must match.");
+        Console.WriteLine("PASS: BUG-13 directory path normalization matches consistently across whitespace/slashes/case.");
+
+        // BUG-14: Two-phase app matching must be order-independent and never steal a Key-matched app.
+        var k1Old = new InstalledApp { Key = "K1", Name = "SharedName", Publisher = "PubA", Version = "1.0", Location = @"C:\A" };
+        var k2Old = new InstalledApp { Key = "K2", Name = "OldName", Publisher = "PubB", Version = "2.0", Location = @"C:\B" };
+        var k1New = new InstalledApp { Key = "K1", Name = "SharedName", Publisher = "PubA", Version = "1.1", Location = @"C:\A" };
+        var k3New = new InstalledApp { Key = "K3", Name = "SharedName", Publisher = "PubA", Version = "9.0", Location = @"C:\C" };
+        var k2NewRenamed = new InstalledApp { Key = "K2", Name = "NewName", Publisher = "PubB", Version = "2.1", Location = @"C:\B" };
+
+        var ord1Before = new Snapshot { Apps = { k1Old, k2Old } };
+        var ord1After = new Snapshot { Apps = { k3New, k1New, k2NewRenamed } };
+        var ord2Before = new Snapshot { Apps = { k2Old, k1Old } };
+        var ord2After = new Snapshot { Apps = { k2NewRenamed, k1New, k3New } };
+        var ordDiff1 = SnapshotStore.CompareDetailed(ord1Before, ord1After);
+        var ordDiff2 = SnapshotStore.CompareDetailed(ord2Before, ord2After);
+        Require(ordDiff1.AppChanges.SequenceEqual(ordDiff2.AppChanges),
+            "BUG-14: App matching must be independent of input list order.");
+        Require(ordDiff1.AppChanges.Any(c => c.Contains("SharedName 版本") && c.Contains("1.0 → 1.1")) &&
+            ordDiff1.AppChanges.Any(c => c == "新增软件 · SharedName") &&
+            !ordDiff1.AppChanges.Any(c => c.StartsWith("移除软件")) &&
+            ordDiff1.AppChanges.Any(c => c.Contains("K2 软件名称") && c.Contains("OldName → NewName")) &&
+            ordDiff1.AppChanges.Any(c => c.Contains("NewName 版本") && c.Contains("2.0 → 2.1")),
+            "BUG-14: Phase 1 Key matching must prevent K3 from stealing K1, and same-Key rename must be tracked cleanly.");
+        Console.WriteLine("PASS: BUG-14 two-phase app matching is order-independent and preserves Key-matched renames.");
+
+        // BUG-15 & BUG-16: GeneralChanges exported in Markdown & HTML; MdCell escapes '&' safely.
+        var genBefore = new Snapshot
+        {
+            CapturedAt = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc),
+            Windows = "Windows 11",
+            Build = "22631",
+            Cpu = "CPU A & B",
+            MemoryBytes = 16L * 1024 * 1024 * 1024
+        };
+        var genAfter = new Snapshot
+        {
+            CapturedAt = new DateTime(2026, 12, 2, 0, 0, 0, DateTimeKind.Utc),
+            Windows = "Windows 11",
+            Build = "26100",
+            Cpu = "CPU A & B",
+            MemoryBytes = 32L * 1024 * 1024 * 1024
+        };
+        var genDiff = SnapshotStore.CompareDetailed(genBefore, genAfter);
+        Require(genDiff.GeneralChanges.Count >= 2, "BUG-15 fixture must produce GeneralChanges.");
+        var p2Report = new DiagnosticReportData
+        {
+            TargetDrive = @"C:\",
+            SnapshotBefore = genBefore,
+            SnapshotAfter = genAfter,
+            SnapshotDiff = genDiff,
+            Scan = new ScanResult
+            {
+                Root = @"C:\",
+                Mode = "快速扫描",
+                LargeFiles =
+                {
+                    new SizeRow { Name = "a&amp;b&#65;`_|\n<x>.log", Path = @"C:\Logs\a&amp;b&#65;`_|\n<x>.log", Bytes = 2048 }
+                }
+            }
+        };
+        var exportOpts = new DiagnosticExportOptions { RedactUserPaths = true };
+        var p2Md = DiagnosticReportExporter.ToMarkdown(p2Report, exportOpts);
+        var p2Html = DiagnosticReportExporter.ToHtml(p2Report, exportOpts);
+        Require(p2Md.Contains("### 系统、硬件与分区变化") && p2Md.Contains("Windows 11 22631 → Windows 11 26100") && p2Md.Contains("物理内存") &&
+            p2Html.Contains("<h3>系统、硬件与分区变化</h3>") && p2Html.Contains("Windows 11 22631 → Windows 11 26100") && p2Html.Contains("物理内存"),
+            "BUG-15: Markdown and HTML reports must export SnapshotDiff.GeneralChanges.");
+        Require(p2Md.Contains(@"\&amp;") && p2Md.Contains(@"\&#65;") && p2Md.Contains(@"\`") &&
+            p2Md.Contains(@"\_") && p2Md.Contains(@"\|") && p2Md.Contains(@"\<x\>"),
+            "BUG-16: MdCell must escape '&', entities, backticks, underscores, pipes, and angle brackets.");
+        Console.WriteLine("PASS: BUG-15 GeneralChanges exported in Markdown/HTML and BUG-16 MdCell escapes '&' safely.");
+
+        // NEW-03 / BUG-07: Preserve raw registry IDs (pipe '|' and trailing spaces) and view-aware matching.
+        var rawPipeAndSpace = Inventory.MergeApps(new[]
+        {
+            new Inventory.RawAppRegistration { Hive = "CurrentUser", View = "Registry64", Id = "Foo|Bar", Name = "PipeApp", Publisher = "P", Version = "1.0", Location = @"C:\Pipe" },
+            new Inventory.RawAppRegistration { Hive = "CurrentUser", View = "Registry64", Id = "Key0", Name = "SpaceApp0", Publisher = "P", Version = "1.0", Location = @"C:\S0" },
+            new Inventory.RawAppRegistration { Hive = "CurrentUser", View = "Registry64", Id = "Key0 ", Name = "SpaceApp1", Publisher = "P", Version = "1.0", Location = @"C:\S1" }
+        });
+        Require(rawPipeAndSpace.Count == 3 &&
+            rawPipeAndSpace.Any(a => a.Key == "CurrentUser|Registry64|Foo|Bar") &&
+            rawPipeAndSpace.Any(a => a.Key == "CurrentUser|Registry64|Key0") &&
+            rawPipeAndSpace.Any(a => a.Key == "CurrentUser|Registry64|Key0 "),
+            "NEW-03: MergeApps must preserve raw registry IDs containing '|' and trailing spaces.");
+        Require(Win32MigrationPlan.MatchesAppKey("CurrentUser|Registry64|Foo|Bar", "CurrentUser|Foo|Bar") &&
+            !Win32MigrationPlan.MatchesAppKey("CurrentUser|Registry64|Key0 ", "CurrentUser|Key0") &&
+            Win32MigrationPlan.MatchesAppKey("CurrentUser|Registry64|Key0 ", "CurrentUser|Key0 ") &&
+            !Win32MigrationPlan.MatchesAppKey("CurrentUser|Registry64|Key0", "CurrentUser|Registry32|Key0"),
+            "NEW-03: MatchesAppKey must parse explicit view tokens and preserve '|' and trailing spaces.");
+        Console.WriteLine("PASS: NEW-03/BUG-07 raw registry IDs with '|' and trailing spaces preserved.");
+
+        // NEW-05: Cross-version 2-part <-> 3-part key matching (order-independent, 0 false add/remove).
+        var cvOld1 = new InstalledApp { Key = "LocalMachine|Key0", Name = "SameApp", Publisher = "SamePub", Version = "1.0", Location = @"C:\App1" };
+        var cvOld2 = new InstalledApp { Key = "LocalMachine|Key1", Name = "SameApp", Publisher = "SamePub", Version = "2.0", Location = @"C:\App2" };
+        var cvNew1 = new InstalledApp { Key = "LocalMachine|Registry64|Key0", Name = "SameApp", Publisher = "SamePub", Version = "1.0", Location = @"C:\App1" };
+        var cvNew2 = new InstalledApp { Key = "LocalMachine|Registry64|Key1", Name = "SameApp", Publisher = "SamePub", Version = "2.0", Location = @"C:\App2" };
+        var cvDiffA = SnapshotStore.CompareDetailed(
+            new Snapshot { Apps = { cvOld1, cvOld2 } },
+            new Snapshot { Apps = { cvNew1, cvNew2 } });
+        var cvDiffB = SnapshotStore.CompareDetailed(
+            new Snapshot { Apps = { cvOld2, cvOld1 } },
+            new Snapshot { Apps = { cvNew2, cvNew1 } });
+        Require(cvDiffA.AppChanges.Count == 0 && cvDiffB.AppChanges.Count == 0,
+            "NEW-05: Cross-version 2-part vs 3-part keys must match uniquely with 0 false changes regardless of order.");
+        Console.WriteLine("PASS: NEW-05 cross-version 2-part <-> 3-part snapshot app matching.");
+
+        // BUG-08 remaining branch: AvailableSpare = 0/1/255 + SpareThreshold = 255 + valid temp 64/65/70C + WMI 35C.
+        foreach (byte spareVal in new byte[] { 0, 1, 255 })
+        foreach (int tempC in new[] { 64, 65, 70 })
+        {
+            var nvPage = new byte[560];
+            nvPage[0] = nvPage[4] = 48;
+            nvPage[8] = 3;
+            nvPage[12] = nvPage[16] = 2;
+            nvPage[24] = 40;
+            nvPage[29] = 2;
+            Buffer.BlockCopy(BitConverter.GetBytes((ushort)(tempC + 273)), 0, nvPage, 48 + 1, 2);
+            nvPage[48 + 3] = spareVal;
+            nvPage[48 + 4] = 255;
+            var d = new DiskHealthInfo { DeviceId = "1", FriendlyName = "TempTest", BusType = "NVMe", MediaType = "SSD", TemperatureCelsius = 35 };
+            Require(NvmeHealth.Parse(nvPage, 560, d),
+                "BUG-08: Valid temp " + tempC + "C with spare=" + spareVal + " threshold=255 must not be dropped.");
+            DiskHealthMonitor.Evaluate(d);
+            Require(d.Level != DiskHealthLevel.Healthy && d.TemperatureCelsius == tempC &&
+                d.TelemetryWarnings.Any(w => w.Contains("备用空间")),
+                "BUG-08: Temp " + tempC + "C with invalid spare/threshold must never evaluate as Healthy.");
+        }
+        var allZeroNv = new byte[560];
+        allZeroNv[0] = allZeroNv[4] = 48; allZeroNv[8] = 3; allZeroNv[12] = allZeroNv[16] = 2; allZeroNv[24] = 40; allZeroNv[29] = 2;
+        Require(!NvmeHealth.Parse(allZeroNv, 560, new DiskHealthInfo()), "BUG-08: All-zero NVMe log must remain rejected.");
+        Console.WriteLine("PASS: BUG-08 valid NVMe high temperature preserved with spare=0/1/255 and threshold=255.");
+
+        // NEW-06 / BUG-09: Strict Windows 8.3 short-name regex (dotted names + reject >8-char fake tilde dirs).
+        var dotOpts = new DiagnosticExportOptions { RedactUserPaths = true, UserProfileOverride = @"D:\Profiles\Alice.Wander" };
+        var dotSample = @"D:\Profiles\Alice.Wander\a.log | D:\Profiles\ALICEW~1\a.log | D:\Profiles\ALICE~1.WAN\a.log | D:\Profiles\ALICEW~123456789\keep.log | D:\Profiles\ALICE~23456789\keep.log";
+        var dotRedacted = DiagnosticReportExporter.RedactText(dotSample, dotOpts);
+        Require(dotRedacted.Contains(@"D:\Profiles\<USER>\a.log") &&
+            dotRedacted.IndexOf("ALICEW~1\\", StringComparison.OrdinalIgnoreCase) < 0 &&
+            dotRedacted.IndexOf("ALICE~1.WAN", StringComparison.OrdinalIgnoreCase) < 0 &&
+            dotRedacted.Contains(@"D:\Profiles\ALICEW~123456789\keep.log") &&
+            dotRedacted.Contains(@"D:\Profiles\ALICE~23456789\keep.log"),
+            "NEW-06: Dotted 8.3 alias must be redacted while non-8.3 long tilde dirs remain untouched.");
+        var dotReport = new DiagnosticReportData
+        {
+            TargetDrive = @"D:\",
+            Scan = new ScanResult { Root = @"D:\Profiles\ALICE~1.WAN", Mode = "快速扫描", LargeFiles = { new SizeRow { Name = "f.bin", Path = @"D:\Profiles\ALICEW~123456789\f.bin", Bytes = 100 } } }
+        };
+        var dotMd = DiagnosticReportExporter.ToMarkdown(dotReport, dotOpts);
+        var dotHtml = DiagnosticReportExporter.ToHtml(dotReport, dotOpts);
+        Require(dotMd.IndexOf("ALICE~1.WAN", StringComparison.OrdinalIgnoreCase) < 0 &&
+            dotHtml.IndexOf("ALICE~1.WAN", StringComparison.OrdinalIgnoreCase) < 0 &&
+            dotMd.Contains(@"ALICEW~123456789") && dotHtml.Contains(@"ALICEW~123456789"),
+            "NEW-06: Markdown and HTML exports must redact dotted 8.3 alias and preserve non-8.3 dirs.");
+        Console.WriteLine("PASS: NEW-06/BUG-09 strict Windows 8.3 regex redacts dotted/short names without matching long tilde dirs.");
+
+        // NEW-07: SnapshotLoadWarning rendered cleanly in Markdown and HTML when snapshot load fails.
+        var warnReport = new DiagnosticReportData { TargetDrive = @"C:\", SnapshotLoadWarning = "模拟负数快照已跳过" };
+        Require(DiagnosticReportExporter.ToMarkdown(warnReport, exportOpts).Contains("模拟负数快照已跳过") &&
+            DiagnosticReportExporter.ToHtml(warnReport, exportOpts).Contains("模拟负数快照已跳过"),
+            "NEW-07: Report exports must display SnapshotLoadWarning when snapshot comparison degrades.");
+        Console.WriteLine("PASS: NEW-07 SnapshotLoadWarning degrades section 7 cleanly in Markdown and HTML.");
     }
 }

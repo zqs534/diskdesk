@@ -95,6 +95,8 @@ internal static class ExpansionChecks
         FailClosedProtectionChecks(root);
         DevCacheMigrationChecks(root);
         CloudRecallMigrationChecks(root);
+        P1MigrationAndPartitionChecks(root);
+        Round3MigrationChecks(root);
         GeneralPartitionChecks();
         Console.WriteLine("PASS: partition resize bounds, adjacent space, encryption and paging gates, stale partition rejection, and frozen Store move preview.");
         Console.WriteLine("PASS: portable copy preview, cancellation, verified copy, collision protection, source integrity, junctions, and partition extension checks.");
@@ -1688,6 +1690,330 @@ function Set-Partition {
             CopyObject.TestOnContentRead = null;
         }
         Console.WriteLine("PASS: NEW-05 cloud recall attributes (0x40000/0x400000/combined) blocked across copy, directory, post-preview, and backup checks with 0 reads.");
+    }
+
+    private sealed class P1MemoryEnvStore : IUserEnvironmentStore
+    {
+        private readonly System.Collections.Generic.Dictionary<string, string> values =
+            new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        public string Get(string name)
+        {
+            string value;
+            return values.TryGetValue(name, out value) ? value : null;
+        }
+
+        public void Set(string name, string value)
+        {
+            if (value == null) values.Remove(name);
+            else values[name] = value;
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "CreateHardLinkW", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool CreateTestHardLink(string newPath, string existingPath, IntPtr security);
+
+    private static void P1MigrationAndPartitionChecks(string root)
+    {
+        var work = Path.Combine(root, "P1MigrationChecks");
+        using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent())
+        {
+            var security = new System.Security.AccessControl.DirectorySecurity();
+            security.SetAccessRuleProtection(true, false);
+            security.SetOwner(identity.User);
+            security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(identity.User,
+                System.Security.AccessControl.FileSystemRights.FullControl,
+                System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+                System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+            Directory.CreateDirectory(work, security);
+        }
+
+        // BUG-05: PortableCopy & Win32Migration reject hardlinked files (intra-dir, external, and post-preview), and History matches CanClean.
+        var b5Dst = Directory.CreateDirectory(Path.Combine(work, "B5Target")).FullName;
+        var b5Intra = Directory.CreateDirectory(Path.Combine(work, "B5Intra")).FullName;
+        var b5IntraA = Path.Combine(b5Intra, "a.dat");
+        File.WriteAllText(b5IntraA, "shared intra");
+        var b5IntraB = Path.Combine(b5Intra, "b.dat");
+        Require(CreateTestHardLink(b5IntraB, b5IntraA, IntPtr.Zero), "Create intra-dir hardlink fixture.");
+        Expect<IOException>(() => PortableCopy.Prepare(b5Intra, b5Dst, CancellationToken.None),
+            "BUG-05: Intra-directory hardlink must be rejected at Prepare.");
+        Require(File.Exists(b5IntraA) && File.Exists(b5IntraB), "BUG-05: Intra-dir originals must stay intact.");
+
+        var b5ExtOutside = Directory.CreateDirectory(Path.Combine(work, "B5Outside")).FullName;
+        var b5ExtOutsideFile = Path.Combine(b5ExtOutside, "outside.dat");
+        File.WriteAllText(b5ExtOutsideFile, "shared outside");
+        var b5ExtSrc = Directory.CreateDirectory(Path.Combine(work, "B5ExtSrc")).FullName;
+        var b5ExtLink = Path.Combine(b5ExtSrc, "inside.dat");
+        Require(CreateTestHardLink(b5ExtLink, b5ExtOutsideFile, IntPtr.Zero), "Create external hardlink fixture.");
+        Expect<IOException>(() => PortableCopy.Prepare(b5ExtSrc, b5Dst, CancellationToken.None),
+            "BUG-05: External shared hardlink must be rejected at Prepare.");
+        Require(File.Exists(b5ExtOutsideFile) && File.Exists(b5ExtLink), "BUG-05: External hardlink originals must stay intact.");
+
+        // Post-preview hardlink added before Execute must also be rejected without creating destination.
+        var b5LateSrc = Directory.CreateDirectory(Path.Combine(work, "B5LateSrc")).FullName;
+        var b5LateFile = Path.Combine(b5LateSrc, "app.bin");
+        File.WriteAllText(b5LateFile, "clean at preview");
+        var b5LatePlan = PortableCopy.Prepare(b5LateSrc, b5Dst, CancellationToken.None);
+        var b5LateExternalLink = Path.Combine(b5ExtOutside, "late-link.bin");
+        Require(CreateTestHardLink(b5LateExternalLink, b5LateFile, IntPtr.Zero), "Create post-preview hardlink.");
+        Expect<IOException>(() => PortableCopy.Execute(b5LatePlan, CancellationToken.None, null),
+            "BUG-05: Post-preview hardlink must be rejected before publishing destination.");
+        Require(!Directory.Exists(b5LatePlan.Destination) && File.Exists(b5LateFile) && File.Exists(b5LateExternalLink),
+            "BUG-05: Failed post-preview hardlink migration must leave destination absent and source intact.");
+
+        // Backup containing hardlink must report CanClean == false in History (consistent with PreviewBackupCleanup).
+        var b5Scope = Directory.CreateDirectory(Path.Combine(work, "B5Scope")).FullName;
+        var b5AppDir = Directory.CreateDirectory(Path.Combine(b5Scope, "LinkApp")).FullName;
+        var b5AppFile = Path.Combine(b5AppDir, "data.bin");
+        File.WriteAllText(b5AppFile, "payload");
+        var b5App = new InstalledApp { Key = "CurrentUser|Registry64|b5-link-app", Name = "LinkApp", Version = "1.0", Location = b5AppDir };
+        var b5Apps = new[] { b5App };
+        var b5Journal = Path.Combine(work, "b5-journal");
+        var b5Mig = new Win32Migration(b5Journal, b5Scope, p => { });
+        var b5WinPlan = Win32MigrationPlan.Create(b5Apps, b5App.Key, null, b5Dst, CancellationToken.None);
+        var b5Receipt = b5Mig.Execute(b5WinPlan, t => b5Apps, CancellationToken.None, null);
+        Directory.Move(b5Receipt.Backup, b5Receipt.CleaningBackup);
+        var b5ExtraHardlink = Path.Combine(b5ExtOutside, "backup-hl.bin");
+        Require(CreateTestHardLink(b5ExtraHardlink, Path.Combine(b5Receipt.CleaningBackup, "data.bin"), IntPtr.Zero),
+            "Create hardlink to cleaning backup file.");
+        var b5Hist = b5Mig.History(t => b5Apps, CancellationToken.None).Single();
+        Require(!b5Hist.CanClean && b5Hist.Status == "副本内容异常",
+            "BUG-05: CleaningBackup containing a hardlink must report CanClean=false consistent with PreviewBackupCleanup.");
+        Console.WriteLine("PASS: BUG-05 hardlink rejection across intra-dir, external, post-preview, and backup cleanup history.");
+
+        // BUG-06: Drive letter change blocked when active Win32 migration / backup / dev-cache env references target drive.
+        var b6Part = new PartitionResizeState
+        {
+            DiskNumber = 2,
+            PartitionNumber = 1,
+            DiskId = "disk-b6",
+            DevicePath = @"\\?\scsi#disk#b6",
+            PartitionId = "{11111111-2222-3333-4444-555555555555}",
+            Letter = "D:",
+            Offset = 1024L * 1024,
+            Bytes = 1024L * 1024 * 1024,
+            Eligible = true,
+            Boot = false,
+            Unencrypted = true,
+            HasPaging = false
+        };
+        Expect<InvalidOperationException>(() => ChangeDriveLetterPlan.Create(b6Part, 'E', new[] { 'E' },
+            letter => "盘符 " + letter + " 被活跃迁移占用"), "BUG-06: ChangeDriveLetterPlan.Create must fail-closed on active reference.");
+        bool b6VerifyFlag = false;
+        var b6Plan = ChangeDriveLetterPlan.Create(b6Part, 'E', new[] { 'E' },
+            letter => b6VerifyFlag ? "盘符 " + letter + " 在执行前被占用" : null);
+        b6VerifyFlag = true;
+        Expect<InvalidOperationException>(() => b6Plan.Verify(b6Part, new[] { 'E' }),
+            "BUG-06: ChangeDriveLetterPlan.Verify must re-check volume usage before execution.");
+
+        var b6Journal = Directory.CreateDirectory(Path.Combine(work, "b6-win32-journal")).FullName;
+        var b6CacheDir = Directory.CreateDirectory(Path.Combine(work, "b6-dev-caches")).FullName;
+        var b6Env = new P1MemoryEnvStore();
+        var b6Win32 = new Win32Migration(b6Journal, b5Scope, p => { });
+        var b6Caches = new DevCacheMigration(b6CacheDir, b6Env);
+        string testDrive = Path.GetPathRoot(work).Substring(0, 2);
+        char testDriveChar = testDrive[0];
+
+        // Case 1: active Win32 receipt pointing to testDrive destination (backup present).
+        var b6Id = Guid.NewGuid();
+        var b6Src = Directory.CreateDirectory(Path.Combine(b5Scope, "B6Src")).FullName;
+        var b6Dst = Directory.CreateDirectory(Path.Combine(work, "B6Dst")).FullName;
+        var b6Backup = Win32MigrationReceipt.WorkPath(b6Src, b6Id, "-backup");
+        Directory.CreateDirectory(b6Backup);
+        var b6ReceiptPath = Path.Combine(b6Journal, b6Id.ToString("N") + ".json");
+        var hex48a = new string('A', 48);
+        var hex48b = new string('B', 48);
+        var hex48c = new string('C', 48);
+        var b6Json = "{\"Id\":\"" + b6Id.ToString("D") + "\",\"AppKey\":\"CurrentUser|Registry64|b6-app\",\"Fingerprint\":\"fp\",\"Version\":\"1\",\"Publisher\":\"p\",\"Name\":\"B6App\",\"Source\":" +
+            JsonStringOrNull(b6Src) + ",\"Destination\":" + JsonStringOrNull(b6Dst) + ",\"SourceKey\":\"" + hex48a + "\",\"DestinationKey\":\"" + hex48b + "\",\"LinkKey\":\"" + hex48c + "\"}";
+        File.WriteAllText(b6ReceiptPath, b6Json);
+        var b6Block1 = DirectoryProtection.DriveLetterChangeBlock(testDrive, b6Win32, b6Caches);
+        Require(b6Block1 != null && b6Block1.Contains("B6App"),
+            "BUG-06: Active migration with backup on target drive must block drive-letter change.");
+
+        // Case 2: cleaned backup (.cleaned marker, live destination remains on target drive).
+        Directory.Delete(b6Backup);
+        File.WriteAllText(b6ReceiptPath + ".cleaned", "");
+        var b6Block2 = DirectoryProtection.DriveLetterChangeBlock(testDrive, b6Win32, b6Caches);
+        Require(b6Block2 != null && b6Block2.Contains("B6App") && b6Block2.Contains("副本已清理"),
+            "BUG-06: Cleaned migration with live destination on target drive must still block drive-letter change.");
+
+        // Case 3: interrupted cleanup / parked link.
+        File.Delete(b6ReceiptPath + ".cleaned");
+        var b6Cleaning = Win32MigrationReceipt.WorkPath(b6Src, b6Id, "-cleanup");
+        Directory.CreateDirectory(b6Cleaning);
+        var b6Block3 = DirectoryProtection.DriveLetterChangeBlock(testDrive, b6Win32, b6Caches);
+        Require(b6Block3 != null && b6Block3.Contains("B6App") && b6Block3.Contains("清理未完成"),
+            "BUG-06: Interrupted cleanup backup on target drive must block drive-letter change.");
+        Directory.Delete(b6Cleaning);
+
+        // Case 4: completed rollback (.restored marker, no backup/cleaning/parked/reparse).
+        File.WriteAllText(b6ReceiptPath + ".restored", "");
+        Require(DirectoryProtection.DriveLetterChangeBlock(testDrive, b6Win32, b6Caches) == null,
+            "BUG-06: Fully rolled-back migration must no longer block drive-letter change.");
+
+        // Case 5: DevCache env var pointing to target drive -> blocked; cleared -> allowed.
+        b6Env.Set("PIP_CACHE_DIR", testDriveChar + @":\DevCaches\pip");
+        Require(DirectoryProtection.DriveLetterChangeBlock(testDrive, b6Win32, b6Caches) != null,
+            "BUG-06: Active dev-cache env var on target drive must block drive-letter change.");
+        b6Env.Set("PIP_CACHE_DIR", null);
+        Require(DirectoryProtection.DriveLetterChangeBlock(testDrive, b6Win32, b6Caches) == null,
+            "BUG-06: Clearing dev-cache env var allows drive-letter change.");
+
+        // Case 6: Corrupted receipt JSON -> Fail-Closed blocked.
+        File.WriteAllText(Path.Combine(b6Journal, "bad-receipt.json"), "{broken");
+        Require(DirectoryProtection.DriveLetterChangeBlock(testDrive, b6Win32, b6Caches) != null,
+            "BUG-06: Corrupted receipt must fail-closed and block drive-letter change.");
+        Console.WriteLine("PASS: BUG-06 drive-letter change blocked by active migrations, uncleaned/cleaned backups, interrupted states, dev caches, and corrupt receipts.");
+
+        // BUG-07: Distinct 64/32-bit uninstall subkeys with same hive & id stay separate and trigger overlap checks; exact mirrors deduplicate.
+        var b7Apps = Inventory.MergeApps(new[]
+        {
+            new Inventory.RawAppRegistration { Hive = "LocalMachine", View = "Registry64", Id = "DualApp", Name = "DualApp", Publisher = "Acme", Version = "1.0", Location = @"C:\Apps\Dual64" },
+            new Inventory.RawAppRegistration { Hive = "LocalMachine", View = "Registry32", Id = "DualApp", Name = "DualApp", Publisher = "Acme", Version = "1.0", Location = @"C:\Apps\Dual32" },
+            new Inventory.RawAppRegistration { Hive = "CurrentUser", View = "Registry64", Id = "MirrorApp", Name = "MirrorApp", Publisher = "Acme", Version = "2.0", Location = @"C:\Apps\Mirror" },
+            new Inventory.RawAppRegistration { Hive = "CurrentUser", View = "Registry32", Id = "MirrorApp", Name = "MirrorApp", Publisher = "Acme", Version = "2.0", Location = @"C:\Apps\Mirror\" }
+        });
+        Require(b7Apps.Count == 3 &&
+            b7Apps.Any(a => a.Key == "LocalMachine|Registry64|DualApp" && a.Location == @"C:\Apps\Dual64") &&
+            b7Apps.Any(a => a.Key == "LocalMachine|Registry32|DualApp" && a.Location == @"C:\Apps\Dual32") &&
+            b7Apps.Count(a => a.Name == "MirrorApp") == 1,
+            "BUG-07: Different 64/32-bit InstallLocations must both be retained while exact mirror duplicates collapse to one.");
+        Expect<IOException>(() => Win32MigrationPlan.CheckConflicts(b7Apps, "LocalMachine|Registry64|DualApp", @"C:\Apps\Dual32\sub"),
+            "BUG-07: Conflict check must catch overlapping 32-bit sibling installation directory.");
+        Require(Win32MigrationPlan.MatchesAppKey("CurrentUser|Registry64|MirrorApp", "CurrentUser|MirrorApp") &&
+            !Win32MigrationPlan.MatchesAppKey("LocalMachine|Registry64|DualApp", "CurrentUser|DualApp"),
+            "BUG-07: Legacy 2-part receipt key must match unique 3-part key in the same hive.");
+        Console.WriteLine("PASS: BUG-07 uninstall view-aware keys preserve 64/32-bit siblings, deduplicate exact mirrors, and block overlap.");
+    }
+
+    private static void Round3MigrationChecks(string root)
+    {
+        var work = Path.Combine(root, "Round3MigrationChecks");
+        using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent())
+        {
+            var security = new System.Security.AccessControl.DirectorySecurity();
+            security.SetAccessRuleProtection(true, false);
+            security.SetOwner(identity.User);
+            security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(identity.User,
+                System.Security.AccessControl.FileSystemRights.FullControl,
+                System.Security.AccessControl.InheritanceFlags.ContainerInherit | System.Security.AccessControl.InheritanceFlags.ObjectInherit,
+                System.Security.AccessControl.PropagationFlags.None, System.Security.AccessControl.AccessControlType.Allow));
+            Directory.CreateDirectory(work, security);
+        }
+
+        // NEW-02 / BUG-05: Legacy backup with pre-existing internal hardlinks can safely roll back,
+        // but cannot be permanently cleaned, rejects external hardlinks & tampering, and new migrations still reject hardlinks.
+        var n2Journal = Directory.CreateDirectory(Path.Combine(work, "n2-journal")).FullName;
+        var n2Src = Directory.CreateDirectory(Path.Combine(work, "n2-app")).FullName;
+        var n2Dst = Directory.CreateDirectory(Path.Combine(work, "n2-dst")).FullName;
+        File.WriteAllText(Path.Combine(n2Src, "a.dat"), "legacy-hardlink-content");
+        var n2App = new InstalledApp { Key = "CurrentUser|Registry64|LegacyHL", Name = "LegacyHL", Publisher = "Acme", Version = "1.0", Location = n2Src };
+        var n2Apps = new[] { n2App };
+        var n2Mig = new Win32Migration(n2Journal, work, path => { });
+        var n2Plan = Win32MigrationPlan.Create(n2Apps, n2App.Key, "", n2Dst, CancellationToken.None);
+        var n2Receipt = n2Mig.Execute(n2Plan, token => n2Apps, CancellationToken.None, null);
+
+        // Turn backup into a legacy internal-hardlink backup (a.dat <-> b.dat) and mirror independent b.dat in Destination.
+        var bkpA = Path.Combine(n2Receipt.Backup, "a.dat");
+        var bkpB = Path.Combine(n2Receipt.Backup, "b.dat");
+        Require(CreateTestHardLink(bkpB, bkpA, IntPtr.Zero), "Create internal backup hardlink.");
+        File.WriteAllText(Path.Combine(n2Receipt.Destination, "b.dat"), "legacy-hardlink-content");
+        bool hasHl;
+        var legacyStamps = PortableCopy.ReadTreeStampsForLegacyBackup(n2Receipt.Backup, CancellationToken.None, out hasHl);
+        Require(hasHl, "Legacy backup reader must detect internal hardlinks.");
+        string legacyFp = PortableCopy.Fingerprint(legacyStamps);
+        var receiptJsonPath = Path.Combine(n2Journal, n2Receipt.Id.ToString("N") + ".json");
+        var legacyJson = "{" +
+            "\"Id\":\"" + n2Receipt.Id.ToString("D") + "\"," +
+            "\"AppKey\":" + JsonStringOrNull(n2Receipt.AppKey) + "," +
+            "\"Fingerprint\":" + JsonStringOrNull(legacyFp) + "," +
+            "\"Version\":" + JsonStringOrNull(n2Receipt.Version) + "," +
+            "\"Publisher\":" + JsonStringOrNull(n2Receipt.Publisher) + "," +
+            "\"Name\":" + JsonStringOrNull(n2Receipt.Name) + "," +
+            "\"Source\":" + JsonStringOrNull(n2Receipt.Source) + "," +
+            "\"Destination\":" + JsonStringOrNull(n2Receipt.Destination) + "," +
+            "\"SourceKey\":" + JsonStringOrNull(n2Receipt.SourceKey) + "," +
+            "\"DestinationKey\":" + JsonStringOrNull(n2Receipt.DestinationKey) + "," +
+            "\"LinkKey\":" + JsonStringOrNull(n2Receipt.LinkKey) + "}";
+        File.WriteAllText(receiptJsonPath, legacyJson);
+
+        var hist = n2Mig.History(token => n2Apps, CancellationToken.None).Single();
+        Require(hist.CanRollback && !hist.CanClean && hist.Status.Contains("旧版内部硬链接"),
+            "NEW-02: Legacy internal hardlink backup must allow rollback while blocking permanent cleanup.");
+        Expect<IOException>(() => n2Mig.PreviewBackupCleanup(hist, token => n2Apps, true, CancellationToken.None),
+            "NEW-02: Permanent backup cleanup must still reject multi-hardlink backup.");
+
+        // External hardlink added to backup -> must block rollback!
+        var extLink = Path.Combine(work, "n2-external-link.dat");
+        Require(CreateTestHardLink(extLink, bkpA, IntPtr.Zero), "Create external link to backup file.");
+        var histExt = n2Mig.History(token => n2Apps, CancellationToken.None).Single();
+        Require(!histExt.CanRollback, "NEW-02: External hardlink must block rollback in History.");
+        Expect<IOException>(() => n2Mig.Rollback(histExt, token => n2Apps, CancellationToken.None),
+            "NEW-02: External hardlink must block Rollback().");
+        File.Delete(extLink);
+
+        // Tampered content inside backup -> must block rollback!
+        File.WriteAllText(bkpA, "tampered");
+        Expect<IOException>(() => n2Mig.Rollback(hist, token => n2Apps, CancellationToken.None),
+            "NEW-02: Tampered backup content must block Rollback().");
+        File.WriteAllText(bkpA, "legacy-hardlink-content");
+
+        // Restored clean internal hardlink backup -> Rollback succeeds!
+        n2Mig.Rollback(hist, token => n2Apps, CancellationToken.None);
+        Require(File.Exists(Path.Combine(n2Src, "a.dat")) && File.Exists(Path.Combine(n2Src, "b.dat")) &&
+            !Directory.Exists(n2Receipt.Backup),
+            "NEW-02: Clean legacy internal-hardlink backup must roll back successfully.");
+        Console.WriteLine("PASS: NEW-02/BUG-05 legacy internal hardlink backup rolls back safely while keeping new migrations and cleanup strict.");
+
+        // NEW-03 / BUG-07: Win32 unique legacy 2-part receipt with '|' matches; ambiguous multi-view blocks.
+        var uniquePipe = new[] { new InstalledApp { Key = "CurrentUser|Registry64|Foo|Bar", Name = "P", Publisher = "A", Version = "1", Location = @"C:\P1" } };
+        Require(uniquePipe.Count(a => Win32MigrationPlan.MatchesAppKey(a.Key, "CurrentUser|Foo|Bar")) == 1,
+            "NEW-03: Unique 3-part key with '|' in ID must match legacy 2-part receipt.");
+        var ambigPipe = new[]
+        {
+            new InstalledApp { Key = "CurrentUser|Registry64|Foo|Bar", Name = "P", Publisher = "A", Version = "1", Location = @"C:\P64" },
+            new InstalledApp { Key = "CurrentUser|Registry32|Foo|Bar", Name = "P", Publisher = "A", Version = "1", Location = @"C:\P32" }
+        };
+        Require(ambigPipe.Count(a => Win32MigrationPlan.MatchesAppKey(a.Key, "CurrentUser|Foo|Bar")) == 2,
+            "NEW-03: Ambiguous multi-view match must return 2 candidates so callers Fail-Closed.");
+        Console.WriteLine("PASS: NEW-03/BUG-07 Win32 legacy receipt matching handles unique '|' ID and flags ambiguous multi-view.");
+
+        // BUG-06 remaining branch: DevCache rollback origin drive (PreviousValue & Source) blocks source drive letter change,
+        // and legacy Win32 receipt without .restored marker aligns History and DriveLetterChangeBlock.
+        char srcDriveChar = Char.ToUpperInvariant(Path.GetPathRoot(work)[0]);
+        string srcDrive = srcDriveChar + @":\";
+        char fakeDstDriveChar = srcDriveChar == 'Z' ? 'Y' : 'Z';
+        string fakeDstDrive = fakeDstDriveChar + @":\";
+        var b6DevDir = Directory.CreateDirectory(Path.Combine(work, "b6-dev-receipts")).FullName;
+        var b6DevEnv = new P1MemoryEnvStore();
+        var b6DevPaths = new DevCacheEnvironmentPaths { LocalAppData = work, UserProfile = work };
+        var b6Dev = new DevCacheMigration(b6DevDir, b6DevEnv, b6DevPaths);
+        var b6Rid = Guid.NewGuid().ToString("N");
+        var b6OriginJson = "{" +
+            "\"Id\":\"" + b6Rid + "\"," +
+            "\"ToolId\":\"pip\",\"ToolName\":\"pip\",\"EnvVar\":\"PIP_CACHE_DIR\"," +
+            "\"PreviousValue\":" + JsonStringOrNull(srcDrive + @"OldCache\pip") + "," +
+            "\"HadPreviousValue\":true," +
+            "\"Source\":" + JsonStringOrNull(srcDrive + @"SrcCache\pip") + "," +
+            "\"Destination\":" + JsonStringOrNull(fakeDstDrive + @"NewCache\pip") + "," +
+            "\"Bytes\":128,\"FileCount\":1,\"Status\":\"Active\"}";
+        File.WriteAllText(Path.Combine(b6DevDir, b6Rid + ".json"), b6OriginJson);
+        Require(DirectoryProtection.DriveLetterChangeBlock(srcDrive, null, b6Dev) != null,
+            "BUG-06: Source drive change must be blocked by DevCache receipt PreviousValue/Source.");
+        Require(DirectoryProtection.DriveLetterChangeBlock(fakeDstDrive, null, b6Dev) != null,
+            "BUG-06: Target drive change must be blocked by DevCache receipt Destination.");
+
+        // Legacy Win32 receipt without .restored marker: after rollback deletes .restored marker,
+        // backup/cleaning/parked are absent and Source identity matches -> both History & DriveLetterChangeBlock agree it's restored.
+        var restoredMarker = Path.Combine(n2Journal, n2Receipt.Id.ToString("N") + ".restored");
+        if (File.Exists(restoredMarker)) File.Delete(restoredMarker);
+        var legacyHist = n2Mig.History(token => n2Apps, CancellationToken.None).Single();
+        Require(legacyHist.Status == "已回滚", "BUG-06: Legacy receipt without .restored must inspect as 已回滚.");
+        Require(DirectoryProtection.DriveLetterChangeBlock(srcDrive, n2Mig, null) == null,
+            "BUG-06: Fully restored legacy Win32 receipt without .restored must not block source drive.");
+        Console.WriteLine("PASS: BUG-06 DevCache source/target origin drive protection and legacy restored receipt consistency.");
     }
 
     private static string JsonStringOrNull(string value)

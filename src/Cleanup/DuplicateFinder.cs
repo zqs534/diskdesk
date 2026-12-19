@@ -103,12 +103,15 @@ namespace DiskDesk
         private int consumed;
         public readonly DuplicateScanResult Scan;
         public readonly IReadOnlyList<DuplicateFileEntry> Files;
+        internal readonly HashSet<DuplicateFileEntry> OriginalSelected;
         public readonly long Bytes;
 
-        internal DuplicatePlan(DuplicateScanResult scan, List<DuplicateFileEntry> files)
+        internal DuplicatePlan(DuplicateScanResult scan, List<DuplicateFileEntry> files,
+            IEnumerable<DuplicateFileEntry> originalSelected = null)
         {
             Scan = scan;
             Files = new List<DuplicateFileEntry>(files).AsReadOnly();
+            OriginalSelected = new HashSet<DuplicateFileEntry>(originalSelected ?? files);
             Bytes = Files.Sum(file => file.Bytes);
         }
 
@@ -126,6 +129,8 @@ namespace DiskDesk
         public int Eligible { get; private set; }
         public int Skipped { get { return Selected - Eligible; } }
         public long EligibleBytes { get; private set; }
+        public readonly IReadOnlyList<DuplicateFileEntry> EligibleFiles;
+        public readonly DuplicatePlan ExecutionPlan;
         public readonly IReadOnlyList<string> Details;
 
         private readonly HashSet<DuplicateFileEntry> previewed;
@@ -136,12 +141,33 @@ namespace DiskDesk
         }
 
         public DuplicateDryRunResult(DuplicatePlan plan, int eligible, long eligibleBytes, List<string> details)
+            : this(plan, null, eligible, eligibleBytes, details)
+        {
+        }
+
+        public DuplicateDryRunResult(DuplicatePlan plan, List<DuplicateFileEntry> eligibleFiles, long eligibleBytes, List<string> details)
         {
             CompletedAt = DateTime.Now;
             previewed = new HashSet<DuplicateFileEntry>(plan.Files);
             Selected = previewed.Count;
+            var verifiedList = eligibleFiles != null ? new List<DuplicateFileEntry>(eligibleFiles) : new List<DuplicateFileEntry>();
+            EligibleFiles = verifiedList.AsReadOnly();
+            Eligible = verifiedList.Count;
+            EligibleBytes = eligibleBytes;
+            ExecutionPlan = verifiedList.Count > 0 ? new DuplicatePlan(plan.Scan, verifiedList, plan.OriginalSelected) : null;
+            Details = details.AsReadOnly();
+        }
+
+        private DuplicateDryRunResult(DuplicatePlan plan, List<DuplicateFileEntry> eligibleFiles, int eligible, long eligibleBytes, List<string> details)
+        {
+            CompletedAt = DateTime.Now;
+            previewed = new HashSet<DuplicateFileEntry>(plan.Files);
+            Selected = previewed.Count;
+            var verifiedList = eligibleFiles != null ? new List<DuplicateFileEntry>(eligibleFiles) : new List<DuplicateFileEntry>();
+            EligibleFiles = verifiedList.AsReadOnly();
             Eligible = eligible;
             EligibleBytes = eligibleBytes;
+            ExecutionPlan = verifiedList.Count > 0 ? new DuplicatePlan(plan.Scan, verifiedList, plan.OriginalSelected) : null;
             Details = details.AsReadOnly();
         }
     }
@@ -469,7 +495,7 @@ namespace DiskDesk
         public static DuplicateDryRunResult DryRun(DuplicatePlan plan, CancellationToken token)
         {
             if (plan == null) throw new ArgumentNullException("plan");
-            int eligible = 0;
+            var eligibleFiles = new List<DuplicateFileEntry>();
             long bytes = 0;
             var details = new List<string>();
             ProcessGroups(plan, token, false, null, (file, problem) =>
@@ -477,11 +503,11 @@ namespace DiskDesk
                 if (problem != null) details.Add(file.Path + "：" + problem);
                 else
                 {
-                    eligible++;
+                    eligibleFiles.Add(file);
                     bytes += file.Bytes;
                 }
             });
-            return new DuplicateDryRunResult(plan, eligible, bytes, details);
+            return new DuplicateDryRunResult(plan, eligibleFiles, bytes, details);
         }
 
         public static DuplicateDeleteOutcome Execute(DuplicatePlan plan, CancellationToken token, Action<string> progress = null, CleanupAuditLog auditLog = null)
@@ -548,7 +574,8 @@ namespace DiskDesk
         {
             token.ThrowIfCancellationRequested();
             var guarded = DirectoryProtection.ReadVerified(plan.Scan.Protection);
-            var selected = new HashSet<DuplicateFileEntry>(plan.Files);
+            var selected = new HashSet<DuplicateFileEntry>(plan.OriginalSelected);
+            foreach (var item in plan.Files) selected.Add(item);
             EnforceKeepOnePerGroup(plan.Scan, selected);
             var groups = plan.Scan.Groups.ToDictionary(g => g.HashHex, StringComparer.Ordinal);
             foreach (var batch in plan.Files.GroupBy(e => e.GroupHash, StringComparer.Ordinal))
@@ -613,7 +640,8 @@ namespace DiskDesk
         {
             if (String.IsNullOrWhiteSpace(name)) return false;
             var trimmed = name.Trim();
-            return String.Equals(trimmed, ".ssh", StringComparison.OrdinalIgnoreCase) ||
+            return String.Equals(trimmed, ".git", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(trimmed, ".ssh", StringComparison.OrdinalIgnoreCase) ||
                 String.Equals(trimmed, ".env", StringComparison.OrdinalIgnoreCase) ||
                 trimmed.StartsWith(".env.", StringComparison.OrdinalIgnoreCase);
         }
@@ -625,6 +653,8 @@ namespace DiskDesk
             for (int i = 0; i < parts.Length; i++)
             {
                 var part = parts[i];
+                if (String.Equals(part, ".git", StringComparison.OrdinalIgnoreCase))
+                    return "Git 版本控制元数据安全禁区 (.git)";
                 if (String.Equals(part, ".ssh", StringComparison.OrdinalIgnoreCase))
                     return "SSH 密钥安全禁区 (.ssh)";
                 if (String.Equals(part, ".env", StringComparison.OrdinalIgnoreCase) ||

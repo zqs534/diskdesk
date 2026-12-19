@@ -99,36 +99,81 @@ namespace DiskDesk
             return true;
         }
 
+        internal static string NormalizeRepoRoot(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) return null;
+            var full = Path.GetFullPath(path);
+            return full.Length > 3 ? full.TrimEnd('\\') : full;
+        }
+
+        private static string RepoPrefix(string normalizedRepo)
+        {
+            return normalizedRepo.EndsWith("\\", StringComparison.Ordinal) ? normalizedRepo : normalizedRepo + "\\";
+        }
+
         public static string FindEnclosingRepoRoot(string startDir)
         {
-            if (String.IsNullOrWhiteSpace(startDir)) return null;
+            string traversalError;
+            var repos = FindAllEnclosingRepoRoots(startDir, out traversalError);
+            if (!String.IsNullOrEmpty(traversalError)) return null;
+            return repos.Count > 0 ? repos[0] : null;
+        }
+
+        public static List<string> FindAllEnclosingRepoRoots(string startDir, out string traversalError)
+        {
+            return FindAllEnclosingRepoRootsCore(startDir, path => GetFileAttributes(@"\\?\" + path),
+                () => Marshal.GetLastWin32Error(), out traversalError);
+        }
+
+        internal static List<string> FindAllEnclosingRepoRootsCore(string startDir,
+            Func<string, uint> getAttrs, Func<int> getLastError, out string traversalError)
+        {
+            traversalError = null;
+            var repos = new List<string>();
+            if (String.IsNullOrWhiteSpace(startDir)) return repos;
             string cursor;
             try
             {
-                cursor = Path.GetFullPath(startDir).TrimEnd('\\');
+                cursor = NormalizeRepoRoot(startDir);
             }
             catch (Exception)
             {
-                return null;
+                traversalError = "无法规范化目录路径以核实外层 Git 仓库状态，已按安全策略禁止删除";
+                return repos;
             }
 
-            while (!String.IsNullOrEmpty(cursor) && cursor.Length > 3)
+            while (!String.IsNullOrEmpty(cursor))
             {
-                uint curAttrs = GetFileAttributes(@"\\?\" + cursor);
+                uint curAttrs = getAttrs(cursor);
                 if (curAttrs == InvalidAttributes || (curAttrs & LinkOrCloudAttributes) != 0 || (curAttrs & DirectoryAttribute) == 0)
-                    return null;
+                {
+                    traversalError = "无法安全遍历祖先目录核实外层 Git 仓库状态：" + cursor;
+                    return repos;
+                }
 
                 var dotGit = Path.Combine(cursor, ".git");
-                uint gitAttrs = GetFileAttributes(@"\\?\" + dotGit);
+                uint gitAttrs = getAttrs(dotGit);
                 if (gitAttrs != InvalidAttributes)
-                    return cursor;
+                {
+                    repos.Add(cursor);
+                }
+                else
+                {
+                    int err = getLastError();
+                    if (err != 2 && err != 3)
+                    {
+                        traversalError = "无法确认祖先目录是否存在 Git 仓库（错误 " + err + "）：" + cursor;
+                        return repos;
+                    }
+                }
 
+                if (cursor.Length <= 3) break;
                 var parent = Path.GetDirectoryName(cursor);
                 if (String.IsNullOrEmpty(parent) || String.Equals(parent, cursor, StringComparison.OrdinalIgnoreCase))
                     break;
-                cursor = parent.TrimEnd('\\');
+                cursor = NormalizeRepoRoot(parent);
             }
-            return null;
+            return repos;
         }
 
         public static bool TryResolveGitDirectory(string repoRoot, out string gitDir, out string error)
@@ -137,7 +182,7 @@ namespace DiskDesk
             error = null;
             if (String.IsNullOrWhiteSpace(repoRoot)) return false;
 
-            var normalizedRepo = repoRoot.TrimEnd('\\');
+            var normalizedRepo = NormalizeRepoRoot(repoRoot);
             var dotGit = Path.Combine(normalizedRepo, ".git");
             uint attrs = GetFileAttributes(@"\\?\" + dotGit);
             if (attrs == InvalidAttributes) return false;
@@ -231,7 +276,7 @@ namespace DiskDesk
         public static GitIndexSnapshot ReadForRepo(string repoRoot)
         {
             if (String.IsNullOrWhiteSpace(repoRoot)) return GitIndexSnapshot.None();
-            var normalizedRepo = repoRoot.TrimEnd('\\');
+            var normalizedRepo = NormalizeRepoRoot(repoRoot);
 
             string gitDir;
             string resolveError;
@@ -310,7 +355,8 @@ namespace DiskDesk
             if ((long)entryCount * 64L > entriesEnd - 12L)
                 return GitIndexSnapshot.Unverifiable(repoRoot, ".git/index 条目数量异常或文件已截断，已禁止删除");
 
-            var normalizedRepo = repoRoot.TrimEnd('\\');
+            var normalizedRepo = NormalizeRepoRoot(repoRoot);
+            var repoPrefix = RepoPrefix(normalizedRepo);
             var trackedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var trackedDirs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
@@ -366,10 +412,10 @@ namespace DiskDesk
 
                         var dir = Path.GetDirectoryName(full);
                         while (!String.IsNullOrEmpty(dir) &&
-                            dir.Length > normalizedRepo.Length &&
-                            dir.StartsWith(normalizedRepo + "\\", StringComparison.OrdinalIgnoreCase))
+                            dir.Length >= repoPrefix.Length &&
+                            dir.StartsWith(repoPrefix, StringComparison.OrdinalIgnoreCase))
                         {
-                            var normDir = dir.TrimEnd('\\');
+                            var normDir = NormalizeRepoRoot(dir);
                             if (!trackedDirs.ContainsKey(normDir))
                                 trackedDirs[normDir] = relWin;
                             var next = Path.GetDirectoryName(normDir);
@@ -466,18 +512,17 @@ namespace DiskDesk
         private static bool IsPlainDirectoryHierarchy(string dirPath)
         {
             if (String.IsNullOrWhiteSpace(dirPath)) return false;
-            var trimmed = dirPath.TrimEnd('\\');
-            if (trimmed.Length <= 3) return false;
-            var cursor = trimmed;
-            while (!String.IsNullOrEmpty(cursor) && cursor.Length > 3)
+            var cursor = NormalizeRepoRoot(dirPath);
+            while (!String.IsNullOrEmpty(cursor))
             {
                 uint attrs = GetFileAttributes(@"\\?\" + cursor);
                 if (attrs == InvalidAttributes || (attrs & LinkOrCloudAttributes) != 0 || (attrs & DirectoryAttribute) == 0)
                     return false;
+                if (cursor.Length <= 3) break;
                 var parent = Path.GetDirectoryName(cursor);
                 if (String.IsNullOrEmpty(parent) || String.Equals(parent, cursor, StringComparison.OrdinalIgnoreCase))
                     break;
-                cursor = parent.TrimEnd('\\');
+                cursor = NormalizeRepoRoot(parent);
             }
             return true;
         }

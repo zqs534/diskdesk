@@ -59,8 +59,17 @@ namespace DiskDesk
         public long BeforeFiles { get; set; }
         public long AfterFiles { get; set; }
         public int Depth { get; set; }
-        public long DeltaBytes { get { return Kind == DirectoryDeltaKind.Matched ? AfterBytes - BeforeBytes : 0; } }
-        public long DeltaFiles { get { return Kind == DirectoryDeltaKind.Matched ? AfterFiles - BeforeFiles : 0; } }
+        public ulong DeltaMagnitude
+        {
+            get
+            {
+                return AfterBytes >= BeforeBytes
+                    ? unchecked((ulong)(AfterBytes - BeforeBytes))
+                    : unchecked((ulong)(BeforeBytes - AfterBytes));
+            }
+        }
+        public long DeltaBytes { get { return Kind == DirectoryDeltaKind.Matched ? unchecked(AfterBytes - BeforeBytes) : 0; } }
+        public long DeltaFiles { get { return Kind == DirectoryDeltaKind.Matched ? unchecked(AfterFiles - BeforeFiles) : 0; } }
         public string BeforeSize
         {
             get
@@ -83,9 +92,8 @@ namespace DiskDesk
             {
                 if (Kind == DirectoryDeltaKind.EnteredTopList) return "新进入前 200（原体积未收录/低于门槛）";
                 if (Kind == DirectoryDeltaKind.ExitedTopList) return "移出前 200（本次未收录）";
-                long delta = DeltaBytes;
-                if (delta > 0) return "+" + Units.Size(delta);
-                if (delta < 0) return "−" + Units.Size(-delta);
+                if (AfterBytes > BeforeBytes) return "+" + Units.Size(DeltaMagnitude);
+                if (AfterBytes < BeforeBytes) return "−" + Units.Size(DeltaMagnitude);
                 return "0 B";
             }
         }
@@ -97,9 +105,8 @@ namespace DiskDesk
                     return "新进入前 200（原体积未收录/低于门槛，现 " + AfterBytes.ToString("N0") + " 字节）";
                 if (Kind == DirectoryDeltaKind.ExitedTopList)
                     return "移出前 200（本次未收录，原 " + BeforeBytes.ToString("N0") + " 字节）";
-                long delta = DeltaBytes;
-                string sign = delta > 0 ? "+" : delta < 0 ? "−" : "";
-                return sign + Math.Abs(delta).ToString("N0") + " 字节（原 "
+                string sign = AfterBytes > BeforeBytes ? "+" : AfterBytes < BeforeBytes ? "−" : "";
+                return sign + DeltaMagnitude.ToString("N0") + " 字节（原 "
                     + BeforeBytes.ToString("N0") + " → 现 " + AfterBytes.ToString("N0") + "）";
             }
         }
@@ -321,9 +328,74 @@ namespace DiskDesk
             catch (System.Runtime.InteropServices.COMException) { result.Notes.Add("系统查询未能完成：" + label + "。"); }
         }
 
-        public static List<InstalledApp> ReadApps(CancellationToken token, List<string> notes = null)
+        internal sealed class RawAppRegistration
+        {
+            public string Hive { get; set; }
+            public string View { get; set; }
+            public string Id { get; set; }
+            public string Name { get; set; }
+            public string Publisher { get; set; }
+            public string Version { get; set; }
+            public string Location { get; set; }
+        }
+
+        internal static List<InstalledApp> MergeApps(IEnumerable<RawAppRegistration> rawEntries)
         {
             var apps = new Dictionary<string, InstalledApp>(StringComparer.OrdinalIgnoreCase);
+            var seenMirrors = new Dictionary<string, List<InstalledApp>>(StringComparer.OrdinalIgnoreCase);
+            if (rawEntries == null) return new List<InstalledApp>();
+
+            foreach (var raw in rawEntries)
+            {
+                if (raw == null) continue;
+                var name = (raw.Name ?? "").Trim();
+                if (name.Length == 0) continue;
+                var publisher = (raw.Publisher ?? "").Trim();
+                var version = (raw.Version ?? "").Trim();
+                var location = (raw.Location ?? "").Trim();
+                var view = String.IsNullOrWhiteSpace(raw.View) ? "Default" : raw.View.Trim();
+                var hive = (raw.Hive ?? "").Trim();
+                var id = raw.Id ?? "";
+                var fullKey = hive + "|" + view + "|" + id;
+                var mirrorKey = hive + "|" + id;
+                var normLoc = Win32MigrationPlan.Normalize(location) ?? location;
+
+                if (apps.ContainsKey(fullKey) && (location.Length == 0 || apps[fullKey].Location.Length != 0))
+                    continue;
+
+                List<InstalledApp> siblings;
+                if (seenMirrors.TryGetValue(mirrorKey, out siblings))
+                {
+                    bool isExactMirror = siblings.Any(existing =>
+                        !String.Equals(existing.Key, fullKey, StringComparison.OrdinalIgnoreCase) &&
+                        String.Equals(existing.Name ?? "", name, StringComparison.OrdinalIgnoreCase) &&
+                        String.Equals(existing.Publisher ?? "", publisher, StringComparison.OrdinalIgnoreCase) &&
+                        String.Equals(existing.Version ?? "", version, StringComparison.OrdinalIgnoreCase) &&
+                        String.Equals(Win32MigrationPlan.Normalize(existing.Location) ?? (existing.Location ?? ""), normLoc, StringComparison.OrdinalIgnoreCase));
+                    if (isExactMirror) continue;
+                }
+
+                var entry = new InstalledApp
+                {
+                    Key = fullKey, Name = name, Publisher = publisher,
+                    Version = version, Location = location
+                };
+                apps[fullKey] = entry;
+                if (!seenMirrors.TryGetValue(mirrorKey, out siblings))
+                {
+                    siblings = new List<InstalledApp>();
+                    seenMirrors[mirrorKey] = siblings;
+                }
+                siblings.RemoveAll(existing => String.Equals(existing.Key, fullKey, StringComparison.OrdinalIgnoreCase));
+                siblings.Add(entry);
+            }
+
+            return apps.Values.OrderBy(app => app.Name, StringComparer.CurrentCultureIgnoreCase).ThenBy(app => app.Key).ToList();
+        }
+
+        public static List<InstalledApp> ReadApps(CancellationToken token, List<string> notes = null)
+        {
+            var raw = new List<RawAppRegistration>();
             var views = Environment.Is64BitOperatingSystem
                 ? new[] { RegistryView.Registry64, RegistryView.Registry32 }
                 : new[] { RegistryView.Default };
@@ -347,15 +419,16 @@ namespace DiskDesk
                                     if (app == null || Object.Equals(app.GetValue("SystemComponent"), 1)) continue;
                                     var name = Convert.ToString(app.GetValue("DisplayName")).Trim();
                                     if (name.Length == 0) continue;
-                                    var publisher = Convert.ToString(app.GetValue("Publisher")).Trim();
-                                    var key = hive + "|" + id;
-                                    var location = Convert.ToString(app.GetValue("InstallLocation")).Trim();
-                                    if (apps.ContainsKey(key) && (location.Length == 0 || apps[key].Location.Length != 0)) continue;
-                                    apps[key] = new InstalledApp
+                                    raw.Add(new RawAppRegistration
                                     {
-                                        Key = key, Name = name, Publisher = publisher,
-                                        Version = Convert.ToString(app.GetValue("DisplayVersion")).Trim(), Location = location
-                                    };
+                                        Hive = hive.ToString(),
+                                        View = view.ToString(),
+                                        Id = id,
+                                        Name = name,
+                                        Publisher = Convert.ToString(app.GetValue("Publisher")).Trim(),
+                                        Version = Convert.ToString(app.GetValue("DisplayVersion")).Trim(),
+                                        Location = Convert.ToString(app.GetValue("InstallLocation")).Trim()
+                                    });
                                 }
                             }
                             catch (UnauthorizedAccessException) { if (notes != null) notes.Add("有一条软件登记因权限无法读取。"); }
@@ -366,7 +439,7 @@ namespace DiskDesk
                 catch (UnauthorizedAccessException) { if (notes != null) notes.Add("部分软件登记范围无法读取。"); }
                 catch (System.Security.SecurityException) { if (notes != null) notes.Add("部分软件登记范围无法读取。"); }
             }
-            return apps.Values.OrderBy(app => app.Name, StringComparer.CurrentCultureIgnoreCase).ThenBy(app => app.Key).ToList();
+            return MergeApps(raw);
         }
 
         private static string Text(ManagementBaseObject row, string field) { return Convert.ToString(row[field]).Trim(); }
@@ -390,7 +463,7 @@ namespace DiskDesk
 
         public static bool CanReuseScan(ScanResult scan, string targetDrive)
         {
-            if (scan == null || scan.Tree == null || String.IsNullOrWhiteSpace(scan.Root) || String.IsNullOrWhiteSpace(targetDrive))
+            if (scan == null || scan.Stale || scan.Tree == null || String.IsNullOrWhiteSpace(scan.Root) || String.IsNullOrWhiteSpace(targetDrive))
                 return false;
             var scanRoot = NormalizeDirectoryRoot(scan.Root);
             var desiredRoot = NormalizeDirectoryRoot(targetDrive);
@@ -478,6 +551,11 @@ namespace DiskDesk
                         d.Partitions.Any(part => part == null)) ||
                     (snapshot.Directories != null && snapshot.Directories.Any(d => d == null)))
                     throw new InvalidDataException("快照存在缺失的记录、无效的分区列表或重复的标识。");
+                if (snapshot.MemoryBytes < 0 ||
+                    snapshot.Volumes.Any(v => v.Total < 0 || v.Free < 0) ||
+                    snapshot.Disks.Any(d => d.Bytes < 0 || d.Partitions.Any(part => part.Bytes < 0 || part.Offset < 0)) ||
+                    (snapshot.Directories != null && snapshot.Directories.Any(d => d.Bytes < 0 || d.FileCount < 0 || d.Depth < 0)))
+                    throw new InvalidDataException("快照包含非法负数容量或计数。");
                 return snapshot;
             }
         }
@@ -514,24 +592,104 @@ namespace DiskDesk
             diff.GeneralChanges.AddRange(diskChanges);
 
             var oldApps = before.Apps.ToDictionary(app => app.Key, StringComparer.OrdinalIgnoreCase);
+            var matchedPairs = new List<Tuple<InstalledApp, InstalledApp, bool>>();
+            var unmatchedAfter = new List<InstalledApp>();
+
+            // Phase 1: exact stable Key matching (order-independent)
             foreach (var app in after.Apps)
             {
                 InstalledApp previous;
-                if (!oldApps.TryGetValue(app.Key, out previous))
+                if (oldApps.TryGetValue(app.Key, out previous))
                 {
-                    var matches = oldApps.Values.Where(old => old.Name == app.Name && old.Publisher == app.Publisher).Take(2).ToArray();
-                    if (matches.Length == 1 && after.Apps.Count(other => other.Name == app.Name && other.Publisher == app.Publisher) == 1)
-                        previous = matches[0];
+                    oldApps.Remove(previous.Key);
+                    matchedPairs.Add(Tuple.Create(previous, app, true));
                 }
-                if (previous == null) diff.AppChanges.Add("新增软件 · " + app.Name);
                 else
                 {
-                    Change(diff.AppChanges, app.Name + " 版本", previous.Version, app.Version);
-                    Change(diff.AppChanges, app.Name + " 安装路径", previous.Location, app.Location);
-                    oldApps.Remove(previous.Key);
+                    unmatchedAfter.Add(app);
                 }
             }
-            foreach (var app in oldApps.Values.OrderBy(app => app.Name)) diff.AppChanges.Add("移除软件 · " + app.Name);
+
+            // Phase 1.5: unique cross-version 2-part <-> 3-part key matching on unmatched leftovers only
+            unmatchedAfter.Sort((a, b) => String.Compare(a.Key, b.Key, StringComparison.OrdinalIgnoreCase));
+            var afterPhase15 = new List<InstalledApp>();
+            foreach (var app in unmatchedAfter)
+            {
+                var keyMatches = oldApps.Values
+                    .Where(old => KeysCrossVersionMatch(old.Key, app.Key))
+                    .Take(2)
+                    .ToArray();
+                if (keyMatches.Length == 1 &&
+                    unmatchedAfter.Count(other => KeysCrossVersionMatch(keyMatches[0].Key, other.Key)) == 1)
+                {
+                    oldApps.Remove(keyMatches[0].Key);
+                    matchedPairs.Add(Tuple.Create(keyMatches[0], app, true));
+                }
+                else
+                {
+                    afterPhase15.Add(app);
+                }
+            }
+            unmatchedAfter = afterPhase15;
+
+            // Phase 2: unique Name + Publisher fallback on unmatched leftovers only
+            unmatchedAfter.Sort((a, b) =>
+            {
+                int byName = String.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+                if (byName != 0) return byName;
+                int byPub = String.Compare(a.Publisher, b.Publisher, StringComparison.OrdinalIgnoreCase);
+                if (byPub != 0) return byPub;
+                return String.Compare(a.Key, b.Key, StringComparison.OrdinalIgnoreCase);
+            });
+            var addedApps = new List<InstalledApp>();
+            foreach (var app in unmatchedAfter)
+            {
+                var matches = oldApps.Values
+                    .Where(old => String.Equals(old.Name, app.Name, StringComparison.Ordinal) &&
+                        String.Equals(old.Publisher, app.Publisher, StringComparison.Ordinal))
+                    .Take(2)
+                    .ToArray();
+                if (matches.Length == 1 &&
+                    unmatchedAfter.Count(other => String.Equals(other.Name, app.Name, StringComparison.Ordinal) &&
+                        String.Equals(other.Publisher, app.Publisher, StringComparison.Ordinal)) == 1)
+                {
+                    oldApps.Remove(matches[0].Key);
+                    matchedPairs.Add(Tuple.Create(matches[0], app, false));
+                }
+                else
+                {
+                    addedApps.Add(app);
+                }
+            }
+
+            matchedPairs.Sort((a, b) =>
+            {
+                int byName = String.Compare(a.Item2.Name, b.Item2.Name, StringComparison.OrdinalIgnoreCase);
+                if (byName != 0) return byName;
+                return String.Compare(a.Item2.Key, b.Item2.Key, StringComparison.OrdinalIgnoreCase);
+            });
+            foreach (var pair in matchedPairs)
+            {
+                var previous = pair.Item1;
+                var app = pair.Item2;
+                if (pair.Item3 && !String.Equals(previous.Name, app.Name, StringComparison.Ordinal))
+                    Change(diff.AppChanges, app.Key + " 软件名称", previous.Name, app.Name);
+                Change(diff.AppChanges, app.Name + " 版本", previous.Version, app.Version);
+                Change(diff.AppChanges, app.Name + " 安装路径", previous.Location, app.Location);
+            }
+
+            addedApps.Sort((a, b) =>
+            {
+                int byName = String.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+                if (byName != 0) return byName;
+                return String.Compare(a.Key, b.Key, StringComparison.OrdinalIgnoreCase);
+            });
+            foreach (var app in addedApps) diff.AppChanges.Add("新增软件 · " + app.Name);
+
+            foreach (var app in oldApps.Values
+                .OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(a => a.Key, StringComparer.OrdinalIgnoreCase))
+                diff.AppChanges.Add("移除软件 · " + app.Name);
 
             var systemHeaderCount = diff.GeneralChanges.Count - diskChanges.Count;
             for (int i = 0; i < systemHeaderCount; i++) diff.AllChanges.Add(diff.GeneralChanges[i]);
@@ -541,6 +699,18 @@ namespace DiskDesk
 
             CompareDirectories(diff, before, after);
             return diff;
+        }
+
+        private static bool KeysCrossVersionMatch(string keyA, string keyB)
+        {
+            string hiveA, viewA, idA;
+            string hiveB, viewB, idB;
+            if (!Win32MigrationPlan.TrySplitAppKey(keyA, out hiveA, out viewA, out idA) ||
+                !Win32MigrationPlan.TrySplitAppKey(keyB, out hiveB, out viewB, out idB))
+                return false;
+            if ((viewA == null) == (viewB == null)) return false;
+            return String.Equals(hiveA, hiveB, StringComparison.OrdinalIgnoreCase) &&
+                String.Equals(idA, idB, StringComparison.OrdinalIgnoreCase);
         }
 
         private static void CompareDirectories(SnapshotDiff diff, Snapshot before, Snapshot after)
@@ -572,16 +742,18 @@ namespace DiskDesk
             var priorMap = BuildDirectoryMap(before.Directories);
             var currentMap = BuildDirectoryMap(after.Directories);
 
-            foreach (var current in currentMap.Values)
+            foreach (var kv in currentMap)
             {
+                var pathKey = kv.Key;
+                var current = kv.Value;
                 DirectorySummary prior;
-                if (!priorMap.TryGetValue(current.Path, out prior))
+                if (!priorMap.TryGetValue(pathKey, out prior))
                 {
                     if (current.Bytes > 0)
                     {
                         diff.AddedLargeDirectories.Add(new DirectoryDelta
                         {
-                            Path = current.Path,
+                            Path = pathKey,
                             Kind = DirectoryDeltaKind.EnteredTopList,
                             BeforeBytes = 0,
                             AfterBytes = current.Bytes,
@@ -592,12 +764,11 @@ namespace DiskDesk
                     }
                     continue;
                 }
-                priorMap.Remove(current.Path);
-                long delta = current.Bytes - prior.Bytes;
-                if (delta == 0) continue;
+                priorMap.Remove(pathKey);
+                if (current.Bytes == prior.Bytes) continue;
                 var entry = new DirectoryDelta
                 {
-                    Path = current.Path,
+                    Path = pathKey,
                     Kind = DirectoryDeltaKind.Matched,
                     BeforeBytes = prior.Bytes,
                     AfterBytes = current.Bytes,
@@ -605,16 +776,17 @@ namespace DiskDesk
                     AfterFiles = current.FileCount,
                     Depth = current.Depth
                 };
-                if (delta > 0) diff.SurgingDirectories.Add(entry);
+                if (current.Bytes > prior.Bytes) diff.SurgingDirectories.Add(entry);
                 else diff.ShrunkDirectories.Add(entry);
             }
 
-            foreach (var removed in priorMap.Values)
+            foreach (var kv in priorMap)
             {
+                var removed = kv.Value;
                 if (removed.Bytes <= 0) continue;
                 diff.ExitedLargeDirectories.Add(new DirectoryDelta
                 {
-                    Path = removed.Path,
+                    Path = kv.Key,
                     Kind = DirectoryDeltaKind.ExitedTopList,
                     BeforeBytes = removed.Bytes,
                     AfterBytes = 0,
@@ -626,7 +798,7 @@ namespace DiskDesk
 
             diff.SurgingDirectories.Sort((a, b) =>
             {
-                int cmp = b.DeltaBytes.CompareTo(a.DeltaBytes);
+                int cmp = b.DeltaMagnitude.CompareTo(a.DeltaMagnitude);
                 return cmp != 0 ? cmp : String.Compare(a.Path, b.Path, StringComparison.OrdinalIgnoreCase);
             });
             diff.AddedLargeDirectories.Sort((a, b) =>
@@ -636,7 +808,7 @@ namespace DiskDesk
             });
             diff.ShrunkDirectories.Sort((a, b) =>
             {
-                int cmp = Math.Abs(b.DeltaBytes).CompareTo(Math.Abs(a.DeltaBytes));
+                int cmp = b.DeltaMagnitude.CompareTo(a.DeltaMagnitude);
                 return cmp != 0 ? cmp : String.Compare(a.Path, b.Path, StringComparison.OrdinalIgnoreCase);
             });
             diff.ExitedLargeDirectories.Sort((a, b) =>
@@ -652,10 +824,33 @@ namespace DiskDesk
             foreach (var item in items)
             {
                 if (item == null || String.IsNullOrWhiteSpace(item.Path)) continue;
-                var key = item.Path.Trim();
+                var key = NormalizeDirectoryPath(item.Path);
+                if (String.IsNullOrEmpty(key)) continue;
                 if (!map.ContainsKey(key)) map[key] = item;
             }
             return map;
+        }
+
+        private static string NormalizeDirectoryPath(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) return "";
+            var normalized = path.Trim().Replace('/', '\\');
+            while (normalized.IndexOf("\\\\", StringComparison.Ordinal) >= 0)
+            {
+                if (normalized.StartsWith("\\\\", StringComparison.Ordinal))
+                {
+                    var tail = normalized.Substring(2);
+                    while (tail.IndexOf("\\\\", StringComparison.Ordinal) >= 0)
+                        tail = tail.Replace("\\\\", "\\");
+                    normalized = "\\\\" + tail;
+                    break;
+                }
+                normalized = normalized.Replace("\\\\", "\\");
+            }
+            var rootCandidate = normalized.TrimEnd('\\');
+            if (rootCandidate.Length == 2 && Char.IsLetter(rootCandidate[0]) && rootCandidate[1] == ':')
+                return rootCandidate.ToUpperInvariant() + "\\";
+            return rootCandidate;
         }
 
         private static string NormalizeDirectoryRoot(string root)

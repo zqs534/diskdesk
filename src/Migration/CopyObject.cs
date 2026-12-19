@@ -34,6 +34,7 @@ namespace DiskDesk
         private uint links;
 
         public string Key { get { return identity.Volume.ToString("X16") + identity.High.ToString("X16") + identity.Low.ToString("X16"); } }
+        internal uint Links { get { return links; } }
 
         public bool SameObject(CopyObject other)
         {

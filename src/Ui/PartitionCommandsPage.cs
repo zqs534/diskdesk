@@ -174,7 +174,8 @@ namespace DiskDesk
                 letterPlan = await Task.Run(() =>
                 {
                     var state = DiskLayout.ReadResizeState(source, CancellationToken.None);
-                    return ChangeDriveLetterPlan.Create(state, target, PartitionCommands.AvailableLetters(DiskLayout.ReadDisks(CancellationToken.None)));
+                    return ChangeDriveLetterPlan.Create(state, target, PartitionCommands.AvailableLetters(DiskLayout.ReadDisks(CancellationToken.None)),
+                        letter => DirectoryProtection.DriveLetterChangeBlock(letter, win32Migration, devCacheMigration));
                 });
                 return "磁盘 " + letterPlan.DiskNumber + " · " + source + " → " + target + ": · 分区容量 " + Units.Size(letterPlan.Bytes);
             });
@@ -219,8 +220,8 @@ namespace DiskDesk
             finally
             {
                 nativeBusy = nativeApplying = false;
-                if (!closed && applying) LoadLayout();
-                else if (!closed && page == "磁盘分区") Render();
+                if (!closed && applying) LoadLayout(true);
+                else if (!closed) Render();
             }
         }
     }

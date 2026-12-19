@@ -208,6 +208,8 @@ namespace DiskDesk
             await RunWin32Check("正在重新核对并清理回滚副本…", async token =>
             {
                 var result = await Task.Run(() => win32Migration.CleanBackup(plan, readWin32Apps, true, token), token);
+                if (result.DeletedFiles > 0 || result.DeletedDirectories > 0 || result.Completed)
+                    InvalidateDriveScanCache(plan.Folder);
                 var text = result.Completed ? "回滚副本已清理。" : result.Problem + "\n剩余目录  " + result.RemainingFolder;
                 text += "\n已删除 " + result.DeletedFiles.ToString("N0") + " 个文件。";
                 if (result.FreeSpaceChange.HasValue)
@@ -247,9 +249,17 @@ namespace DiskDesk
             });
             await RunWin32Check("正在复核和复制 Win32 软件…", async token =>
             {
-                var receipt = await Task.Run(() => win32Migration.Execute(plan, readWin32Apps, token, ((IProgress<string>)progress).Report), token);
-                selectedReceiptId = receipt.Id;
-                return "Win32 迁移完成。\n目标目录  " + receipt.Destination + "\n回滚副本  " + receipt.Backup;
+                try
+                {
+                    var receipt = await Task.Run(() => win32Migration.Execute(plan, readWin32Apps, token, ((IProgress<string>)progress).Report), token);
+                    selectedReceiptId = receipt.Id;
+                    return "Win32 迁移完成。\n目标目录  " + receipt.Destination + "\n回滚副本  " + receipt.Backup;
+                }
+                finally
+                {
+                    InvalidateDriveScanCache(plan.Source);
+                    InvalidateDriveScanCache(plan.Destination);
+                }
             }, applying: true);
         }
 
@@ -266,8 +276,16 @@ namespace DiskDesk
             win32CleanupPlan = null;
             await RunWin32Check("正在恢复原安装目录…", async token =>
             {
-                await Task.Run(() => win32Migration.Rollback(receipt, readWin32Apps, token), token);
-                return "Win32 回滚完成。目标目录已保留。";
+                try
+                {
+                    await Task.Run(() => win32Migration.Rollback(receipt, readWin32Apps, token), token);
+                    return "Win32 回滚完成。目标目录已保留。";
+                }
+                finally
+                {
+                    InvalidateDriveScanCache(receipt.Source);
+                    InvalidateDriveScanCache(receipt.Destination);
+                }
             }, applying: true);
         }
 
@@ -351,7 +369,7 @@ namespace DiskDesk
             win32Applying = false;
             win32Operation = null;
             operation.Dispose();
-            if (!closed && page == "软件迁移") Render();
+            if (!closed) Render();
         }
 
         private sealed class Win32Choice

@@ -422,6 +422,54 @@ namespace DiskDesk
             return list;
         }
 
+        internal IReadOnlyList<string> DescribeActiveDriveReferences(char driveLetter)
+        {
+            char targetDrive = Char.ToUpperInvariant(driveLetter);
+            var hits = new List<string>();
+            foreach (var item in ReadProtectedReceipts())
+            {
+                if (IsPathOnDrive(item.Destination, targetDrive))
+                    hits.Add("开发缓存 " + item.ToolName + "（" + item.EnvVar + " -> " + item.Destination + "）");
+                if (item.HadPreviousValue && !String.IsNullOrWhiteSpace(item.PreviousValue))
+                {
+                    var prevPath = item.PreviousValue.Trim().Trim('"');
+                    if (IsPathOnDrive(prevPath, targetDrive))
+                        hits.Add("开发缓存 " + item.ToolName + "（回滚原环境变量 " + item.EnvVar + " -> " + prevPath + "）");
+                }
+                if (!String.IsNullOrWhiteSpace(item.Source))
+                {
+                    var srcPath = item.Source.Trim().Trim('"');
+                    if (IsPathOnDrive(srcPath, targetDrive))
+                        hits.Add("开发缓存 " + item.ToolName + "（原缓存目录 " + srcPath + "）");
+                }
+            }
+            for (int i = 0; i < SupportedSpecs.Length; i++)
+            {
+                var spec = SupportedSpecs[i];
+                var current = envStore.Get(spec.EnvVar);
+                if (!String.IsNullOrWhiteSpace(current))
+                {
+                    var trimmed = current.Trim().Trim('"');
+                    if (IsPathOnDrive(trimmed, targetDrive))
+                    {
+                        var desc = "开发缓存环境变量 " + spec.EnvVar + " -> " + trimmed;
+                        if (!hits.Any(h => String.Equals(h, desc, StringComparison.OrdinalIgnoreCase)) &&
+                            !hits.Any(h => h.IndexOf(spec.EnvVar, StringComparison.OrdinalIgnoreCase) >= 0))
+                        {
+                            hits.Add(desc);
+                        }
+                    }
+                }
+            }
+            return hits;
+        }
+
+        private static bool IsPathOnDrive(string path, char driveLetter)
+        {
+            return !String.IsNullOrWhiteSpace(path) && path.Length >= 2 && path[1] == ':' &&
+                Char.ToUpperInvariant(path[0]) == driveLetter;
+        }
+
         private static bool ProbeDirectoryExists(string dir)
         {
             try

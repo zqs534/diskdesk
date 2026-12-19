@@ -103,9 +103,52 @@ namespace DiskDesk
                 throw new IOException("安装目录或目标父目录已被替换，请重新生成预览。");
         }
 
+        internal static bool TrySplitAppKey(string key, out string hive, out string view, out string id)
+        {
+            hive = null;
+            view = null;
+            id = null;
+            if (String.IsNullOrEmpty(key)) return false;
+            int first = key.IndexOf('|');
+            if (first <= 0) return false;
+            hive = key.Substring(0, first);
+            string rest = key.Substring(first + 1);
+            int second = rest.IndexOf('|');
+            if (second > 0)
+            {
+                string candidateView = rest.Substring(0, second);
+                if (String.Equals(candidateView, "Registry64", StringComparison.OrdinalIgnoreCase) ||
+                    String.Equals(candidateView, "Registry32", StringComparison.OrdinalIgnoreCase) ||
+                    String.Equals(candidateView, "Default", StringComparison.OrdinalIgnoreCase))
+                {
+                    view = candidateView;
+                    id = rest.Substring(second + 1);
+                    return true;
+                }
+            }
+            id = rest;
+            return true;
+        }
+
+        internal static bool MatchesAppKey(string appKey, string expectedKey)
+        {
+            if (String.IsNullOrEmpty(appKey) || String.IsNullOrEmpty(expectedKey)) return false;
+            if (String.Equals(appKey, expectedKey, StringComparison.OrdinalIgnoreCase)) return true;
+            // Backwards compatibility for legacy 2-part receipts (hive|id) against 3-part keys (hive|view|id),
+            // recognizing only explicit registry view tokens so IDs containing '|' or trailing spaces stay intact.
+            string appHive, appView, appId;
+            string expHive, expView, expId;
+            if (!TrySplitAppKey(appKey, out appHive, out appView, out appId) ||
+                !TrySplitAppKey(expectedKey, out expHive, out expView, out expId))
+                return false;
+            if (expView != null || appView == null) return false;
+            return String.Equals(appHive, expHive, StringComparison.OrdinalIgnoreCase) &&
+                String.Equals(appId, expId, StringComparison.OrdinalIgnoreCase);
+        }
+
         private static InstalledApp FindApp(IReadOnlyList<InstalledApp> apps, string key)
         {
-            var matching = apps.Where(app => String.Equals(app.Key, key, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+            var matching = apps.Where(app => MatchesAppKey(app.Key, key)).Take(2).ToArray();
             if (matching.Length != 1 || String.IsNullOrEmpty(key)) throw new IOException("无法唯一确认软件安装登记，请重新读取软件列表。");
             return matching[0];
         }

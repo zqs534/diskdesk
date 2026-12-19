@@ -152,6 +152,9 @@ internal static class CleanupChecks
         AuditRegressionChecks(root);
         FinalGuardChecks(root);
         SecondReviewRegressionChecks(root);
+        P1ReviewChecks(root);
+        P2CleanupChecks(root);
+        Round3CleanupChecks(root);
         Console.WriteLine("PASS: dry run keeps all files, ignores unapproved files, reports changed files, and leaves the plan usable.");
         Console.WriteLine("PASS: immutable selection, no preview writes, replacements, modified/locked files, exact deletion counts, free-space readings, cancellation, plan single use.");
     }
@@ -1143,9 +1146,9 @@ internal static class CleanupChecks
         var groupB = scan.Projects.Single(g => g.ProjectRoot == monoB);
         Require(groupA.Artifacts.All(a => !a.CanDelete), "Missing index must block every monorepo artifact.");
         Console.WriteLine("PASS: 02 missing Git index blocks cleanup.");
-        Require(groupA.Artifacts.Count == 2 && groupA.TotalBytes == 2048 &&
+        Require(groupA.Artifacts.Count == 2 && groupA.TotalBytes == 0 && groupA.Artifacts.Sum(a => a.Bytes) == 2048 &&
             groupB.Artifacts.Count == 2 && groupB.TotalBytes == 1536,
-            "Monorepo sub-artifacts must aggregate to a single BuildArtifactProjectGroup.");
+            "Monorepo sub-artifacts must aggregate to a single BuildArtifactProjectGroup (cleanable-only TotalBytes).");
 
         // Assert anti-noise source activity.
         Require(groupA.Artifacts.All(a => !BuildArtifactCleaner.MatchesStaleDays(a, 30, scan.CompletedAtUtc)) &&
@@ -2528,6 +2531,525 @@ internal static class CleanupChecks
             "BUG-15: Re-reading after append must preserve both legacy v1.3.7 entry and new v1.3.8+ entry without overflow.");
 
         Console.WriteLine("PASS: second-round audit fixes (NEW-01..04, NEW-06..07, and v1.3.7 audit round-trip) verified.");
+    }
+
+    private static void P1ReviewChecks(string root)
+    {
+        var drive = Path.GetPathRoot(root);
+        var env = new DuplicatePathEnvironment
+        {
+            WindowsDir = Path.Combine(root, "FakeWin"),
+            ProgramFiles = Path.Combine(root, "FakePF"),
+            ProgramFilesX86 = Path.Combine(root, "FakePF86"),
+            ProgramData = Path.Combine(root, "FakePD"),
+            UserProfile = Path.Combine(root, "FakeUser"),
+            LocalAppData = Path.Combine(root, "FakeLocal"),
+            RoamingAppData = Path.Combine(root, "FakeRoaming"),
+            BlockGenericUsersAppData = false
+        };
+
+        // BUG-01: DuplicateFinder must hard-block .git directories, .GIT, nested .git\index, worktree .git files, and forged plans.
+        var gitSandbox = Directory.CreateDirectory(Path.Combine(root, "Bug01Git")).FullName;
+        var gitRepo = Directory.CreateDirectory(Path.Combine(gitSandbox, "repo")).FullName;
+        var dotGitDir = Directory.CreateDirectory(Path.Combine(gitRepo, ".git")).FullName;
+        var gitIndex = Path.Combine(dotGitDir, "index");
+        File.WriteAllBytes(gitIndex, new byte[4096]);
+        var gitIndexDup = Path.Combine(gitSandbox, "copy-of-index.bin");
+        File.WriteAllBytes(gitIndexDup, new byte[4096]);
+
+        var worktree = Directory.CreateDirectory(Path.Combine(gitSandbox, "wt")).FullName;
+        var worktreeGitFile = Path.Combine(worktree, ".git");
+        var gitPointerContent = System.Text.Encoding.UTF8.GetBytes("gitdir: ../repo/.git/worktrees/wt\n" + new string(' ', 128));
+        File.WriteAllBytes(worktreeGitFile, gitPointerContent);
+        var worktreeDup = Path.Combine(gitSandbox, "wt-copy.txt");
+        File.WriteAllBytes(worktreeDup, gitPointerContent);
+
+        Require(DuplicateFinder.IsHardcodedSensitiveName(".git") && DuplicateFinder.IsHardcodedSensitiveName(".GIT"),
+            "BUG-01: IsHardcodedSensitiveName must block .git case-insensitively.");
+        Require(DuplicateFinder.SensitiveSegmentReason(@"D:\proj\.git\index") != null &&
+            DuplicateFinder.SensitiveSegmentReason(@"D:\proj\.GIT\HEAD") != null &&
+            DuplicateFinder.SensitiveSegmentReason(@"D:\wt\.git") != null,
+            "BUG-01: SensitiveSegmentReason must block any .git path segment.");
+
+        bool blockedGitRoot = false;
+        try { DuplicateFinder.ValidateScanRoot(dotGitDir, env); }
+        catch (IOException) { blockedGitRoot = true; }
+        Require(blockedGitRoot, "BUG-01: ValidateScanRoot must reject .git directory directly.");
+
+        var upperGitDir = Directory.CreateDirectory(Path.Combine(gitSandbox, "upper", ".GIT")).FullName;
+        bool blockedUpperGit = false;
+        try { DuplicateFinder.ValidateScanRoot(upperGitDir, env); }
+        catch (IOException) { blockedUpperGit = true; }
+        Require(blockedUpperGit, "BUG-01: ValidateScanRoot must reject .GIT directory directly.");
+
+        var gitScan = DuplicateFinder.Scan(gitSandbox, 1, CancellationToken.None, null, env);
+        Require(!gitScan.Groups.SelectMany(g => g.Entries).Any(e =>
+            String.Equals(e.Path, gitIndex, StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(e.Path, worktreeGitFile, StringComparison.OrdinalIgnoreCase)),
+            "BUG-01: Scan must exclude nested .git\\index and worktree .git files.");
+
+        // Forged scan referencing .git\index and worktree .git file must still be blocked by Prepare/DryRun/Execute.
+        foreach (var protectedTarget in new[] { new { Path = gitIndex, Keep = gitIndexDup, Bytes = 4096L },
+                                                new { Path = worktreeGitFile, Keep = worktreeDup, Bytes = (long)gitPointerContent.Length } })
+        {
+            FileIdentity pid = default(FileIdentity), kid = default(FileIdentity);
+            uint pl, kl;
+            string pr, kr;
+            Require(FileIdentity.TryReadArtifact(protectedTarget.Path, out pid, out pl, out pr) &&
+                FileIdentity.TryReadArtifact(protectedTarget.Keep, out kid, out kl, out kr),
+                "BUG-01 fixture files must be readable.");
+            byte[] sha;
+            using (var s = System.Security.Cryptography.SHA256.Create())
+                sha = s.ComputeHash(File.ReadAllBytes(protectedTarget.Path));
+            var hex = BitConverter.ToString(sha).Replace("-", "").ToLowerInvariant();
+            var forgedScan = new DuplicateScanResult { Root = gitSandbox, DriveRoot = drive, MinBytes = 1 };
+            var forgedTarget = new DuplicateFileEntry
+            {
+                Name = Path.GetFileName(protectedTarget.Path),
+                Path = protectedTarget.Path,
+                Bytes = protectedTarget.Bytes,
+                GroupHash = hex,
+                Sha256Bytes = sha,
+                Identity = pid,
+                CanDelete = true,
+                Selected = true
+            };
+            var forgedKeep = new DuplicateFileEntry
+            {
+                Name = Path.GetFileName(protectedTarget.Keep),
+                Path = protectedTarget.Keep,
+                Bytes = protectedTarget.Bytes,
+                GroupHash = hex,
+                Sha256Bytes = sha,
+                Identity = kid,
+                CanDelete = true,
+                Selected = false
+            };
+            var fg = new DuplicateGroup { HashHex = hex, FileBytes = protectedTarget.Bytes };
+            fg.Entries.Add(forgedTarget);
+            fg.Entries.Add(forgedKeep);
+            forgedScan.Groups.Add(fg);
+
+            bool prepareBlocked = false;
+            try { DuplicateFinder.Prepare(forgedScan, new[] { forgedTarget }); }
+            catch (IOException) { prepareBlocked = true; }
+            Require(prepareBlocked && File.Exists(protectedTarget.Path),
+                "BUG-01: Prepare must block forged .git target.");
+
+            var forgedPlan = new DuplicatePlan(forgedScan, new System.Collections.Generic.List<DuplicateFileEntry> { forgedTarget });
+            var forgedDry = DuplicateFinder.DryRun(forgedPlan, CancellationToken.None);
+            Require(forgedDry.Eligible == 0 && forgedDry.Skipped == 1 && forgedDry.ExecutionPlan == null,
+                "BUG-01: DryRun must skip forged .git target.");
+            var forgedExec = DuplicateFinder.Execute(forgedPlan, CancellationToken.None);
+            Require(forgedExec.Deleted == 0 && forgedExec.Skipped == 1 && File.Exists(protectedTarget.Path),
+                "BUG-01: Execute must refuse deleting forged .git target.");
+        }
+        Console.WriteLine("PASS: BUG-01 DuplicateFinder hard-blocks .git, .GIT, nested .git\\index, worktree .git files, and forged plans.");
+
+        // BUG-02: DuplicateFinder Execute locks strictly to DryRun Eligible set (unlocked-later file stays untouched until re-DryRun).
+        var b2Root = Directory.CreateDirectory(Path.Combine(root, "Bug02DryRunLock")).FullName;
+        var b2Payload = new byte[2048];
+        for (int i = 0; i < b2Payload.Length; i++) b2Payload[i] = (byte)(i % 251);
+        var b2Keep = Path.Combine(b2Root, "a-keep.bin");
+        var b2Eligible = Path.Combine(b2Root, "b-eligible.bin");
+        var b2Locked = Path.Combine(b2Root, "c-locked.bin");
+        File.WriteAllBytes(b2Keep, b2Payload);
+        File.WriteAllBytes(b2Eligible, b2Payload);
+        File.WriteAllBytes(b2Locked, b2Payload);
+
+        var b2Scan = DuplicateFinder.Scan(b2Root, 1024, CancellationToken.None, null, env);
+        var b2Entries = b2Scan.Groups.Single().Entries;
+        foreach (var entry in b2Entries)
+            entry.Selected = !String.Equals(entry.Path, b2Keep, StringComparison.OrdinalIgnoreCase);
+
+        DuplicateDryRunResult b2Dry;
+        using (File.Open(b2Locked, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var b2Prep = DuplicateFinder.Prepare(b2Scan, b2Entries.Where(e => e.Selected));
+            b2Dry = DuplicateFinder.DryRun(b2Prep, CancellationToken.None);
+        }
+        Require(b2Dry.Selected == 2 && b2Dry.Eligible == 1 && b2Dry.Skipped == 1 &&
+            b2Dry.ExecutionPlan != null && b2Dry.ExecutionPlan.Files.Count == 1 &&
+            b2Dry.ExecutionPlan.Files[0].Path == b2Eligible,
+            "BUG-02: DryRun must lock ExecutionPlan strictly to the single eligible file.");
+        // Even after b2Locked is unlocked, running the old DryRun ExecutionPlan must NOT touch b2Locked.
+        var b2Exec1 = DuplicateFinder.Execute(b2Dry.ExecutionPlan, CancellationToken.None);
+        Require(b2Exec1.Deleted == 1 && b2Exec1.Skipped == 0 &&
+            !File.Exists(b2Eligible) && File.Exists(b2Locked) && File.Exists(b2Keep),
+            "BUG-02: Executing locked DryRun plan must never delete a file that was skipped at DryRun even if later unlocked.");
+
+        // After re-previewing, b2Locked becomes eligible and can be removed safely.
+        var b2Scan2 = DuplicateFinder.Scan(b2Root, 1024, CancellationToken.None, null, env);
+        var b2Target2 = b2Scan2.Groups.Single().Entries.Single(e => e.Path == b2Locked);
+        b2Target2.Selected = true;
+        var b2Dry2 = DuplicateFinder.DryRun(DuplicateFinder.Prepare(b2Scan2, new[] { b2Target2 }), CancellationToken.None);
+        Require(b2Dry2.Eligible == 1 && b2Dry2.ExecutionPlan != null, "BUG-02: Re-running DryRun after unlock must include the file.");
+        var b2Exec2 = DuplicateFinder.Execute(b2Dry2.ExecutionPlan, CancellationToken.None);
+        Require(b2Exec2.Deleted == 1 && !File.Exists(b2Locked) && File.Exists(b2Keep),
+            "BUG-02: Re-previewed plan deletes the newly eligible copy while preserving the keeper.");
+        Console.WriteLine("PASS: BUG-02 DuplicateFinder ExecutionPlan locks strictly to DryRun eligible set.");
+
+        // BUG-03: BuildArtifactCleaner checks ALL enclosing Git repos up to drive root (including nested, worktree, broken parent).
+        var b3Root = Directory.CreateDirectory(Path.Combine(root, "Bug03AllRepos")).FullName;
+        var b3Outer = Directory.CreateDirectory(Path.Combine(b3Root, "outer")).FullName;
+        var b3OuterGit = Directory.CreateDirectory(Path.Combine(b3Outer, ".git")).FullName;
+        var b3Inner = Directory.CreateDirectory(Path.Combine(b3Outer, "sub")).FullName;
+        var b3InnerGit = Directory.CreateDirectory(Path.Combine(b3Inner, ".git")).FullName;
+        File.WriteAllText(Path.Combine(b3Inner, "package.json"), "{}");
+        var b3Dist = Directory.CreateDirectory(Path.Combine(b3Inner, "dist")).FullName;
+        File.WriteAllBytes(Path.Combine(b3Dist, "keep.js"), new byte[128]);
+        WriteGitIndexV2(Path.Combine(b3OuterGit, "index"), "sub/dist/keep.js");
+        WriteGitIndexV2(Path.Combine(b3InnerGit, "index")); // inner does NOT track it!
+
+        var b3Scan = BuildArtifactCleaner.Scan(b3Outer, CancellationToken.None, null, env);
+        var b3Item = b3Scan.Items.Single(i => i.Path == b3Dist);
+        Require(!b3Item.CanDelete && b3Item.BlockReason.Contains("keep.js"),
+            "BUG-03: Outer repo tracking must block deletion even when inner repo does not track it.");
+
+        // Both outer and inner track -> still blocked.
+        WriteGitIndexV2(Path.Combine(b3InnerGit, "index"), "dist/keep.js");
+        var b3BothScan = BuildArtifactCleaner.Scan(b3Outer, CancellationToken.None, null, env);
+        Require(!b3BothScan.Items.Single(i => i.Path == b3Dist).CanDelete,
+            "BUG-03: Tracking in both outer and inner repos must remain blocked.");
+
+        // Broken parent .git (corrupt index) with clean inner repo -> Fail-Closed blocked.
+        WriteGitIndexV2(Path.Combine(b3InnerGit, "index"));
+        File.WriteAllText(Path.Combine(b3OuterGit, "index"), "corrupt-index");
+        var b3BrokenScan = BuildArtifactCleaner.Scan(b3Outer, CancellationToken.None, null, env);
+        Require(!b3BrokenScan.Items.Single(i => i.Path == b3Dist).CanDelete,
+            "BUG-03: Corrupted outer .git/index must fail-closed even when inner repo is valid.");
+
+        // Submodule / worktree pointer file with outer repo tracking -> blocked.
+        WriteGitIndexV2(Path.Combine(b3OuterGit, "index"), "wt/dist/keep.js");
+        var b3Wt = Directory.CreateDirectory(Path.Combine(b3Outer, "wt")).FullName;
+        var b3WtRealGit = Directory.CreateDirectory(Path.Combine(b3Root, "wt-real-git")).FullName;
+        WriteGitIndexV2(Path.Combine(b3WtRealGit, "index"));
+        File.WriteAllText(Path.Combine(b3Wt, ".git"), "gitdir: " + b3WtRealGit.Replace('\\', '/'));
+        File.WriteAllText(Path.Combine(b3Wt, "package.json"), "{}");
+        var b3WtDist = Directory.CreateDirectory(Path.Combine(b3Wt, "dist")).FullName;
+        File.WriteAllBytes(Path.Combine(b3WtDist, "keep.js"), new byte[64]);
+        var b3WtScan = BuildArtifactCleaner.Scan(b3Outer, CancellationToken.None, null, env);
+        Require(!b3WtScan.Items.Single(i => i.Path == b3WtDist).CanDelete,
+            "BUG-03: Worktree/submodule inner repo must not shadow outer repo tracking.");
+
+        // Simulated drive-root repo (D:\.git) check via FindAllEnclosingRepoRootsCore + ParseIndexBytes.
+        string simErr;
+        var simRepos = GitIndexReader.FindAllEnclosingRepoRootsCore(@"D:\proj\app",
+            p =>
+            {
+                if (String.Equals(p, @"D:\.git", StringComparison.OrdinalIgnoreCase)) return 0x10U;
+                if (String.Equals(p, @"D:\proj\app\.git", StringComparison.OrdinalIgnoreCase)) return 0x10U;
+                if (p.EndsWith(".git", StringComparison.OrdinalIgnoreCase)) return 0xFFFFFFFFU;
+                return 0x10U;
+            },
+            () => 2, out simErr);
+        Require(String.IsNullOrEmpty(simErr) && simRepos.Count == 2 &&
+            String.Equals(simRepos[0], @"D:\proj\app", StringComparison.OrdinalIgnoreCase) &&
+            String.Equals(simRepos[1], @"D:\", StringComparison.OrdinalIgnoreCase),
+            "BUG-03: FindAllEnclosingRepoRootsCore must include drive root repo D:\\.");
+        var simIdxPath = Path.Combine(b3Root, "drive-root.idx");
+        WriteGitIndexV2(simIdxPath, "proj/app/dist/keep.js");
+        var simSnap = GitIndexReader.ParseIndexBytes(@"D:\", @"D:\.git", File.ReadAllBytes(simIdxPath));
+        Require(simSnap.CheckArtifactBlock(@"D:\proj\app\dist") != null,
+            "BUG-03: Drive-root GitIndexSnapshot must block tracked artifact under D:\\proj\\app\\dist.");
+        Console.WriteLine("PASS: BUG-03 BuildArtifactCleaner checks all enclosing Git repos including drive root, nested, worktree, and corrupt parent.");
+
+        // BUG-04: Adding Cargo.toml after Maven scan invalidates old plan across Prepare/DryRun/Execute and preserves release dirs.
+        var b4Root = Directory.CreateDirectory(Path.Combine(root, "Bug04MarkerChange")).FullName;
+        var b4Proj = Directory.CreateDirectory(Path.Combine(b4Root, "hybrid")).FullName;
+        File.WriteAllText(Path.Combine(b4Proj, "pom.xml"), "<project/>");
+        var b4Target = Directory.CreateDirectory(Path.Combine(b4Proj, "target")).FullName;
+        var b4Debug = Directory.CreateDirectory(Path.Combine(b4Target, "debug")).FullName;
+        var b4Release = Directory.CreateDirectory(Path.Combine(b4Target, "release")).FullName;
+        var b4CrossRelease = Directory.CreateDirectory(Path.Combine(b4Target, @"wasm32-unknown-unknown\release")).FullName;
+        var b4DebugFile = Path.Combine(b4Debug, "app.tmp");
+        var b4ReleaseFile = Path.Combine(b4Release, "app.exe");
+        var b4CrossFile = Path.Combine(b4CrossRelease, "app.wasm");
+        File.WriteAllBytes(b4DebugFile, new byte[256]);
+        File.WriteAllBytes(b4ReleaseFile, new byte[512]);
+        File.WriteAllBytes(b4CrossFile, new byte[256]);
+
+        var b4Scan = BuildArtifactCleaner.Scan(b4Root, CancellationToken.None, null, env, keepRustRelease: true);
+        var b4Entry = b4Scan.Items.Single(i => i.Path == b4Target);
+        Require(!b4Entry.IsRustCargoTarget, "BUG-04 fixture starts as Maven-only target.");
+
+        // Prepare while still Maven-only, then add Cargo.toml before DryRun/Execute.
+        var b4Plan = BuildArtifactCleaner.Prepare(b4Scan, new[] { b4Entry }, keepRustRelease: true);
+        var b4Cargo = Path.Combine(b4Proj, "Cargo.toml");
+        File.WriteAllText(b4Cargo, "[package]\nname=\"hybrid\"");
+
+        bool b4PrepBlocked = false;
+        try { BuildArtifactCleaner.Prepare(b4Scan, new[] { b4Entry }, keepRustRelease: true); }
+        catch (IOException ex) { b4PrepBlocked = ex.Message.Contains("项目类型") || ex.Message.Contains("特征文件"); }
+        Require(b4PrepBlocked, "BUG-04: Prepare must reject stale Maven scan after Cargo.toml is added.");
+
+        var b4Dry = BuildArtifactCleaner.DryRun(b4Plan, CancellationToken.None);
+        Require(b4Dry.Eligible == 0 && b4Dry.Skipped == 1 && b4Dry.Details.Any(d => d.Contains("项目类型") || d.Contains("特征文件")),
+            "BUG-04: DryRun must invalidate plan after Cargo.toml is added.");
+        var b4Exec = BuildArtifactCleaner.Execute(b4Plan, CancellationToken.None);
+        Require(b4Exec.DeletedFiles == 0 && b4Exec.SkippedItems == 1 &&
+            File.Exists(b4DebugFile) && File.Exists(b4ReleaseFile) && File.Exists(b4CrossFile),
+            "BUG-04: Execute must skip stale plan and preserve target\\release and cross-compile release dirs.");
+        Console.WriteLine("PASS: BUG-04 project-type/Cargo.toml mutation invalidates stale plans and preserves Rust release outputs.");
+    }
+
+    private static void P2CleanupChecks(string root)
+    {
+        var env = new DuplicatePathEnvironment { BlockGenericUsersAppData = false };
+
+        // BUG-17: TotalBytes / TotalFileCount must count ONLY CanDelete == true artifacts.
+        var b17Root = Directory.CreateDirectory(Path.Combine(root, "bug17-totals")).FullName;
+        var b17Proj = Directory.CreateDirectory(Path.Combine(b17Root, "proj")).FullName;
+        Directory.CreateDirectory(Path.Combine(b17Proj, ".git"));
+        File.WriteAllText(Path.Combine(b17Proj, "package.json"), "{}");
+        var b17Nm = Directory.CreateDirectory(Path.Combine(b17Proj, "node_modules")).FullName;
+        File.WriteAllBytes(Path.Combine(b17Nm, "lib.js"), new byte[1024]);
+        var b17Dist = Directory.CreateDirectory(Path.Combine(b17Proj, "dist")).FullName;
+        File.WriteAllBytes(Path.Combine(b17Dist, "tracked.js"), new byte[4096]);
+        // All protected (both tracked)
+        WriteGitIndexV2(Path.Combine(b17Proj, ".git", "index"), "node_modules/lib.js", "dist/tracked.js");
+        var scanAllProtected = BuildArtifactCleaner.Scan(b17Root, CancellationToken.None, null, env);
+        Require(scanAllProtected.Items.Count == 2 && scanAllProtected.Items.All(i => !i.CanDelete) &&
+            scanAllProtected.TotalBytes == 0 && scanAllProtected.CleanableItemCount == 0 &&
+            scanAllProtected.Projects.Single().TotalBytes == 0 && scanAllProtected.Projects.Single().TotalFileCount == 0,
+            "BUG-17: All-protected scan must report TotalBytes == 0.");
+        // Partial (node_modules cleanable, dist tracked)
+        WriteGitIndexV2(Path.Combine(b17Proj, ".git", "index"), "dist/tracked.js");
+        var scanPartial = BuildArtifactCleaner.Scan(b17Root, CancellationToken.None, null, env);
+        Require(scanPartial.Items.Count == 2 && scanPartial.CleanableItemCount == 1 &&
+            scanPartial.TotalBytes == 1024 &&
+            scanPartial.Projects.Single().TotalBytes == 1024 &&
+            scanPartial.Projects.Single().TotalFileCount == 1,
+            "BUG-17: Partial-protected scan must count only CanDelete == true bytes/files.");
+        // All cleanable
+        WriteGitIndexV2(Path.Combine(b17Proj, ".git", "index"));
+        var scanAllClean = BuildArtifactCleaner.Scan(b17Root, CancellationToken.None, null, env);
+        Require(scanAllClean.CleanableItemCount == 2 && scanAllClean.TotalBytes == 5120 &&
+            scanAllClean.Projects.Single().TotalBytes == 5120 &&
+            scanAllClean.Projects.Single().TotalFileCount == 2,
+            "BUG-17: All-cleanable scan must sum every cleanable artifact.");
+        Console.WriteLine("PASS: BUG-17 cleanable TotalBytes/TotalFileCount excludes protected artifacts.");
+
+        // BUG-18: Audit NotProcessedCount / NotProcessedDirectoryCount must report exact file & dir counts.
+        // Case A: Single artifact directory cancelled mid-file (3 active files + 1 root dir + 1 subdir)
+        var b18SingleRoot = Directory.CreateDirectory(Path.Combine(root, "bug18-single")).FullName;
+        var b18SingleProj = Directory.CreateDirectory(Path.Combine(b18SingleRoot, "app")).FullName;
+        File.WriteAllText(Path.Combine(b18SingleProj, "package.json"), "{}");
+        var b18SingleNm = Directory.CreateDirectory(Path.Combine(b18SingleProj, "node_modules")).FullName;
+        var b18SingleSub = Directory.CreateDirectory(Path.Combine(b18SingleNm, "pkg")).FullName;
+        File.WriteAllBytes(Path.Combine(b18SingleNm, "a.js"), new byte[100]);
+        File.WriteAllBytes(Path.Combine(b18SingleNm, "b.js"), new byte[100]);
+        File.WriteAllBytes(Path.Combine(b18SingleSub, "c.js"), new byte[100]);
+
+        var singleScan = BuildArtifactCleaner.Scan(b18SingleRoot, CancellationToken.None, null, env);
+        var singleCts = new CancellationTokenSource();
+        int singleProtCalls = 0;
+        singleScan.Protection = () =>
+        {
+            singleProtCalls++;
+            // Allow Execute initial + item checks + first file's BeforeDelete, then cancel before second file.
+            if (singleProtCalls >= 4) singleCts.Cancel();
+            return new DirectoryProtection();
+        };
+        var singlePlan = BuildArtifactCleaner.Prepare(singleScan, singleScan.Items, false);
+        singleProtCalls = 0;
+        var singleAudit = new CleanupAuditLog(Path.Combine(b18SingleRoot, "audit-single.json"));
+        var singleOut = BuildArtifactCleaner.Execute(singlePlan, singleCts.Token, null, singleAudit);
+        string auditWarn;
+        var singleEntry = singleAudit.TryRead(out auditWarn).Single();
+        Require(singleOut.Cancelled && singleOut.DeletedFiles == 1 &&
+            singleOut.NotProcessedFiles == 2 && singleOut.NotProcessedDirectories == 2 &&
+            singleEntry.NotProcessedCount == 2 && singleEntry.NotProcessedDirectoryCount == 2,
+            "BUG-18A: Single-dir mid-cancel must audit 2 unprocessed files and 2 unprocessed dirs (got files=" +
+            singleOut.NotProcessedFiles + ", dirs=" + singleOut.NotProcessedDirectories + ", deleted=" + singleOut.DeletedFiles + ").");
+
+        // Case B: Multi-dir cancelled before second item
+        var b18MultiRoot = Directory.CreateDirectory(Path.Combine(root, "bug18-multi")).FullName;
+        var b18P1 = Directory.CreateDirectory(Path.Combine(b18MultiRoot, "p1")).FullName;
+        var b18P2 = Directory.CreateDirectory(Path.Combine(b18MultiRoot, "p2")).FullName;
+        File.WriteAllText(Path.Combine(b18P1, "package.json"), "{}");
+        File.WriteAllText(Path.Combine(b18P2, "package.json"), "{}");
+        var b18Nm1 = Directory.CreateDirectory(Path.Combine(b18P1, "node_modules")).FullName;
+        File.WriteAllBytes(Path.Combine(b18Nm1, "one.js"), new byte[500]);
+        var b18Nm2 = Directory.CreateDirectory(Path.Combine(b18P2, "node_modules")).FullName;
+        var b18Nm2Sub = Directory.CreateDirectory(Path.Combine(b18Nm2, "sub")).FullName;
+        File.WriteAllBytes(Path.Combine(b18Nm2, "two.js"), new byte[120]);
+        File.WriteAllBytes(Path.Combine(b18Nm2Sub, "three.js"), new byte[120]);
+        var multiScan = BuildArtifactCleaner.Scan(b18MultiRoot, CancellationToken.None, null, env);
+        var multiCts = new CancellationTokenSource();
+        int multiProg = 0;
+        multiScan.Protection = () => new DirectoryProtection();
+        var multiPlan = BuildArtifactCleaner.Prepare(multiScan, multiScan.Items, false);
+        var multiAudit = new CleanupAuditLog(Path.Combine(b18MultiRoot, "audit-multi.json"));
+        var multiOut = BuildArtifactCleaner.Execute(multiPlan, multiCts.Token, msg =>
+        {
+            if (++multiProg == 2) multiCts.Cancel();
+        }, multiAudit);
+        var multiEntry = multiAudit.TryRead(out auditWarn).Single();
+        Require(multiOut.Cancelled && multiOut.DeletedItems == 1 &&
+            multiOut.NotProcessed == 1 &&
+            multiOut.NotProcessedFiles == 2 && multiOut.NotProcessedDirectories == 2 &&
+            multiEntry.NotProcessedCount == 2 && multiEntry.NotProcessedDirectoryCount == 2,
+            "BUG-18B: Multi-dir cancel before 2nd item must audit 2 remaining files and 2 dirs (got files=" +
+            multiOut.NotProcessedFiles + ", dirs=" + multiOut.NotProcessedDirectories + ").");
+
+        // Case C: Mid-run failure via protection error records exact remaining files & dirs.
+        var b18FailRoot = Directory.CreateDirectory(Path.Combine(root, "bug18-fail")).FullName;
+        var b18FP = Directory.CreateDirectory(Path.Combine(b18FailRoot, "fp")).FullName;
+        File.WriteAllText(Path.Combine(b18FP, "package.json"), "{}");
+        var b18FNm = Directory.CreateDirectory(Path.Combine(b18FP, "node_modules")).FullName;
+        File.WriteAllBytes(Path.Combine(b18FNm, "f1.js"), new byte[80]);
+        File.WriteAllBytes(Path.Combine(b18FNm, "f2.js"), new byte[80]);
+        var failScan = BuildArtifactCleaner.Scan(b18FailRoot, CancellationToken.None, null, env);
+        int failCalls = 0;
+        failScan.Protection = () => new DirectoryProtection();
+        var failPlan = BuildArtifactCleaner.Prepare(failScan, failScan.Items, false);
+        failScan.Protection = () => (++failCalls >= 5
+            ? DirectoryProtection.Unverifiable("模拟构建产物清理中途保护失败")
+            : new DirectoryProtection());
+        var failAudit = new CleanupAuditLog(Path.Combine(b18FailRoot, "audit-fail.json"));
+        var failOut = BuildArtifactCleaner.Execute(failPlan, CancellationToken.None, null, failAudit);
+        var failEntry = failAudit.TryRead(out auditWarn).Single();
+        Require(!String.IsNullOrEmpty(failOut.Failure) && failOut.DeletedFiles == 1 &&
+            failOut.NotProcessedFiles == 1 && failOut.NotProcessedDirectories == 1 &&
+            failEntry.NotProcessedCount == 1 && failEntry.NotProcessedDirectoryCount == 1,
+            "BUG-18C: Mid-run failure must audit 1 unprocessed file and 1 unprocessed dir (got files=" +
+            failOut.NotProcessedFiles + ", dirs=" + failOut.NotProcessedDirectories + ").");
+        Console.WriteLine("PASS: BUG-18 build artifact audit records exact unprocessed files and directories on cancel/failure.");
+    }
+
+    private static void Round3CleanupChecks(string root)
+    {
+        var env = new DuplicatePathEnvironment { BlockGenericUsersAppData = false };
+
+        // NEW-01 / BUG-02: Selected-but-skipped duplicate entry B must NEVER substitute for designated keeper A.
+        var n1Dir = Directory.CreateDirectory(Path.Combine(root, "new01-abcd")).FullName;
+        var payload = new byte[1024 * 1024];
+        for (int i = 0; i < payload.Length; i += 4096) payload[i] = (byte)(i / 4096);
+        var pathA = Path.Combine(n1Dir, "A.bin");
+        var pathB = Path.Combine(n1Dir, "B.bin");
+        var pathC = Path.Combine(n1Dir, "C.bin");
+        var pathD = Path.Combine(n1Dir, "D.bin");
+        foreach (var p in new[] { pathA, pathB, pathC, pathD }) File.WriteAllBytes(p, payload);
+
+        var scan = DuplicateFinder.Scan(n1Dir, 512, CancellationToken.None, null, env);
+        var grp = scan.Groups.Single();
+        var entA = grp.Entries.Single(e => String.Equals(e.Path, pathA, StringComparison.OrdinalIgnoreCase));
+        var entB = grp.Entries.Single(e => String.Equals(e.Path, pathB, StringComparison.OrdinalIgnoreCase));
+        var entC = grp.Entries.Single(e => String.Equals(e.Path, pathC, StringComparison.OrdinalIgnoreCase));
+        var entD = grp.Entries.Single(e => String.Equals(e.Path, pathD, StringComparison.OrdinalIgnoreCase));
+        entA.Selected = false;
+        entB.Selected = entC.Selected = entD.Selected = true;
+
+        DuplicateDryRunResult dry;
+        using (new FileStream(pathB, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            var prep = DuplicateFinder.Prepare(scan, new[] { entB, entC, entD });
+            dry = DuplicateFinder.DryRun(prep, CancellationToken.None);
+            Require(dry.Eligible == 2 && dry.Skipped == 1 && dry.ExecutionPlan != null &&
+                !dry.ExecutionPlan.Files.Contains(entB),
+                "NEW-01: DryRun must lock C & D and skip locked B.");
+        }
+
+        // Release B and lock A exclusively -> B must NOT be promoted to keeper!
+        using (new FileStream(pathA, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            var execBlocked = DuplicateFinder.Execute(dry.ExecutionPlan, CancellationToken.None);
+            Require(execBlocked.Deleted == 0 && execBlocked.Skipped == 2 &&
+                File.Exists(pathA) && File.Exists(pathB) && File.Exists(pathC) && File.Exists(pathD),
+                "NEW-01: When designated keeper A is locked, skipped-but-selected B must NOT substitute as keeper.");
+        }
+
+        // Release A -> fresh plan deletes only C & D, keeps A & B intact.
+        var prep2 = DuplicateFinder.Prepare(scan, new[] { entB, entC, entD });
+        using (new FileStream(pathB, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            var dry2 = DuplicateFinder.DryRun(prep2, CancellationToken.None);
+            var execOk = DuplicateFinder.Execute(dry2.ExecutionPlan, CancellationToken.None);
+            Require(execOk.Deleted == 2 && File.Exists(pathA) && File.Exists(pathB) &&
+                !File.Exists(pathC) && !File.Exists(pathD),
+                "NEW-01: When A is available again, only pre-verified C & D are deleted.");
+        }
+        Console.WriteLine("PASS: NEW-01/BUG-02 skipped selected duplicate B never substitutes for designated keeper A.");
+
+        // BUG-04 remaining branch: pom.xml + System Cargo.toml, Offline Cargo.toml, and marker enumeration failure.
+        var b4SysRoot = Directory.CreateDirectory(Path.Combine(root, "bug04-sys")).FullName;
+        var b4SysProj = Directory.CreateDirectory(Path.Combine(b4SysRoot, "proj")).FullName;
+        File.WriteAllText(Path.Combine(b4SysProj, "pom.xml"), "<project/>");
+        var b4SysCargo = Path.Combine(b4SysProj, "Cargo.toml");
+        File.WriteAllText(b4SysCargo, "[package]\nname=\"sys\"");
+        File.SetAttributes(b4SysCargo, FileAttributes.System);
+        var b4SysTarget = Directory.CreateDirectory(Path.Combine(b4SysProj, "target")).FullName;
+        var b4SysDebug = Path.Combine(Directory.CreateDirectory(Path.Combine(b4SysTarget, "debug")).FullName, "d.bin");
+        var b4SysRel = Path.Combine(Directory.CreateDirectory(Path.Combine(b4SysTarget, "release")).FullName, "r.bin");
+        var b4SysCross = Path.Combine(Directory.CreateDirectory(Path.Combine(b4SysTarget, "x86_64-pc-windows-msvc", "release")).FullName, "cr.bin");
+        File.WriteAllBytes(b4SysDebug, new byte[64]);
+        File.WriteAllBytes(b4SysRel, new byte[64]);
+        File.WriteAllBytes(b4SysCross, new byte[64]);
+        var sysScan = BuildArtifactCleaner.Scan(b4SysRoot, CancellationToken.None, null, env, keepRustRelease: true);
+        var sysEntry = sysScan.Items.Single(i => i.Path == b4SysTarget);
+        Require(sysEntry.IsRustCargoTarget, "BUG-04: pom.xml + System Cargo.toml must be treated as potential Rust target.");
+        var sysPlan = BuildArtifactCleaner.Prepare(sysScan, new[] { sysEntry }, true);
+        var sysOut = BuildArtifactCleaner.Execute(sysPlan, CancellationToken.None);
+        Require(!File.Exists(b4SysDebug) && File.Exists(b4SysRel) && File.Exists(b4SysCross),
+            "BUG-04: System-attributed Cargo.toml must preserve both release and cross-compile release dirs.");
+        File.SetAttributes(b4SysCargo, FileAttributes.Normal);
+
+        // Offline Cargo.toml check (skip gracefully only if filesystem refuses Offline attribute).
+        var b4OffRoot = Directory.CreateDirectory(Path.Combine(root, "bug04-offline")).FullName;
+        var b4OffProj = Directory.CreateDirectory(Path.Combine(b4OffRoot, "proj")).FullName;
+        File.WriteAllText(Path.Combine(b4OffProj, "pom.xml"), "<project/>");
+        var b4OffCargo = Path.Combine(b4OffProj, "Cargo.toml");
+        File.WriteAllText(b4OffCargo, "[package]\nname=\"off\"");
+        bool offlineApplied = false;
+        try
+        {
+            File.SetAttributes(b4OffCargo, FileAttributes.Offline);
+            offlineApplied = (File.GetAttributes(b4OffCargo) & FileAttributes.Offline) != 0;
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        if (offlineApplied)
+        {
+            var b4OffTarget = Directory.CreateDirectory(Path.Combine(b4OffProj, "target")).FullName;
+            var b4OffRel = Path.Combine(Directory.CreateDirectory(Path.Combine(b4OffTarget, "release")).FullName, "r.bin");
+            File.WriteAllBytes(b4OffRel, new byte[64]);
+            var offScan = BuildArtifactCleaner.Scan(b4OffRoot, CancellationToken.None, null, env, keepRustRelease: true);
+            var offEntry = offScan.Items.Single(i => i.Path == b4OffTarget);
+            Require(offEntry.IsRustCargoTarget, "BUG-04: Offline Cargo.toml must preserve Rust release protection.");
+            var offPlan = BuildArtifactCleaner.Prepare(offScan, new[] { offEntry }, true);
+            BuildArtifactCleaner.Execute(offPlan, CancellationToken.None);
+            Require(File.Exists(b4OffRel), "BUG-04: Offline Cargo.toml release output must survive cleanup.");
+            File.SetAttributes(b4OffCargo, FileAttributes.Normal);
+        }
+
+        // Enumeration failure in ReadParentMarkers must Fail-Closed and preserve release dirs.
+        var b4EnumRoot = Directory.CreateDirectory(Path.Combine(root, "bug04-enumfail")).FullName;
+        var b4EnumProj = Directory.CreateDirectory(Path.Combine(b4EnumRoot, "proj")).FullName;
+        File.WriteAllText(Path.Combine(b4EnumProj, "pom.xml"), "<project/>");
+        var b4EnumTarget = Directory.CreateDirectory(Path.Combine(b4EnumProj, "target")).FullName;
+        var b4EnumRel = Path.Combine(Directory.CreateDirectory(Path.Combine(b4EnumTarget, "release")).FullName, "r.bin");
+        File.WriteAllBytes(b4EnumRel, new byte[64]);
+        var enumScan = BuildArtifactCleaner.Scan(b4EnumRoot, CancellationToken.None, null, env, keepRustRelease: true);
+        var enumEntry = enumScan.Items.Single(i => i.Path == b4EnumTarget);
+        var enumPlan = BuildArtifactCleaner.Prepare(enumScan, new[] { enumEntry }, true);
+        // Unrelated plain file added must NOT block cleanup.
+        File.WriteAllText(Path.Combine(b4EnumProj, "unrelated.txt"), "hello");
+        var enumDryOk = BuildArtifactCleaner.DryRun(enumPlan, CancellationToken.None);
+        Require(enumDryOk.Eligible == 1, "BUG-04: Adding unrelated plain file must not block Maven target cleanup.");
+        try
+        {
+            BuildArtifactCleaner.TestParentMarkerReader = dir => null;
+            var enumDryFail = BuildArtifactCleaner.DryRun(enumPlan, CancellationToken.None);
+            var enumExecFail = BuildArtifactCleaner.Execute(enumPlan, CancellationToken.None);
+            Require(enumDryFail.Eligible == 0 && enumExecFail.DeletedFiles == 0 && File.Exists(b4EnumRel),
+                "BUG-04: Marker enumeration failure must Fail-Closed and preserve target/release.");
+        }
+        finally
+        {
+            BuildArtifactCleaner.TestParentMarkerReader = null;
+        }
+        Console.WriteLine("PASS: BUG-04 unverified Cargo.toml (System/Offline) and marker enumeration failure preserve release outputs.");
     }
 
     private static void WriteGitIndexV2(string indexPath, params string[] trackedRelPaths)

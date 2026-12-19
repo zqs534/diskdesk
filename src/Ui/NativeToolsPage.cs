@@ -116,7 +116,7 @@ namespace DiskDesk
             finally
             {
                 nativeBusy = false;
-                if (!closed && page == "磁盘分区") Render();
+                if (!closed) Render();
             }
         }
 
@@ -139,7 +139,7 @@ namespace DiskDesk
             finally
             {
                 nativeBusy = nativeApplying = false;
-                if (!closed) LoadLayout();
+                if (!closed) LoadLayout(true);
             }
         }
 
@@ -220,7 +220,7 @@ namespace DiskDesk
             finally
             {
                 nativeBusy = false;
-                if (!closed && page == "软件迁移") Render();
+                if (!closed) Render();
             }
         }
 
@@ -248,8 +248,20 @@ namespace DiskDesk
             storeStatus = "Windows 正在复核并移动应用…";
             Render();
             string result;
-            try { result = "Windows 已确认目标位置  " + await Task.Run(() => StoreMigration.Move(plan)); }
-            catch (Exception error) { result = "移动结果 · " + error.Message; }
+            try
+            {
+                var moved = await Task.Run(() => StoreMigration.Move(plan));
+                InvalidateDriveScanCache(plan.OriginalLocation);
+                InvalidateDriveScanCache(plan.TargetStore);
+                InvalidateDriveScanCache(moved);
+                result = "Windows 已确认目标位置  " + moved;
+            }
+            catch (Exception error)
+            {
+                InvalidateDriveScanCache(plan.OriginalLocation);
+                InvalidateDriveScanCache(plan.TargetStore);
+                result = "移动结果 · " + error.Message;
+            }
             storeStatus = result + "\n请重新读取商店应用以刷新清单。";
             storeApp = null;
             storeVolume = null;
@@ -260,7 +272,7 @@ namespace DiskDesk
 
         private bool NativeIdle
         {
-            get { return !nativeBusy && !refreshingCleanup && !portableImporting && migrationOperation == null && win32Operation == null && devCacheOperation == null && duplicateOperation == null && artifactOperation == null && cleanupOperation == null && scanOperation == null; }
+            get { return !nativeBusy && !refreshingCleanup && !portableImporting && layoutOperation == null && migrationOperation == null && win32Operation == null && devCacheOperation == null && duplicateOperation == null && artifactOperation == null && cleanupOperation == null && scanOperation == null; }
         }
 
         private void StartElevated()

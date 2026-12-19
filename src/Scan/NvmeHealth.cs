@@ -71,23 +71,34 @@ namespace DiskDesk
             bool temperatureValid = kelvin >= 200 && kelvin <= 450;
             bool spareValid = availableSpare <= 100 && availableSpareThreshold <= 100;
             bool hasActiveIndicator = criticalWarning != 0 || availableSpare != 0 || nvmeWear != 0 ||
+                temperatureValid ||
                 AnyNonZero(data, start + 32, 16) || AnyNonZero(data, start + 48, 16) ||
                 AnyNonZero(data, start + 112, 16) || AnyNonZero(data, start + 128, 16) ||
                 AnyNonZero(data, start + 160, 16);
             if (!hasActiveIndicator) return false;
 
-            // A missing sensor must not discard independent failure signals.
+            // A missing sensor must not discard independent failure or valid high-temperature signals.
             var telemetryWarnings = new List<string>();
+            int celsius = kelvin - 273;
+            int? wmiTemp = disk.TemperatureCelsius;
             bool lowSpare = spareValid && availableSpare < availableSpareThreshold;
+            bool highTemp = temperatureValid && celsius >= 65;
+            bool temperatureCrossing = temperatureValid && wmiTemp.HasValue && (celsius >= 65) != (wmiTemp.Value >= 65);
+            bool temperatureConflict = temperatureValid && wmiTemp.HasValue &&
+                (temperatureCrossing || Math.Abs((long)celsius - wmiTemp.Value) >= 15);
             if (!temperatureValid || !spareValid)
             {
-                telemetryWarnings.Add("NVMe 温度或备用空间数据无效，请复核硬盘健康状态");
+                if (!temperatureValid && !spareValid)
+                    telemetryWarnings.Add("NVMe 温度和备用空间数据无效，请复核硬盘健康状态");
+                else if (!temperatureValid)
+                    telemetryWarnings.Add("NVMe 温度数据无效，请复核硬盘健康状态");
+                else
+                    telemetryWarnings.Add("NVMe 备用空间数据无效，请复核硬盘健康状态");
                 if (criticalWarning == 0 && nvmeWear < 90 && !lowSpare &&
-                    !AnyNonZero(data, start + 160, 16)) return false;
+                    !highTemp && !temperatureConflict && !AnyNonZero(data, start + 160, 16)) return false;
             }
             if (lowSpare)
                 telemetryWarnings.Add("NVMe 可用备用空间 " + availableSpare + "% 低于阈值 " + availableSpareThreshold + "%");
-            int celsius = kelvin - 273;
             // Power On Hours is an unsigned 128-bit counter. Never truncate or wrap it.
             ulong hoursLow = BitConverter.ToUInt64(data, start + 128);
             ulong hoursHigh = BitConverter.ToUInt64(data, start + 136);
@@ -99,7 +110,6 @@ namespace DiskDesk
             ulong mediaHigh = BitConverter.ToUInt64(data, start + 168);
             long nvmeMediaErrors = (mediaHigh != 0 || mediaLow > (ulong)Int64.MaxValue) ? Int64.MaxValue : (long)mediaLow;
 
-            int? wmiTemp = disk.TemperatureCelsius;
             long? wmiHours = ValidHours(disk.PowerOnHours);
             disk.PowerOnHours = wmiHours;
             int? wmiWear = disk.WearPercent;
@@ -121,10 +131,9 @@ namespace DiskDesk
                 conflicts.Add("通电时长 WMI " + wmiHours.Value.ToString("N0", CultureInfo.InvariantCulture) +
                     "h vs NVMe " + nvmeHours.Value.ToString("N0", CultureInfo.InvariantCulture) + "h");
             }
-            bool temperatureCrossing = temperatureValid && wmiTemp.HasValue && (celsius >= 65) != (wmiTemp.Value >= 65);
             if (temperatureCrossing && wmiTemp.Value >= 65)
                 telemetryWarnings.Add("WMI 温度达到 " + wmiTemp.Value + "°C，与 NVMe 高温警戒状态不一致");
-            if (temperatureValid && wmiTemp.HasValue && (temperatureCrossing || Math.Abs((long)celsius - wmiTemp.Value) >= 15))
+            if (temperatureConflict)
             {
                 conflicts.Add("温度 WMI " + wmiTemp.Value.ToString(CultureInfo.InvariantCulture) +
                     "°C vs NVMe " + celsius.ToString(CultureInfo.InvariantCulture) + "°C");

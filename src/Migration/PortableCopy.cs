@@ -131,6 +131,9 @@ namespace DiskDesk
                 this.digest = digest;
             }
 
+            internal CopyObject Identity { get { return identity; } }
+            internal bool IsFile { get { return digest != null; } }
+
             internal bool IsRevision(CopyObject stamp) { return identity.SameRevision(stamp); }
 
             internal void WriteContent(BinaryWriter writer)
@@ -171,16 +174,25 @@ namespace DiskDesk
 
         internal static Dictionary<string, ReadStamp> ReadSourceStamps(CopyPlan plan, CancellationToken token)
         {
-            return ReadStamps(plan.Source, plan.Entries, token);
+            bool ignored;
+            return ReadStamps(plan.Source, plan.Entries, token, false, out ignored);
         }
 
         internal static Dictionary<string, ReadStamp> ReadTreeStamps(string folder, CancellationToken token)
         {
-            return ReadStamps(folder, ReadTree(folder, token), token);
+            bool ignored;
+            return ReadStamps(folder, ReadTree(folder, token, false), token, false, out ignored);
         }
 
-        private static Dictionary<string, ReadStamp> ReadStamps(string root, List<CopyEntry> entries, CancellationToken token)
+        internal static Dictionary<string, ReadStamp> ReadTreeStampsForLegacyBackup(string folder, CancellationToken token, out bool hasInternalHardLinks)
         {
+            return ReadStamps(folder, ReadTree(folder, token, true), token, true, out hasInternalHardLinks);
+        }
+
+        private static Dictionary<string, ReadStamp> ReadStamps(string root, List<CopyEntry> entries, CancellationToken token,
+            bool allowInternalHardLinks, out bool hasInternalHardLinks)
+        {
+            hasInternalHardLinks = false;
             CopyObject.ReadPlainDirectoryNoAds(root);
             var stamps = new Dictionary<string, ReadStamp>(StringComparer.Ordinal);
             var bytes = new byte[ChunkSize];
@@ -198,6 +210,10 @@ namespace DiskDesk
                 using (var stream = Stream(path))
                 {
                     var before = CopyObject.ReadStream(stream, path);
+                    if (before.Links == 0)
+                        throw new IOException("文件硬链接计数无效：" + path);
+                    if (!allowInternalHardLinks && before.Links != 1)
+                        throw new IOException("文件存在多处硬链接，无法安全迁移或核验：" + path);
                     if (!FileIdentity.SingleStream(stream.SafeFileHandle))
                         throw new IOException("文件存在附加数据流或无法核实：" + path);
                     if (stream.Length != entry.Bytes || File.GetLastWriteTimeUtc(path) != entry.Changed)
@@ -208,7 +224,31 @@ namespace DiskDesk
                     stamps.Add(entry.Relative, new ReadStamp(before, digest));
                 }
             }
-            ConfirmSource(root, entries, token);
+            if (allowInternalHardLinks)
+            {
+                var internalCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+                foreach (var kv in stamps)
+                {
+                    if (!kv.Value.IsFile) continue;
+                    string key = kv.Value.Identity.Key;
+                    int count;
+                    internalCounts.TryGetValue(key, out count);
+                    internalCounts[key] = count + 1;
+                }
+                foreach (var kv in stamps)
+                {
+                    if (!kv.Value.IsFile) continue;
+                    uint links = kv.Value.Identity.Links;
+                    int internalCount = internalCounts[kv.Value.Identity.Key];
+                    if (links == 0 || links > (uint)internalCount)
+                        throw new IOException("备份包含指向目录外部的硬链接，已阻止回滚：" + kv.Key);
+                    if (links != (uint)internalCount)
+                        throw new IOException("备份文件硬链接计数异常，已阻止回滚：" + kv.Key);
+                    if (links > 1)
+                        hasInternalHardLinks = true;
+                }
+            }
+            ConfirmSource(root, entries, token, allowInternalHardLinks);
             return stamps;
         }
 
@@ -292,9 +332,9 @@ namespace DiskDesk
             ConfirmSource(plan.Source, plan.Entries, token);
         }
 
-        private static void ConfirmSource(string root, List<CopyEntry> entries, CancellationToken token)
+        private static void ConfirmSource(string root, List<CopyEntry> entries, CancellationToken token, bool allowHardLinks = false)
         {
-            var latest = ReadTree(root, token).ToDictionary(entry => entry.Relative, StringComparer.Ordinal);
+            var latest = ReadTree(root, token, allowHardLinks).ToDictionary(entry => entry.Relative, StringComparer.Ordinal);
             if (latest.Count != entries.Count) throw new IOException("源目录已发生变化，请重新检查。");
             foreach (var entry in entries)
             {
@@ -317,6 +357,11 @@ namespace DiskDesk
 
         private static List<CopyEntry> ReadTree(string root, CancellationToken token)
         {
+            return ReadTree(root, token, false);
+        }
+
+        private static List<CopyEntry> ReadTree(string root, CancellationToken token, bool allowHardLinks)
+        {
             var entries = new List<CopyEntry>();
             var pending = new Stack<string>();
             pending.Push(root);
@@ -337,6 +382,11 @@ namespace DiskDesk
                     }
                     else
                     {
+                        var stamp = CopyObject.ReadPath(item, false);
+                        if (stamp.Links == 0)
+                            throw new IOException("文件硬链接计数无效：" + item);
+                        if (!allowHardLinks && stamp.Links != 1)
+                            throw new IOException("目录包含多处硬链接文件，无法安全迁移：" + item);
                         var info = new FileInfo(item);
                         entries.Add(new CopyEntry(relative, false, info.Length, info.LastWriteTimeUtc));
                     }
@@ -351,6 +401,9 @@ namespace DiskDesk
             PlainAttributes(source);
             using (var input = Stream(source))
             {
+                var sourceStamp = CopyObject.ReadStream(input, source);
+                if (sourceStamp.Links != 1)
+                    throw new IOException("源文件存在多处硬链接，无法安全迁移：" + entry.Relative);
                 if (input.Length != entry.Bytes || File.GetLastWriteTimeUtc(source) != entry.Changed)
                     throw new IOException("源文件已发生变化，请重新检查：" + entry.Relative);
                 CopyProgress onCopy = (total, transferred, streamSize, streamTransferred, stream, reason, from, to, state) =>
@@ -374,6 +427,8 @@ namespace DiskDesk
                 using (var output = Stream(destination))
                 {
                     var identity = CopyObject.ReadStream(output, destination);
+                    if (identity.Links != 1)
+                        throw new IOException("目标文件存在多处硬链接：" + entry.Relative);
                     if (!stage.Created.HasValue || !identity.SameObject(stage.Created.Value))
                         throw new IOException("无法确认本次复制的目标文件：" + entry.Relative);
                     stage.Digest = Hash(input, token, bytes);

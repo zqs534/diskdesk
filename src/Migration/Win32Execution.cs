@@ -200,6 +200,61 @@ namespace DiskDesk
             return ReadReceiptsCore(false, true);
         }
 
+        internal IReadOnlyList<string> DescribeActiveDriveReferences(char driveLetter)
+        {
+            char targetDrive = Char.ToUpperInvariant(driveLetter);
+            var hits = new List<string>();
+            foreach (var item in ReadProtectedReceipts())
+            {
+                var path = RecordPath(item.Id);
+                bool hasRestored = Exists(path + ".restored");
+                bool hasCleaned = Exists(path + ".cleaned");
+                bool hasBackup = Exists(item.Backup);
+                bool hasCleaning = Exists(item.CleaningBackup);
+                bool hasParked = Exists(item.ParkedLink);
+                bool sourceIsReparse = IsExistingReparsePoint(item.Source);
+                bool legacyRestored = !hasRestored && !hasCleaned && !hasBackup && !hasCleaning && !hasParked && !sourceIsReparse &&
+                    IsLegacyRestoredWithoutMarker(item);
+                if ((hasRestored || legacyRestored) && !hasCleaned && !hasBackup && !hasCleaning && !hasParked && !sourceIsReparse)
+                    continue;
+
+                string state;
+                if (hasRestored && hasCleaned) state = "状态冲突";
+                else if (hasBackup && hasCleaning) state = "副本冲突";
+                else if (hasCleaning) state = "清理未完成";
+                else if (hasParked) state = "迁移/回滚未完成";
+                else if (hasCleaned) state = "已迁移（副本已清理）";
+                else if (hasBackup) state = "已迁移（含未清理副本）";
+                else state = "迁移状态待核对";
+
+                var referenced = new List<string>();
+                if (PathOnDrive(item.Destination, targetDrive)) referenced.Add("目标目录");
+                if (PathOnDrive(item.Source, targetDrive) && (sourceIsReparse || hasBackup || hasCleaning || hasParked || hasCleaned))
+                    referenced.Add("原路径/联接");
+                if (hasBackup && PathOnDrive(item.Backup, targetDrive)) referenced.Add("回滚副本");
+                if (hasCleaning && PathOnDrive(item.CleaningBackup, targetDrive)) referenced.Add("清理中副本");
+                if (hasParked && PathOnDrive(item.ParkedLink, targetDrive)) referenced.Add("临时联接");
+                if (referenced.Count > 0)
+                    hits.Add(item.Name + "（" + state + " · " + String.Join("/", referenced.ToArray()) + "）");
+            }
+            return hits;
+        }
+
+        private static bool PathOnDrive(string path, char driveLetter)
+        {
+            return !String.IsNullOrWhiteSpace(path) && path.Length >= 2 && path[1] == ':' &&
+                Char.ToUpperInvariant(path[0]) == driveLetter;
+        }
+
+        private static bool IsExistingReparsePoint(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) return false;
+            try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return true; }
+            catch (ArgumentException) { return false; }
+        }
+
         private IReadOnlyList<Win32MigrationReceipt> ReadReceiptsCore(bool backupsOnly, bool strict)
         {
             if (strict)
@@ -281,11 +336,33 @@ namespace DiskDesk
             return records;
         }
 
-        private static void VerifyContent(Win32MigrationReceipt item, string folder, CancellationToken token)
+        private static void VerifyContent(Win32MigrationReceipt item, string folder, CancellationToken token,
+            bool allowLegacyInternalHardLinks, out bool hasInternalHardLinks)
         {
-            if (String.IsNullOrEmpty(item.Fingerprint) ||
-                PortableCopy.Fingerprint(PortableCopy.ReadTreeStamps(folder, token)) != item.Fingerprint)
+            if (String.IsNullOrEmpty(item.Fingerprint))
                 throw new IOException("目录内容与迁移时不一致或缺少原始指纹，已停止操作：" + folder);
+            Dictionary<string, PortableCopy.ReadStamp> stamps;
+            if (allowLegacyInternalHardLinks)
+            {
+                stamps = PortableCopy.ReadTreeStampsForLegacyBackup(folder, token, out hasInternalHardLinks);
+            }
+            else
+            {
+                stamps = PortableCopy.ReadTreeStamps(folder, token);
+                hasInternalHardLinks = false;
+            }
+            if (PortableCopy.Fingerprint(stamps) != item.Fingerprint)
+                throw new IOException("目录内容与迁移时不一致或缺少原始指纹，已停止操作：" + folder);
+        }
+
+        private static bool IsLegacyRestoredWithoutMarker(Win32MigrationReceipt item)
+        {
+            if (item == null || String.IsNullOrEmpty(item.SourceKey)) return false;
+            if (Exists(item.Backup) || Exists(item.CleaningBackup) || Exists(item.ParkedLink)) return false;
+            if (!Exists(item.Source) || IsExistingReparsePoint(item.Source)) return false;
+            try { return CopyObject.ReadPath(item.Source, true).Key == item.SourceKey; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
         }
 
         private string InspectHistory(Win32MigrationReceipt item, IReadOnlyList<InstalledApp> installed, CancellationToken token)
@@ -301,8 +378,7 @@ namespace DiskDesk
                 // Legacy receipts lack a completion marker. A missing backup alone proves no outcome.
                 if (Exists(item.ParkedLink) && CopyObject.ReadJunctionKey(item.ParkedLink, item.Destination) == item.LinkKey)
                     return "已回滚";
-                if (Exists(item.Source) && (File.GetAttributes(item.Source) & FileAttributes.ReparsePoint) == 0 &&
-                    CopyObject.ReadPath(item.Source, true).Key == item.SourceKey) return "已回滚";
+                if (IsLegacyRestoredWithoutMarker(item)) return "已回滚";
                 return "副本缺失";
             }
             if (backup && item.CleanupStarted) return "副本冲突";
@@ -312,10 +388,17 @@ namespace DiskDesk
             RequirePrivateDirectory(Path.GetDirectoryName(item.Source));
             var folder = backup ? item.Backup : item.CleaningBackup;
             if (CopyObject.ReadPath(folder, true).Key != item.SourceKey) return "副本已变化";
+            bool backupHasHardLinks = false;
             if (backup)
             {
-                try { VerifyContent(item, folder, token); }
+                try { VerifyContent(item, folder, token, true, out backupHasHardLinks); }
                 catch (IOException) { return "副本内容异常"; }
+            }
+            else
+            {
+                try { ReadBackup(folder, item.SourceKey, token); }
+                catch (IOException) { return "副本内容异常"; }
+                catch (UnauthorizedAccessException) { return "副本无权访问"; }
             }
             if (!Exists(item.Source))
             {
@@ -329,10 +412,16 @@ namespace DiskDesk
             {
                 if (!Exists(item.Destination)) return "目标目录缺失";
                 CheckDestination(item);
-                VerifyContent(item, item.Destination, token);
+                bool destIgnored;
+                VerifyContent(item, item.Destination, token, false, out destIgnored);
             }
             catch (IOException) { return "目标目录异常"; }
             catch (UnauthorizedAccessException) { return "目标目录无权访问"; }
+            if (backupHasHardLinks)
+            {
+                item.CanClean = false;
+                return "已迁移（含旧版内部硬链接，仅支持回滚）";
+            }
             item.CanClean = true;
             return backup ? "已迁移" : "清理未完成";
         }
@@ -361,7 +450,8 @@ namespace DiskDesk
                 requireClosed(saved.Source);
                 requireClosed(saved.Destination);
                 token.ThrowIfCancellationRequested();
-                if (Exists(saved.Backup)) VerifyContent(saved, saved.Backup, token);
+                bool backupHasHardLinks;
+                if (Exists(saved.Backup)) VerifyContent(saved, saved.Backup, token, true, out backupHasHardLinks);
                 token.ThrowIfCancellationRequested();
                 Restore(saved);
                 MarkOutcome(saved, ".restored");
@@ -371,9 +461,10 @@ namespace DiskDesk
 
         private static void CheckRegistration(Win32MigrationReceipt receipt, IReadOnlyList<InstalledApp> installed)
         {
-            var matches = installed.Where(app => String.Equals(app.Key, receipt.AppKey, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
-            Win32MigrationPlan.CheckSourceScope(installed, receipt.AppKey, receipt.Source);
-            Win32MigrationPlan.CheckConflicts(installed, receipt.AppKey, receipt.Destination,
+            var matches = installed.Where(app => Win32MigrationPlan.MatchesAppKey(app.Key, receipt.AppKey)).Take(2).ToArray();
+            string matchKey = matches.Length == 1 ? matches[0].Key : receipt.AppKey;
+            Win32MigrationPlan.CheckSourceScope(installed, matchKey, receipt.Source);
+            Win32MigrationPlan.CheckConflicts(installed, matchKey, receipt.Destination,
                 receipt.Backup, receipt.CleaningBackup, receipt.ParkedLink);
             if (matches.Length != 1 || String.IsNullOrEmpty(receipt.Fingerprint) ||
                 matches[0].Name != receipt.Name || matches[0].Version != receipt.Version ||

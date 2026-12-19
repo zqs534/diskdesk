@@ -87,6 +87,29 @@ namespace DiskDesk
             return ReadVerified(read).Contains(path) ? "迁移或回滚目录受保护" : null;
         }
 
+        internal static string DriveLetterChangeBlock(string driveLetter, Win32Migration win32, DevCacheMigration caches)
+        {
+            if (String.IsNullOrWhiteSpace(driveLetter)) return "无法确认待修改的原盘符。";
+            char drive = Char.ToUpperInvariant(driveLetter.Trim()[0]);
+            if (drive < 'A' || drive > 'Z') return "无法确认待修改的原盘符。";
+            var refs = new List<string>();
+            try
+            {
+                if (win32 != null) refs.AddRange(win32.DescribeActiveDriveReferences(drive));
+                if (caches != null) refs.AddRange(caches.DescribeActiveDriveReferences(drive));
+            }
+            catch (Exception error)
+            {
+                return "无法核实迁移或开发缓存保护记录，已阻止更改盘符 " + drive + ":：" + error.Message;
+            }
+            if (refs.Count > 0)
+            {
+                return "盘符 " + drive + ": 仍被活跃迁移关系或开发缓存引用，已阻止更改盘符（请先回滚或清理对应迁移）：" +
+                    String.Join("；", refs.ToArray());
+            }
+            return null;
+        }
+
         internal bool Contains(string path)
         {
             if (IsUnverifiable) return true;

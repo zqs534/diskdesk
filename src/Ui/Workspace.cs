@@ -44,6 +44,7 @@ namespace DiskDesk
         private string tab = "按目录";
         private ScanResult current;
         private ScanResult lastDriveScan;
+        private int scanGeneration;
         private CleanupPreview cleanup;
         private string cleanupBlockError;
         private CancellationTokenSource scanOperation;
@@ -619,7 +620,7 @@ namespace DiskDesk
             finally
             {
                 portableImporting = false;
-                if (!closed && page == "总览") Render();
+                if (!closed) Render();
             }
         }
 
@@ -982,6 +983,8 @@ namespace DiskDesk
             if (!NativeIdle || ScanVolume == null || (quick && !ScanIsSystem)) return;
             var engine = cleanupEngine;
             var operation = new CancellationTokenSource();
+            int expectedGeneration = ++scanGeneration;
+            var expectedDrive = NormalizeDriveRoot(scanDrive);
             scanOperation = operation;
             scanStatus = quick ? "正在扫描常用目录…" : "正在读取目录…";
             if (!drill) { page = AnalysisPage; tab = "按目录"; }
@@ -989,7 +992,7 @@ namespace DiskDesk
             Render();
             var progress = new Progress<string>(folder =>
             {
-                if (scanOperation != operation) return;
+                if (scanOperation != operation || scanGeneration != expectedGeneration) return;
                 scanStatus = "正在读取  " + folder;
                 if (scanStatusLabel != null) scanStatusLabel.Text = scanStatus;
             });
@@ -1012,6 +1015,9 @@ namespace DiskDesk
                     return Tuple.Create(result, preview, refreshedVolumes, previewError);
                 });
                 operation.Token.ThrowIfCancellationRequested();
+                if (scanGeneration != expectedGeneration || scanOperation != operation ||
+                    !String.Equals(NormalizeDriveRoot(scanDrive), expectedDrive, StringComparison.OrdinalIgnoreCase))
+                    return;
                 if (outcome.Item1.CompletedAt == default(DateTime)) throw new IOException("扫描位置不可访问。");
                 volumes = outcome.Item3;
                 if (drill && current != null) parents.Push(current);
@@ -1028,11 +1034,17 @@ namespace DiskDesk
                 largeFileCategoryFilter = LargeFileClassifier.All;
                 scanStatus = "扫描完成 · 跳过 " + current.ErrorCount + " 处无法读取的位置和 " + current.LinkCount + " 处链接或云占位。";
             }
-            catch (OperationCanceledException) { scanStatus = "扫描已取消。"; }
-            catch (Exception ex) { scanStatus = "扫描未完成：" + ex.Message; }
+            catch (OperationCanceledException)
+            {
+                if (scanGeneration == expectedGeneration) scanStatus = "扫描已取消。";
+            }
+            catch (Exception ex)
+            {
+                if (scanGeneration == expectedGeneration) scanStatus = "扫描未完成：" + ex.Message;
+            }
             finally
             {
-                scanOperation = null;
+                if (scanOperation == operation) scanOperation = null;
                 operation.Dispose();
                 if (!closed) Render();
             }
@@ -1084,6 +1096,143 @@ namespace DiskDesk
             grid.Children.Add(left);
             grid.Children.Add(right);
             content.Children.Add(grid);
+        }
+
+        private static string NormalizeDriveRoot(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) return null;
+            var root = DiskLayout.DriveRoot(path);
+            if (!String.IsNullOrEmpty(root)) return root;
+            try
+            {
+                var pathRoot = System.IO.Path.GetPathRoot(path);
+                return String.IsNullOrWhiteSpace(pathRoot) ? null : (DiskLayout.DriveRoot(pathRoot) ?? pathRoot);
+            }
+            catch (ArgumentException) { return null; }
+        }
+
+        private static bool DriveMatches(string candidatePath, string normalizedAffected)
+        {
+            if (String.IsNullOrEmpty(normalizedAffected)) return true;
+            var normalizedCandidate = NormalizeDriveRoot(candidatePath);
+            return String.Equals(normalizedCandidate, normalizedAffected, StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal void InvalidateDriveScanCache(string affectedDrive)
+        {
+            var normalizedAffected = NormalizeDriveRoot(affectedDrive);
+            if (lastDriveScan != null && DriveMatches(lastDriveScan.Root, normalizedAffected))
+            {
+                lastDriveScan.Stale = true;
+                lastDriveScan = null;
+            }
+            if (current != null && DriveMatches(current.Root, normalizedAffected))
+            {
+                current.Stale = true;
+                current = null;
+                parents.Clear();
+                treeNode = null;
+            }
+            if (treeNode != null && DriveMatches(treeNode.Path, normalizedAffected))
+            {
+                treeNode = null;
+            }
+            if (DriveMatches(scanDrive, normalizedAffected))
+            {
+                scanGeneration++;
+                var activeScan = scanOperation;
+                if (activeScan != null)
+                {
+                    try { activeScan.Cancel(); }
+                    catch (ObjectDisposedException) { }
+                }
+            }
+        }
+
+        internal static string ResolveActiveScanDrive(string currentScanDrive, IList<VolumeInfo> latestVolumes, string systemDrive)
+        {
+            var normalizedCurrent = DiskLayout.DriveRoot(currentScanDrive) ?? currentScanDrive;
+            var normalizedSystem = DiskLayout.DriveRoot(systemDrive) ?? systemDrive;
+            if (latestVolumes != null && latestVolumes.Count > 0)
+            {
+                if (!String.IsNullOrEmpty(normalizedCurrent))
+                {
+                    for (int i = 0; i < latestVolumes.Count; i++)
+                    {
+                        var v = latestVolumes[i];
+                        if (v == null || String.IsNullOrWhiteSpace(v.Root)) continue;
+                        var vRoot = DiskLayout.DriveRoot(v.Root) ?? v.Root;
+                        if (String.Equals(vRoot, normalizedCurrent, StringComparison.OrdinalIgnoreCase))
+                            return v.Root;
+                    }
+                }
+                if (!String.IsNullOrEmpty(normalizedSystem))
+                {
+                    for (int i = 0; i < latestVolumes.Count; i++)
+                    {
+                        var v = latestVolumes[i];
+                        if (v == null || String.IsNullOrWhiteSpace(v.Root)) continue;
+                        var vRoot = DiskLayout.DriveRoot(v.Root) ?? v.Root;
+                        if (String.Equals(vRoot, normalizedSystem, StringComparison.OrdinalIgnoreCase))
+                            return v.Root;
+                    }
+                }
+                for (int i = 0; i < latestVolumes.Count; i++)
+                {
+                    var v = latestVolumes[i];
+                    if (v != null && !String.IsNullOrWhiteSpace(v.Root))
+                        return v.Root;
+                }
+            }
+            return !String.IsNullOrEmpty(normalizedSystem) ? normalizedSystem : currentScanDrive;
+        }
+
+        internal void ApplyRefreshedVolumes(List<VolumeInfo> refreshedVolumes, bool invalidateScanCache)
+        {
+            if (refreshedVolumes != null)
+                volumes = refreshedVolumes;
+            var nextDrive = ResolveActiveScanDrive(scanDrive, volumes, Drive);
+            var nextNorm = DiskLayout.DriveRoot(nextDrive) ?? nextDrive;
+            var curNorm = DiskLayout.DriveRoot(scanDrive) ?? scanDrive;
+            bool driveChanged = !String.IsNullOrEmpty(nextNorm) &&
+                !String.Equals(nextNorm, curNorm, StringComparison.OrdinalIgnoreCase);
+            if (driveChanged)
+            {
+                scanDrive = nextDrive;
+                cleanupEngine = cleanupForDrive(scanDrive);
+            }
+            if (invalidateScanCache || driveChanged)
+            {
+                scanGeneration++;
+                var activeScan = scanOperation;
+                if (activeScan != null)
+                {
+                    try { activeScan.Cancel(); }
+                    catch (ObjectDisposedException) { }
+                }
+                if (lastDriveScan != null) lastDriveScan.Stale = true;
+                if (current != null) current.Stale = true;
+                current = lastDriveScan = null;
+                parents.Clear();
+                treeNode = null;
+                cleanup = null;
+                cleanupBlockError = null;
+                cleanupPlan = null;
+                cleanupChoices = null;
+                rehearsal = null;
+                rehearsalStatus = null;
+                cleanupOutcome = null;
+                var previousRefresh = cleanupRefreshOp;
+                cleanupRefreshOp = null;
+                cleanupRefreshSeq++;
+                refreshingCleanup = false;
+                if (previousRefresh != null) previousRefresh.Cancel();
+                var previousDiagnostics = diagnosticsOperation;
+                diagnosticsOperation = null;
+                if (previousDiagnostics != null) previousDiagnostics.Cancel();
+                diagnosticsReport = null;
+                diagnosticsStatus = "";
+            }
         }
 
         private void AddNote(string message)

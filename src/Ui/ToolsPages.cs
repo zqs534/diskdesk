@@ -202,6 +202,7 @@ namespace DiskDesk
                 var conflict = DirectoryProtection.MigrationBlock(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), plan.Destination);
                 if (conflict != null) throw new System.IO.IOException(conflict);
                 await Task.Run(() => PortableCopy.Execute(plan, operation.Token, ((IProgress<string>)progress).Report));
+                InvalidateDriveScanCache(plan.Destination);
                 migratedFolder = plan.Destination;
                 migrationStatus = "";
                 migrationPlan = null;
@@ -522,9 +523,16 @@ namespace DiskDesk
             panel.Children.Add(PartitionBar(preview.Disk.Bytes, segments, preview.Recipient, preview.Donor));
         }
 
-        private async void LoadLayout()
+        private void LoadLayout()
+        {
+            LoadLayout(false);
+        }
+
+        private async void LoadLayout(bool refreshVolumesAndResetScan)
         {
             if (layoutOperation != null) return;
+            if (refreshVolumesAndResetScan)
+                ApplyRefreshedVolumes(null, true);
             resizePlan = null;
             createPlan = null;
             letterPlan = null;
@@ -534,7 +542,16 @@ namespace DiskDesk
             if (page == "磁盘分区") Render();
             try
             {
-                layout = await Task.Run(() => DiskLayout.Read(Drive, operation.Token));
+                var loaded = await Task.Run(() =>
+                {
+                    var diskLayout = DiskLayout.Read(Drive, operation.Token);
+                    List<VolumeInfo> freshVolumes = null;
+                    try { freshVolumes = Inventory.Volumes(); }
+                    catch (Exception) { }
+                    return Tuple.Create(diskLayout, freshVolumes);
+                });
+                layout = loaded.Item1;
+                ApplyRefreshedVolumes(loaded.Item2, refreshVolumesAndResetScan);
                 transferMeasurements.Clear();
                 layoutStatus = "";
             }
@@ -544,7 +561,7 @@ namespace DiskDesk
             {
                 layoutOperation = null;
                 operation.Dispose();
-                if (!closed && page == "磁盘分区") Render();
+                if (!closed) Render();
             }
         }
 

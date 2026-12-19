@@ -100,8 +100,9 @@ namespace DiskDesk
         public readonly string DiskId, DevicePath, PartitionId, OriginalLetter;
         public readonly long Offset, Bytes;
         public readonly char Letter;
+        private readonly Func<string, string> volumeUsageBlock;
 
-        private ChangeDriveLetterPlan(PartitionResizeState state, char letter)
+        private ChangeDriveLetterPlan(PartitionResizeState state, char letter, Func<string, string> volumeUsageBlock)
         {
             DiskNumber = state.DiskNumber;
             PartitionNumber = state.PartitionNumber;
@@ -112,9 +113,11 @@ namespace DiskDesk
             Offset = state.Offset;
             Bytes = state.Bytes;
             Letter = letter;
+            this.volumeUsageBlock = volumeUsageBlock;
         }
 
-        public static ChangeDriveLetterPlan Create(PartitionResizeState state, char letter, IEnumerable<char> available)
+        public static ChangeDriveLetterPlan Create(PartitionResizeState state, char letter, IEnumerable<char> available,
+            Func<string, string> volumeUsageBlock = null)
         {
             if (state == null || !state.Eligible || state.Boot || String.IsNullOrEmpty(state.DiskId)
                 || String.IsNullOrEmpty(state.DevicePath) || String.IsNullOrEmpty(state.PartitionId))
@@ -126,7 +129,12 @@ namespace DiskDesk
             PartitionInput.Range(state.Offset, state.Bytes);
             PartitionCommands.CheckLetter(letter, available);
             if (letter == state.Letter[0]) throw new InvalidOperationException("新旧盘符必须不同。");
-            return new ChangeDriveLetterPlan(state, letter);
+            if (volumeUsageBlock != null)
+            {
+                var blocked = volumeUsageBlock(state.Letter);
+                if (!String.IsNullOrEmpty(blocked)) throw new InvalidOperationException(blocked);
+            }
+            return new ChangeDriveLetterPlan(state, letter, volumeUsageBlock);
         }
 
         public void Verify(PartitionResizeState state, IEnumerable<char> available)
@@ -136,7 +144,7 @@ namespace DiskDesk
                 || !PartitionResizePlan.Same(state.DevicePath, DevicePath) || !PartitionResizePlan.Same(state.PartitionId, PartitionId)
                 || !PartitionResizePlan.Same(state.Letter, OriginalLetter))
                 throw new InvalidOperationException("分区或原盘符已变化，请重新预览。");
-            Create(state, Letter, available);
+            Create(state, Letter, available, volumeUsageBlock);
         }
     }
 

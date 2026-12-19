@@ -1018,6 +1018,8 @@ namespace DiskDesk
                     BuildArtifactCleaner.Execute(plan, operation.Token, ((IProgress<string>)progress).Report, auditLog));
                 if (artifactOperation != operation) return;
                 artifactOutcome = outcome;
+                if (outcome != null && (outcome.DeletedFiles > 0 || outcome.DeletedDirectories > 0 || outcome.DeletedItems > 0))
+                    InvalidateDriveScanCache(plan.Scan.DriveRoot);
                 RemoveDeletedArtifactsFromScan(outcome);
                 artifactStatusDanger = outcome.Failure != null;
                 artifactStatus = outcome.Failure != null ? "清理已中断，已删除 " + outcome.DeletedFiles + " 个文件。" + outcome.Failure : outcome.Cancelled

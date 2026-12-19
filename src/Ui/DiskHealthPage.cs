@@ -175,7 +175,7 @@ namespace DiskDesk
             {
                 if (healthOperation == operation) healthOperation = null;
                 operation.Dispose();
-                if (!closed && page == "磁盘健康") Render();
+                if (!closed) Render();
             }
         }
     }

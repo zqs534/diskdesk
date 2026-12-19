@@ -320,6 +320,8 @@ namespace DiskDesk
             try
             {
                 var receipt = await Task.Run(() => devCacheMigration.Execute(plan, operation.Token, ((IProgress<string>)progress).Report), operation.Token);
+                InvalidateDriveScanCache(receipt.Source);
+                InvalidateDriveScanCache(receipt.Destination);
                 devCachePlan = null;
                 selectedDevCacheReceiptId = receipt.Id;
                 devCacheStatus = "迁移完成！已设置用户环境变量 " + receipt.EnvVar + " = " + receipt.Destination +

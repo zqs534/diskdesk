@@ -261,8 +261,11 @@ namespace DiskDesk
                     (done, total) => ((IProgress<Tuple<int, int>>)progress).Report(Tuple.Create(done, total)), approved));
                 cleanupStatus = "";
                 cleanup = null;
-                if (cleanupOutcome.Deleted > 0)
+                if (cleanupOutcome.Deleted > 0 || cleanupOutcome.DeletedDirectories > 0)
+                {
+                    InvalidateDriveScanCache(scanDrive);
                     scanStatus = "清理后可重新扫描，更新目录和大文件的大小。";
+                }
                 try
                 {
                     var refreshed = await Task.Run(() => Tuple.Create(Inventory.Volumes(), engine.Preview(CancellationToken.None, tempCleanupDays)));
