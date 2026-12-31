@@ -66,6 +66,8 @@ internal static partial class ReadOnlyChecks
             new Snapshot { Disks = { null } }, new Snapshot { Disks = { new PhysicalDisk { Partitions = null } } },
             new Snapshot { Disks = { new PhysicalDisk { Partitions = { null } } } },
             new Snapshot { Volumes = { new VolumeInfo { Root = "D:" }, new VolumeInfo { Root = "d:" } } },
+            new Snapshot { Volumes = { new VolumeInfo { Root = @"D:\" }, new VolumeInfo { Root = "d:/" } } },
+            new Snapshot { Volumes = { new VolumeInfo { Root = @"D:\", Total = 100, Free = 101 } } },
             new Snapshot { Apps = { new InstalledApp { Key = "abc" }, new InstalledApp { Key = "ABC" } } },
             new Snapshot { Disks = { new PhysicalDisk(), new PhysicalDisk() } } })
         {
@@ -281,7 +283,7 @@ internal static partial class ReadOnlyChecks
             {
                 CapturedAt = start.AddDays(i), DirectoryRoot = @"C:\", DirectoryScanMode = i == 1 ? "quick" : "full",
                 Directories = new System.Collections.Generic.List<DirectorySummary>(),
-                Volumes = { new VolumeInfo { Root = "c:", Total = 1200, Free = 700 - 100 * i } }
+                Volumes = { new VolumeInfo { Root = i == 3 ? @"C:\" : "c:", Total = 1200, Free = 700 - 100 * i } }
             };
             for (int j = 1; j <= 7; j++)
             {
@@ -299,6 +301,9 @@ internal static partial class ReadOnlyChecks
         Require(result.Samples.Count == 4 && result.Samples[0].Used == 500 && result.Samples[3].Used == 800 &&
             result.Skipped == 3 && result.Previous.CapturedAt == start.AddDays(2) && result.Latest.CapturedAt == start.AddDays(3),
             "History must sort by capture time, skip invalid records and de-duplicate times.");
+        var changes = SnapshotStore.CompareDetailed(result.Previous, result.Latest).VolumeChanges;
+        Require(changes.Count == 1 && changes[0].Contains("剩余空间") && changes[0].Contains("500 B → 400 B"),
+            "History and snapshot comparison must recognize the same drive across root spellings.");
         Require(result.Scope.Contains("3 期") && result.Growth.Count == 5 && result.Released.Count == 5 &&
             result.Growth[0].DeltaBytes == 21 && result.Released[0].DeltaBytes == -21 &&
             result.Growth.Last().DeltaBytes == 9 && !result.Growth.Any(d => d.Path.Contains("OneSide")), "History rank or scope mismatch.");

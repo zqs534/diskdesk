@@ -536,7 +536,7 @@ namespace DiskDesk
                 var volumes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var apps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var disks = new HashSet<int>();
-                if (snapshot.Volumes.Any(v => v == null || String.IsNullOrWhiteSpace(v.Root) || !volumes.Add(v.Root)) ||
+                if (snapshot.Volumes.Any(v => v == null || String.IsNullOrWhiteSpace(v.Root) || !volumes.Add(VolumeKey(v))) ||
                     snapshot.Apps.Any(a => a == null || String.IsNullOrWhiteSpace(a.Key) || !apps.Add(a.Key)) ||
                     snapshot.Disks.Any(d => d == null || !disks.Add(d.Index) || d.Partitions == null ||
                         d.Partitions.Any(part => part == null)) ||
@@ -547,8 +547,15 @@ namespace DiskDesk
                     snapshot.Disks.Any(d => d.Bytes < 0 || d.Partitions.Any(part => part.Bytes < 0 || part.Offset < 0)) ||
                     (snapshot.Directories != null && snapshot.Directories.Any(d => d.Bytes < 0 || d.FileCount < 0 || d.Depth < 0)))
                     throw new InvalidDataException("快照包含非法负数容量或计数。");
+                if (snapshot.Volumes.Any(v => v.Free > v.Total))
+                    throw new InvalidDataException("快照中的卷剩余空间超过总容量。");
                 return snapshot;
             }
+        }
+
+        private static string VolumeKey(VolumeInfo volume)
+        {
+            return DiskLayout.DriveRoot(volume.Root) ?? volume.Root;
         }
 
         public static List<string> Compare(Snapshot before, Snapshot after)
@@ -563,16 +570,17 @@ namespace DiskDesk
             Change(diff.GeneralChanges, "处理器", before.Cpu, after.Cpu);
             CompareSize(diff.GeneralChanges, "物理内存", before.MemoryBytes, after.MemoryBytes);
 
-            var oldVolumes = before.Volumes.ToDictionary(volume => volume.Root, StringComparer.OrdinalIgnoreCase);
+            var oldVolumes = before.Volumes.ToDictionary(VolumeKey, StringComparer.OrdinalIgnoreCase);
             foreach (var volume in after.Volumes.OrderBy(v => v.Root))
             {
+                var key = VolumeKey(volume);
                 VolumeInfo previous;
-                if (!oldVolumes.TryGetValue(volume.Root, out previous)) diff.VolumeChanges.Add("新增卷 · " + volume.Root);
+                if (!oldVolumes.TryGetValue(key, out previous)) diff.VolumeChanges.Add("新增卷 · " + key);
                 else
                 {
-                    CompareSize(diff.VolumeChanges, volume.Root + " 总容量", previous.Total, volume.Total);
-                    CompareSize(diff.VolumeChanges, volume.Root + " 剩余空间", previous.Free, volume.Free);
-                    oldVolumes.Remove(volume.Root);
+                    CompareSize(diff.VolumeChanges, key + " 总容量", previous.Total, volume.Total);
+                    CompareSize(diff.VolumeChanges, key + " 剩余空间", previous.Free, volume.Free);
+                    oldVolumes.Remove(key);
                 }
             }
             foreach (var root in oldVolumes.Keys.OrderBy(root => root)) diff.VolumeChanges.Add("移除卷 · " + root);
