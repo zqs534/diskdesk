@@ -9,7 +9,6 @@ namespace DiskDesk
     {
         private DirectoryNode treeNode;
         private bool treeRelativeToVolume;
-        private int treeVisibleLimit = 100;
 
         private void DirectoryTreeTab(StackPanel panel)
         {
@@ -30,11 +29,11 @@ namespace DiskDesk
                 trail.Add(cursor);
             trail.Reverse();
 
-            var navBar = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+            var navBar = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
             var navActions = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
-            DockPanel.SetDock(navActions, Dock.Right);
+            navActions.Margin = new Thickness(0, 0, 0, 6);
             var upButton = ui.Button("返回上级", () => DrillIntoTree(treeNode.Parent), available: treeNode.Parent != null);
-            var openCurrent = ui.Button("打开当前目录", () => OpenFolderPath(treeNode.Path));
+            var openCurrent = ui.Button("打开当前目录", () => LocateMapEntry(treeNode.Path, false));
             openCurrent.Margin = new Thickness(0);
             navActions.Children.Add(upButton);
             navActions.Children.Add(openCurrent);
@@ -54,6 +53,9 @@ namespace DiskDesk
                 {
                     var currentCrumb = ui.Text(segment.Name, 14, ui.Ink, true);
                     currentCrumb.VerticalAlignment = VerticalAlignment.Center;
+                    currentCrumb.MaxWidth = 320;
+                    currentCrumb.TextWrapping = TextWrapping.NoWrap;
+                    currentCrumb.TextTrimming = TextTrimming.CharacterEllipsis;
                     currentCrumb.ToolTip = segment.Path;
                     breadcrumbs.Children.Add(currentCrumb);
                 }
@@ -64,12 +66,19 @@ namespace DiskDesk
                     crumbBtn.Padding = new Thickness(9, 4, 9, 4);
                     crumbBtn.MinHeight = 28;
                     crumbBtn.Margin = new Thickness(0, 2, 0, 2);
+                    crumbBtn.MaxWidth = 260;
                     crumbBtn.ToolTip = segment.Path;
                     breadcrumbs.Children.Add(crumbBtn);
                 }
             }
             navBar.Children.Add(breadcrumbs);
             panel.Children.Add(navBar);
+
+            if (tab == "空间地图")
+            {
+                SpaceMapTab(panel);
+                return;
+            }
 
             var volume = ScanVolume;
             long volumeUsed = (volume != null && volume.Total > volume.Free) ? (volume.Total - volume.Free) : 0;
@@ -78,9 +87,9 @@ namespace DiskDesk
             long basisBytes = useVolumeBasis ? volumeUsed : treeNode.TotalBytes;
 
             var summaryCard = new StackPanel();
-            var summaryRow = new DockPanel();
+            var summaryRow = new StackPanel();
             var basisRow = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
-            DockPanel.SetDock(basisRow, Dock.Right);
+            basisRow.Margin = new Thickness(0, 0, 0, 6);
             basisRow.Children.Add(ui.Button("相对当前目录", () =>
             {
                 if (!treeRelativeToVolume) return;
@@ -98,7 +107,11 @@ namespace DiskDesk
             summaryRow.Children.Add(basisRow);
 
             var info = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
-            info.Children.Add(ui.Text(treeNode.Path, 14, ui.Ink, true));
+            var title = ui.Text(treeNode.Path, 14, ui.Ink, true);
+            title.TextTrimming = TextTrimming.CharacterEllipsis;
+            title.TextWrapping = TextWrapping.NoWrap;
+            title.ToolTip = treeNode.Path;
+            info.Children.Add(title);
             var statsLine = ui.Text("递归总计 " + treeNode.Size + "（" + treeNode.ExactSize + "） · "
                 + treeNode.TotalFileCount.ToString("N0") + " 个文件 · "
                 + treeNode.SubdirectoryCount.ToString("N0") + " 个子目录", 12, ui.Muted);
@@ -133,36 +146,7 @@ namespace DiskDesk
                 return;
             }
 
-            int totalChildren = treeNode.Children.Count;
-            int showCount = Math.Min(totalChildren, treeVisibleLimit);
-            for (int i = 0; i < showCount; i++)
-            {
-                var child = treeNode.Children[i];
-                double pct = basisBytes > 0 ? child.TotalBytes * 100.0 / basisBytes : 0;
-                var target = child;
-                panel.Children.Add(TreeEntryRow(
-                    child.Name,
-                    child.Path,
-                    child.TotalBytes,
-                    child.TotalFileCount,
-                    child.SubdirectoryCount,
-                    pct,
-                    useVolumeBasis,
-                    child.Children.Count > 0,
-                    () => DrillIntoTree(target),
-                    target.Path));
-            }
-
-            if (totalChildren > showCount)
-            {
-                var moreBar = ui.Actions();
-                moreBar.Children.Add(ui.Button("显示更多（已展示 " + showCount.ToString("N0") + " / " + totalChildren.ToString("N0") + " 项）", () =>
-                {
-                    treeVisibleLimit += 100;
-                    Render();
-                }));
-                panel.Children.Add(moreBar);
-            }
+            AddTreeSearch(panel, basisBytes, useVolumeBasis);
         }
 
         private Border TreeEntryRow(string name, string path, long bytes, long files, int subdirs, double percentage,
@@ -178,6 +162,8 @@ namespace DiskDesk
             header.Children.Add(rightStats);
 
             var nameText = ui.Text(name, 14, ui.Ink, true);
+            nameText.TextWrapping = TextWrapping.NoWrap;
+            nameText.TextTrimming = TextTrimming.CharacterEllipsis;
             nameText.ToolTip = path;
             header.Children.Add(nameText);
             center.Children.Add(header);
@@ -207,20 +193,24 @@ namespace DiskDesk
                 drillBtn.MinHeight = 32;
                 actions.Children.Add(drillBtn);
             }
-            var openBtn = ui.Button("打开资源管理器", () => OpenFolderPath(explorerPath));
+            var openBtn = ui.Button("打开资源管理器", () => LocateMapEntry(explorerPath, false));
             openBtn.Padding = new Thickness(11, 6, 11, 6);
             openBtn.MinHeight = 32;
             openBtn.Margin = new Thickness(0);
             actions.Children.Add(openBtn);
 
-            return ui.DetailRow(null, center, actions);
+            var row = new StackPanel();
+            row.Children.Add(center);
+            actions.Margin = new Thickness(0, 6, 0, 0);
+            row.Children.Add(actions);
+            return new Border { Style = ui.Style("DetailRow"), Child = row };
         }
 
         private void DrillIntoTree(DirectoryNode target)
         {
             if (target == null) return;
             treeNode = target;
-            treeVisibleLimit = 100;
+            ResetTreeQuery();
             viewport.ScrollToTop();
             Render();
         }

@@ -250,7 +250,7 @@ namespace DiskDesk
             var panel = new StackPanel();
             panel.Children.Add(ui.Text("可清理开发构建产物（按占用体积降序）", 17, ui.Ink, true));
             ui.LabelIn(panel, "工作区 " + scan.Root + "  ·  共检出 " + scan.Projects.Count + " 个项目 / " +
-                scan.Items.Count.ToString("N0") + " 项产物（可清理合计 " + Units.Size(scan.TotalBytes) + "）  ·  扫描目录 " +
+                scan.Items.Count.ToString("N0") + " 项产物（可清理合计 " + Units.TotalSize(scan.TotalBytes) + "）  ·  扫描目录 " +
                 scan.ScannedDirectories.ToString("N0") + " 个",
                 13, ui.Ink, new Thickness(0, 5, 0, 0));
             ui.LabelIn(panel, "已安全跳过重解析点/云占位 " + scan.SkippedLinksOrCloud.ToString("N0") +
@@ -305,7 +305,7 @@ namespace DiskDesk
 
             var pillsRow = new WrapPanel { Margin = new Thickness(0, 4, 0, 2) };
             var allSelected = String.Equals(artifactCategoryFilter, BuildArtifactCleaner.AllCategories, StringComparison.Ordinal);
-            var allPillBtn = ui.Button("全部 (" + staleList.Count + " · " + Units.Size(staleList.Sum(x => x.Bytes)) + ")", () =>
+            var allPillBtn = ui.Button("全部 (" + staleList.Count + " · " + Units.TotalSize(staleList.Sum(x => (decimal)x.Bytes)) + ")", () =>
             {
                 if (allSelected) return;
                 artifactCategoryFilter = BuildArtifactCleaner.AllCategories;
@@ -321,13 +321,13 @@ namespace DiskDesk
 
             var categoryGroups = staleList
                 .GroupBy(item => item.Category)
-                .OrderByDescending(group => group.Sum(item => item.Bytes))
+                .OrderByDescending(group => group.Sum(item => (decimal)item.Bytes))
                 .ToList();
             foreach (var group in categoryGroups)
             {
                 var catName = group.Key;
                 bool active = String.Equals(artifactCategoryFilter, catName, StringComparison.Ordinal);
-                var btn = ui.Button(catName + " (" + group.Count() + " · " + Units.Size(group.Sum(x => x.Bytes)) + ")", () =>
+                var btn = ui.Button(catName + " (" + group.Count() + " · " + Units.TotalSize(group.Sum(x => (decimal)x.Bytes)) + ")", () =>
                 {
                     if (active) return;
                     artifactCategoryFilter = catName;
@@ -385,7 +385,7 @@ namespace DiskDesk
                     InvalidateArtifactPreview(preview);
                 bool hasActiveFiles = artifactPlan != null && artifactPlan.HasAnyActionableItem;
                 var selectedItems = scan.Items.Where(item => item.Selected).ToList();
-                long selectedBytes = selectedItems.Sum(item => item.EffectiveBytes(artifactKeepRustRelease));
+                decimal selectedBytes = selectedItems.Sum(item => (decimal)item.EffectiveBytes(artifactKeepRustRelease));
                 string exclusionNote = "";
                 if (hasValidPlan && artifactPlan != null)
                 {
@@ -399,7 +399,7 @@ namespace DiskDesk
                 selectedSummary.Text = (artifactGroupView
                     ? "项目视图命中 " + filteredGroups.Count + " 个项目（已展示前 " + shownCount + " 个项目 / " + visibleArtifacts.Count + " 项产物）"
                     : "列表视图命中 " + filteredFlat.Count + " 项（已展示前 " + shownCount + " 项）") +
-                    " · 已勾选 " + selectedItems.Count + " 项 · 预计释放 " + Units.Size(hasValidPlan ? artifactPlan.ActiveLockedBytes : selectedBytes) +
+                    " · 已勾选 " + selectedItems.Count + " 项 · 预计释放 " + Units.TotalSize(hasValidPlan ? artifactPlan.ActiveLockedBytes : selectedBytes) +
                     (selectedItems.Count > 0 && !hasValidPlan ? " · 请先点击「仅预演」锁定文件清单" : "") +
                     exclusionNote;
                 dryRunBtn.IsEnabled = NativeIdle && selectedItems.Count > 0;
@@ -810,7 +810,7 @@ namespace DiskDesk
             if (outcome.FreeBefore.HasValue && outcome.FreeAfter.HasValue)
             {
                 long delta = outcome.FreeAfter.Value - outcome.FreeBefore.Value;
-                ui.LabelIn(body, "所在卷可用空间实测变化：" + (delta >= 0 ? "+" : "−") + Units.Size(Math.Abs(delta)),
+                ui.LabelIn(body, "所在卷可用空间实测变化：" + (delta >= 0 ? "+" : "−") + Units.Size(Units.UnsignedMagnitude(delta)),
                     12, ui.Muted, new Thickness(0, 4, 0, 0));
             }
             if (outcome.Details.Count > 0)
@@ -861,7 +861,7 @@ namespace DiskDesk
                 artifactScan = scanned;
                 artifactStatusDanger = false;
                 artifactStatus = "扫描完成 · 共检出 " + scanned.Projects.Count + " 个项目 / " + scanned.Items.Count +
-                    " 项构建产物（可清理合计 " + Units.Size(scanned.TotalBytes) + "）。";
+                    " 项构建产物（可清理合计 " + Units.TotalSize(scanned.TotalBytes) + "）。";
             }
             catch (OperationCanceledException)
             {

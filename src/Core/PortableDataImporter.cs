@@ -28,6 +28,7 @@ namespace DiskDesk
         private const uint GenericReadAccess = 0x80000000U;
         private const uint ShareRead = 1U;
         private const uint OpenExisting = 3U;
+        private const uint OpenNoRecall = 0x00100000U;
         private const uint OpenReparsePoint = 0x00200000U;
         private static readonly string[] AllowedSubdirectories = new[]
         {
@@ -53,14 +54,14 @@ namespace DiskDesk
             if (PortableCopy.Within(sourceDataDir, normTarget) || PortableCopy.Within(normTarget, sourceDataDir))
                 throw new IOException("所选源数据目录与当前数据目录相同或重叠，无需导入。");
 
-            if (Directory.Exists(normTarget))
-                EnsureSafeDirectory(normTarget, "当前目标数据目录");
-            else
-            {
-                EnsureNearestExistingAncestorSafe(normTarget, "当前目标数据目录");
-                Directory.CreateDirectory(normTarget);
-            }
+            using (LocalDataGuard.PinParents(Path.Combine(sourceDataDir, ".probe"), false))
+            using (LocalDataGuard.PinParents(Path.Combine(normTarget, ".probe"), true))
+                return ImportPinned(sourceDataDir, normTarget, environment);
+        }
 
+        private static PortableDataImportResult ImportPinned(string sourceDataDir, string normTarget,
+            IUserEnvironmentStore environment)
+        {
             var result = new PortableDataImportResult
             {
                 SourceDataDirectory = sourceDataDir,
@@ -82,14 +83,11 @@ namespace DiskDesk
                 }
 
                 var dstSub = Path.Combine(normTarget, subName);
-                string[] srcFiles;
                 try
                 {
-                    if (Directory.Exists(dstSub))
-                        EnsureSafeDirectory(dstSub, "目标子目录");
-                    else
-                        Directory.CreateDirectory(dstSub);
-                    srcFiles = Directory.GetFiles(srcSub);
+                    using (LocalDataGuard.PinParents(Path.Combine(srcSub, ".probe"), false))
+                    using (LocalDataGuard.PinParents(Path.Combine(dstSub, ".probe"), true))
+                        ImportSubdirectory(subName, srcSub, dstSub, environment, result, importedSet, conflictSet);
                 }
                 catch (IOException ex)
                 {
@@ -101,51 +99,6 @@ namespace DiskDesk
                     result.FailedItems.Add(subName + "：" + ex.Message);
                     continue;
                 }
-
-                // Publish status markers only for receipts accepted in this import.
-                Array.Sort(srcFiles, StringComparer.OrdinalIgnoreCase);
-                var names = new HashSet<string>(srcFiles, StringComparer.OrdinalIgnoreCase);
-                foreach (var srcFile in srcFiles)
-                {
-                    var name = Path.GetFileName(srcFile);
-                    if (ShouldSkipTransientFile(name)) continue;
-                    var label = subName + "\\" + name;
-                    bool migration = subName != "snapshots";
-                    if (migration && name.EndsWith(".json", StringComparison.OrdinalIgnoreCase) &&
-                        names.Contains(srcFile + ".cleaned") && names.Contains(srcFile + ".restored"))
-                    {
-                        result.SkippedUnsafe++;
-                        result.Details.Add("迁移标记互斥，已跳过整组记录：" + label);
-                        continue;
-                    }
-                    if (migration && !name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
-                    {
-                        var extension = Path.GetExtension(name).ToLowerInvariant();
-                        var baseLabel = Path.ChangeExtension(label, null);
-                        if ((extension != ".cleaned" && extension != ".restored") ||
-                            !baseLabel.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
-                        {
-                            result.SkippedUnsafe++;
-                            result.Details.Add("已跳过无对应新记录的标记或未知文件：" + label);
-                            continue;
-                        }
-                        if (conflictSet.Contains(baseLabel) || importedSet.Contains(baseLabel))
-                        {
-                            if (TryCompleteMarker(srcFile, Path.Combine(dstSub, name), extension, environment, result, label))
-                                continue;
-                            result.SkippedConflicts++;
-                            result.ConflictItems.Add(label);
-                            conflictSet.Add(label);
-                            result.Details.Add("无法核实迁移状态或标记冲突，已跳过伴随标记：" + label);
-                            continue;
-                        }
-                        result.SkippedUnsafe++;
-                        result.Details.Add("已跳过无对应记录的标记：" + label);
-                        continue;
-                    }
-                    CopyPlainFileIfAbsent(srcFile, Path.Combine(dstSub, name), label, result, importedSet, conflictSet,
-                        migration && name.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
-                }
             }
 
             var srcAudit = Path.Combine(sourceDataDir, "cleanup-audit.json");
@@ -153,6 +106,57 @@ namespace DiskDesk
                 CopyPlainFileIfAbsent(srcAudit, Path.Combine(normTarget, "cleanup-audit.json"), "cleanup-audit.json", result, importedSet, conflictSet);
 
             return result;
+        }
+
+        private static void ImportSubdirectory(string subName, string srcSub, string dstSub,
+            IUserEnvironmentStore environment, PortableDataImportResult result,
+            HashSet<string> importedSet, HashSet<string> conflictSet)
+        {
+            var srcFiles = Directory.GetFiles(srcSub);
+            // Publish status markers only for receipts accepted in this import.
+            Array.Sort(srcFiles, StringComparer.OrdinalIgnoreCase);
+            var names = new HashSet<string>(srcFiles, StringComparer.OrdinalIgnoreCase);
+            foreach (var srcFile in srcFiles)
+            {
+                var name = Path.GetFileName(srcFile);
+                if (ShouldSkipTransientFile(name)) continue;
+                var label = subName + "\\" + name;
+                bool migration = subName != "snapshots";
+                if (migration && name.EndsWith(".json", StringComparison.OrdinalIgnoreCase) &&
+                    names.Contains(srcFile + ".cleaned") && names.Contains(srcFile + ".restored"))
+                {
+                    result.SkippedUnsafe++;
+                    result.Details.Add("迁移标记互斥，已跳过整组记录：" + label);
+                    continue;
+                }
+                if (migration && !name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                {
+                    var extension = Path.GetExtension(name).ToLowerInvariant();
+                    var baseLabel = Path.ChangeExtension(label, null);
+                    if ((extension != ".cleaned" && extension != ".restored") ||
+                        !baseLabel.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    {
+                        result.SkippedUnsafe++;
+                        result.Details.Add("已跳过无对应新记录的标记或未知文件：" + label);
+                        continue;
+                    }
+                    if (conflictSet.Contains(baseLabel) || importedSet.Contains(baseLabel))
+                    {
+                        if (TryCompleteMarker(srcFile, Path.Combine(dstSub, name), extension, environment, result, label))
+                            continue;
+                        result.SkippedConflicts++;
+                        result.ConflictItems.Add(label);
+                        conflictSet.Add(label);
+                        result.Details.Add("无法核实迁移状态或标记冲突，已跳过伴随标记：" + label);
+                        continue;
+                    }
+                    result.SkippedUnsafe++;
+                    result.Details.Add("已跳过无对应记录的标记：" + label);
+                    continue;
+                }
+                CopyPlainFileIfAbsent(srcFile, Path.Combine(dstSub, name), label, result, importedSet, conflictSet,
+                    migration && name.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
+            }
         }
 
         private static string ResolveSourceDataDirectory(string normSelected)
@@ -217,10 +221,11 @@ namespace DiskDesk
 
         private static FileStream OpenPlainReadStream(string source, bool exclusive = false)
         {
-            var handle = CreateFile(@"\\?\" + source, GenericReadAccess, exclusive ? 0U : ShareRead, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero);
+            var handle = CreateFile(@"\\?\" + source, GenericReadAccess, exclusive ? 0U : ShareRead, IntPtr.Zero, OpenExisting, OpenReparsePoint | OpenNoRecall, IntPtr.Zero);
             if (handle.IsInvalid)
             {
                 int err = Marshal.GetLastWin32Error();
+                handle.Dispose();
                 if (err == 5) throw new UnauthorizedAccessException("无权访问源文件：" + source);
                 throw new IOException("无法安全打开源文件（错误 " + err + "）：" + source);
             }
@@ -229,7 +234,7 @@ namespace DiskDesk
                 ByHandle info;
                 if (!GetFileInformationByHandle(handle, out info))
                     throw new IOException("无法核实源文件句柄属性：" + source);
-                if ((info.Attributes & (DirectoryAttribute | UnsafeAttributesMask | CloudPlaceholderMask)) != 0)
+                if (info.Links != 1 || (info.Attributes & (DirectoryAttribute | UnsafeAttributesMask | CloudPlaceholderMask)) != 0)
                     throw new IOException("源文件包含重解析点、云占位符或非常规文件属性：" + source);
 
                 var stream = new FileStream(handle, FileAccess.Read, 4096, false);
@@ -414,23 +419,6 @@ namespace DiskDesk
                 return true;
             }
             catch (ArgumentException) { return false; }
-        }
-
-        private static void EnsureNearestExistingAncestorSafe(string path, string label)
-        {
-            var cursor = NormalizeDirectoryPath(path);
-            while (!String.IsNullOrEmpty(cursor) && cursor.Length > 3)
-            {
-                if (Directory.Exists(cursor))
-                {
-                    EnsureSafeDirectory(cursor, label);
-                    return;
-                }
-                var parent = Path.GetDirectoryName(cursor);
-                if (String.IsNullOrEmpty(parent) || String.Equals(parent, cursor, StringComparison.OrdinalIgnoreCase))
-                    break;
-                cursor = parent.TrimEnd('\\');
-            }
         }
 
         private static void EnsureSafeDirectory(string path, string label)

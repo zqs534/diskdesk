@@ -156,7 +156,7 @@ namespace DiskDesk
             panel.Children.Add(ui.Text("查重结果（按可释放空间降序）", 17, ui.Ink, true));
             ui.LabelIn(panel, "目录 " + scan.Root + "  ·  阈值 ≥ " + Units.Size(scan.MinBytes) +
                 "  ·  扫描文件 " + scan.ScannedFiles.ToString("N0") + " 个  ·  检出 " + scan.Groups.Count +
-                " 组重复（最多可释放 " + Units.Size(scan.MaxReclaimableBytes) + "）",
+                " 组重复（最多可释放 " + Units.TotalSize(scan.MaxReclaimableBytes) + "）",
                 13, ui.Ink, new Thickness(0, 5, 0, 0));
             ui.LabelIn(panel, "已折叠同一物理文件的硬链接 " + scan.SkippedHardLinks.ToString("N0") +
                 " 处 · 跳过重解析/云占位 " + scan.SkippedLinksOrCloud.ToString("N0") +
@@ -214,7 +214,7 @@ namespace DiskDesk
                     InvalidateDuplicatePreview(preview);
                 int selectedCount = scan.SelectedCount;
                 int selectedGroups = scan.Groups.Count(g => g.SelectedCount > 0);
-                long selectedBytes = scan.SelectedBytes;
+                decimal selectedBytes = scan.SelectedBytes;
                 bool hasEmptyKeepGroup = scan.Groups.Any(g => g.Entries.Count > 0 && g.KeptCount == 0);
                 bool canExecute = hasValidDryRun && duplicateDryRun != null &&
                     duplicateDryRun.ExecutionPlan != null && duplicateDryRun.Eligible > 0;
@@ -227,7 +227,7 @@ namespace DiskDesk
                 }
                 else
                 {
-                    selectedSummary.Text = "当前已勾选 " + selectedGroups + " 组共 " + selectedCount + " 个待删副本 · 预计释放 " + Units.Size(selectedBytes) +
+                    selectedSummary.Text = "当前已勾选 " + selectedGroups + " 组共 " + selectedCount + " 个待删副本 · 预计释放 " + Units.TotalSize(selectedBytes) +
                         "（请先点击「仅预演」锁定通过校验的文件集合）";
                 }
                 guardWarning.Visibility = hasEmptyKeepGroup ? Visibility.Visible : Visibility.Collapsed;
@@ -365,7 +365,7 @@ namespace DiskDesk
             if (outcome.FreeBefore.HasValue && outcome.FreeAfter.HasValue)
             {
                 long delta = outcome.FreeAfter.Value - outcome.FreeBefore.Value;
-                ui.LabelIn(body, "所在卷可用空间实测变化：" + (delta >= 0 ? "+" : "−") + Units.Size(Math.Abs(delta)),
+                ui.LabelIn(body, "所在卷可用空间实测变化：" + (delta >= 0 ? "+" : "−") + Units.Size(Units.UnsignedMagnitude(delta)),
                     12, ui.Muted, new Thickness(0, 4, 0, 0));
             }
             if (outcome.Details.Count > 0)
@@ -412,7 +412,7 @@ namespace DiskDesk
                 duplicateScan = scanned;
                 duplicateStatusDanger = false;
                 duplicateStatus = "查重完成 · 扫描 " + scanned.ScannedFiles.ToString("N0") + " 个文件，发现 " +
-                    scanned.Groups.Count + " 组重复（最多可释放 " + Units.Size(scanned.MaxReclaimableBytes) + "）。";
+                    scanned.Groups.Count + " 组重复（最多可释放 " + Units.TotalSize(scanned.MaxReclaimableBytes) + "）。";
             }
             catch (OperationCanceledException)
             {

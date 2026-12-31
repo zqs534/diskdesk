@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using DiskDesk;
@@ -35,9 +36,234 @@ internal static class ExpansionChecks
         }
     }
 
+    private static void StagedCopyOwnership(string root)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "staged-identity")).FullName;
+        var path = Path.Combine(folder, "draft.bin");
+        var alternative = Path.Combine(folder, "keep.bin");
+        File.WriteAllText(path, "draft");
+        var stamp = CopyObject.ReadPath(path, false);
+        Require(CreateTestHardLink(alternative, path, IntPtr.Zero), "Create late shared draft.");
+        Require(!CopyObject.RemoveOwned(path, false, stamp, null) && File.ReadAllText(path) == "draft" &&
+            File.ReadAllText(alternative) == "draft", "Rollback removed a shared staging entry.");
+        File.Delete(alternative);
+        WriteDirectoryAds(path + ":Note", "external-data");
+        Require(!CopyObject.RemoveOwned(path, false, stamp, null) && ReadDirectoryAds(path + ":Note") == "external-data",
+            "Rollback removed a draft with new named data.");
+        DeleteDirectoryAds(path + ":Note");
+        Require(CopyObject.RemoveOwned(path, false, stamp, null), "Plain draft rollback failed.");
+        var dir = CopyObject.ReadPath(folder, true);
+        WriteDirectoryAds(folder + ":Note", "directory-data");
+        Require(!CopyObject.RemoveOwned(folder, true, dir, null) && ReadDirectoryAds(folder + ":Note") == "directory-data",
+            "Rollback removed a staging folder with named data.");
+        DeleteDirectoryAds(folder + ":Note");
+        Require(CopyObject.RemoveOwned(folder, true, dir, null) && !Directory.Exists(folder), "Plain staging folder rollback failed.");
+        CopyObject ignored;
+        Require(!CopyObject.ReadHandle(null, false, out ignored), "Null handle was considered valid.");
+        Console.WriteLine("PASS: HARDEN staging rollback rejects late hardlinks and file or folder streams.");
+    }
+
+    private static void MigrationStreamBoundary(string root)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "stream-source")).FullName;
+        var target = Directory.CreateDirectory(Path.Combine(root, "stream-target")).FullName;
+        var empty = Directory.CreateDirectory(Path.Combine(folder, "empty")).FullName;
+        var file = Path.Combine(folder, "module.txt");
+        File.WriteAllText(file, "ordinary");
+        foreach (var path in new[] { folder, empty, file })
+        {
+            WriteDirectoryAds(path + ":More", "must-preserve");
+            Expect<IOException>(() => PortableCopy.Prepare(folder, target, CancellationToken.None),
+                "An additional stream entered the copy plan.");
+            Require(ReadDirectoryAds(path + ":More") == "must-preserve", "Preview damaged alternate stream.");
+            DeleteDirectoryAds(path + ":More");
+        }
+        var plan = PortableCopy.Prepare(folder, target, CancellationToken.None);
+        int reads = 0;
+        CopyObject.TestOnContentRead = () => reads++;
+        try
+        {
+            Expect<IOException>(() => PortableCopy.Execute(plan, CancellationToken.None,
+                message => WriteDirectoryAds(file + ":Late", "added")), "Late stream accepted.");
+            Require(reads == 0 && ReadDirectoryAds(file + ":Late") == "added" &&
+                !Directory.EnumerateFileSystemEntries(target).Any(), "Late stream triggered copy or leaked staging.");
+        }
+        finally { CopyObject.TestOnContentRead = null; }
+        var draft = Path.Combine(target, "draft");
+        var final = Path.Combine(target, "record");
+        File.WriteAllText(draft, "draft");
+        WriteDirectoryAds(draft + ":Other", "kept");
+        using (var stream = new FileStream(draft, FileMode.Open, System.Security.AccessControl.FileSystemRights.Modify,
+            FileShare.None, 4096, FileOptions.None))
+            Expect<IOException>(() => CopyObject.PublishReceipt(stream, draft, final), "Multi-stream receipt appeared.");
+        Require(!File.Exists(final) && ReadDirectoryAds(draft + ":Other") == "kept", "Receipt data changed.");
+        Console.WriteLine("PASS: HARDEN migration preview, late source and receipt streams are blocked before content reads.");
+    }
+
+    private static void FrozenCopyPlan(string root)
+    {
+        string source = Directory.CreateDirectory(Path.Combine(root, "plan-source")).FullName;
+        string parent = Directory.CreateDirectory(Path.Combine(root, "plan-parent")).FullName;
+        File.WriteAllText(Path.Combine(source, "copy.txt"), "original");
+        string destination = Path.Combine(parent, "copy");
+        foreach (var name in new[] { @"..\sibling", "child/deeper", "copy:stream", "copy.", ".", "..", destination })
+            Expect<IOException>(() => PortableCopy.PrepareNamed(source, parent, name, CancellationToken.None),
+                "Ambiguous copy destination name accepted.");
+        var list = new System.Collections.Generic.List<CopyEntry> { new CopyEntry("copy.txt", false, 8, DateTime.UtcNow) };
+        var plan = new CopyPlan(source, parent, destination, list, 4096L, null);
+        list.Clear();
+        Require(plan.Entries.Count == 1 && plan.FileCount == 1 && plan.Bytes == 8, "Copy plan changed with caller list.");
+        Expect<NotSupportedException>(() => ((System.Collections.Generic.IList<CopyEntry>)plan.Entries).Clear(),
+            "Copy plan should not expose writable entries.");
+        foreach (var relative in new[] { @"..\out", @"\absolute", "other:fork", "a//b", @"a\.\b" })
+        {
+            list.Clear();
+            list.Add(new CopyEntry(relative, false, 1, DateTime.UtcNow));
+            Expect<IOException>(() => new CopyPlan(source, parent, destination, list, 4096L, null),
+                "Invalid plan item accepted.");
+        }
+        list.Clear();
+        list.Add(new CopyEntry("first", false, Int64.MaxValue, DateTime.UtcNow));
+        list.Add(new CopyEntry("second", false, 1, DateTime.UtcNow));
+        Expect<IOException>(() => new CopyPlan(source, parent, destination, list, 4096L, null), "Copy plan bytes wrapped.");
+        Require(!Directory.EnumerateFileSystemEntries(parent).Any(), "Preview wrote files.");
+        Console.WriteLine("PASS: HARDEN copy plan frozen entries, direct destination, anchored names and overflow.");
+    }
+
+    private static void StagingCallbackChanges(string root)
+    {
+        string source = Directory.CreateDirectory(Path.Combine(root, "callback-src")).FullName;
+        File.WriteAllText(Path.Combine(source, "keep.bin"), "data");
+        string target = Directory.CreateDirectory(Path.Combine(root, "callback-target")).FullName;
+        string outside = Directory.CreateDirectory(Path.Combine(root, "callback-other")).FullName;
+        var plan = PortableCopy.Prepare(source, target, CancellationToken.None);
+        string stage = null;
+        try
+        {
+            Expect<IOException>(() => PortableCopy.Execute(plan, CancellationToken.None, message =>
+            {
+                stage = Directory.GetDirectories(target, ".DiskDesk-*").Single();
+                Directory.Delete(stage);
+                MigrationJunction.Create(stage, outside);
+            }), "Stage replaced by link in progress callback.");
+            Require(stage != null && !Directory.EnumerateFileSystemEntries(outside).Any() &&
+                !Directory.Exists(plan.Destination), "Copy wrote through a staging junction.");
+        }
+        finally { if (stage != null && Directory.Exists(stage)) Directory.Delete(stage); }
+        string injected = null;
+        Expect<IOException>(() => PortableCopy.Execute(plan, CancellationToken.None, null, () =>
+        {
+            stage = Directory.GetDirectories(target, ".DiskDesk-*").Single();
+            injected = Path.Combine(stage, "keep.bin");
+            File.WriteAllText(injected, "unrelated");
+        }), "Late edit was published.");
+        Require(injected != null && File.ReadAllText(injected) == "unrelated" && !Directory.Exists(plan.Destination) &&
+            File.ReadAllText(Path.Combine(source, "keep.bin")) == "data", "Stage mutation was published or removed.");
+        Console.WriteLine("PASS: HARDEN staging junction and pre-publication edit rejected before write or publication.");
+    }
+
+    private static void MigrationRevision(string root)
+    {
+        string source = Directory.CreateDirectory(Path.Combine(root, "revision-src")).FullName;
+        string target = Directory.CreateDirectory(Path.Combine(root, "revision-target")).FullName;
+        string file = Path.Combine(source, "source.bin");
+        File.WriteAllText(file, "one");
+        DateTime write = File.GetLastWriteTimeUtc(file);
+        foreach (var when in new[] { "before", "progress", "publish" })
+        {
+            var plan = PortableCopy.Prepare(source, target, CancellationToken.None);
+            Action change = () =>
+            {
+                File.Move(file, Path.Combine(root, "retained-" + when));
+                File.WriteAllText(file, "two");
+                File.SetLastWriteTimeUtc(file, write);
+            };
+            if (when == "before") change();
+            Expect<IOException>(() => PortableCopy.Execute(plan, CancellationToken.None,
+                message => { if (when == "progress") change(); }, () => { if (when == "publish") change(); }),
+                "Same-length same-time source replacement was published.");
+            Require(File.ReadAllText(file) == "two" && !Directory.EnumerateFileSystemEntries(target).Any(),
+                "Replacement damaged source or leaked staging.");
+        }
+        var last = PortableCopy.Prepare(source, target, CancellationToken.None);
+        Directory.Move(target, target + "-before");
+        Directory.CreateDirectory(target);
+        Expect<IOException>(() => PortableCopy.Execute(last, CancellationToken.None, null), "Replaced target parent accepted.");
+        Require(!Directory.EnumerateFileSystemEntries(target).Any(), "Replaced destination was modified.");
+        Console.WriteLine("PASS: HARDEN migration source revisions at three boundaries and replaced destination parent.");
+    }
+
+    private static void JunctionBoundaryChecks(string root)
+    {
+        var parent = Directory.CreateDirectory(Path.Combine(root, "junction-parent")).FullName;
+        var target = Directory.CreateDirectory(Path.Combine(root, "junction-data")).FullName;
+        var link = Path.Combine(parent, "pending");
+        var huge = target + String.Concat(Enumerable.Repeat("\\" + new string('a', 120), 36));
+        Expect<IOException>(() => MigrationJunction.Create(link, huge), "Oversized reparse target accepted.");
+        Expect<IOException>(() => MigrationJunction.Create(link, Path.Combine(root, "missing-target")), "Missing target accepted.");
+        Expect<IOException>(() => MigrationJunction.Create(link, parent), "Looping junction accepted.");
+        WriteDirectoryAds(target + ":Other", "keep");
+        Expect<IOException>(() => MigrationJunction.Create(link, target), "Multi-stream target allowed.");
+        DeleteDirectoryAds(target + ":Other");
+        Require(!Directory.Exists(link), "Failed preflight created a link folder.");
+        MigrationJunction.Create(link, target);
+        try
+        {
+            var sibling = Directory.CreateDirectory(Path.Combine(root, "junction-sibling")).FullName;
+            Expect<IOException>(() => MigrationJunction.Create(Path.Combine(link, "unwanted"), sibling),
+                "Junction was created under a redirected parent.");
+            Require(!Directory.Exists(Path.Combine(target, "unwanted")) && CopyObject.ReadJunctionKey(link, target).Length == 48,
+                "Created a directory under a reparse point or lost the original junction.");
+        }
+        finally { Directory.Delete(link); }
+        Console.WriteLine("PASS: HARDEN migration junction preflight blocks redirected parents, loops, ADS and oversize targets.");
+    }
+
+    private static void ImportPinnedDirectoryChecks(string root)
+    {
+        var source = Path.Combine(root, "pin-import-src");
+        var target = Path.Combine(root, "pin-import-dst");
+        var snapshots = Directory.CreateDirectory(Path.Combine(source, "snapshots")).FullName;
+        var destination = Directory.CreateDirectory(Path.Combine(target, "snapshots")).FullName;
+        File.WriteAllText(Path.Combine(snapshots, "sample.json"), "{}");
+        foreach (string folder in new[] { snapshots, destination })
+        {
+            WriteDirectoryAds(folder + ":Extra", "keep");
+            try
+            {
+                var result = PortableDataImporter.Import(source, target);
+                Require(result.FailedItems.Count == 1 && result.CopiedFiles == 0 &&
+                    Directory.GetFiles(destination).Length == 0, "Import accepted a directory stream.");
+            }
+            finally { DeleteDirectoryAds(folder + ":Extra"); }
+        }
+        Require(PortableDataImporter.Import(source, target).CopiedFiles == 1, "Safe import did not recover.");
+        Directory.Move(destination, destination + "-after");
+        Console.WriteLine("PASS: HARDEN portable import pins both directories and releases all handles.");
+    }
+
+    private static void PowerShellTimeoutChecks(string root)
+    {
+        Expect<ArgumentOutOfRangeException>(() => WindowsPowerShell.Run("exit 0", -2),
+            "Invalid timeout was not rejected before launch.");
+        Expect<TimeoutException>(() => WindowsPowerShell.Run("[Threading.Thread]::Sleep(3000)", 100),
+            "A delayed fixture did not time out.");
+        Require(WindowsPowerShell.Run("[Console]::Write('ok')", 10000) == "ok",
+            "Query failed after a timeout.");
+        Console.WriteLine("PASS: HARDEN simulated query timeout, invalid duration and subsequent query.");
+    }
+
     private static void Run(string[] args)
     {
         var root = args[0];
+        PowerShellTimeoutChecks(root);
+        ImportPinnedDirectoryChecks(root);
+        JunctionBoundaryChecks(root);
+        MigrationRevision(root);
+        StagingCallbackChanges(root);
+        FrozenCopyPlan(root);
+        MigrationStreamBoundary(root);
+        StagedCopyOwnership(root);
         var source = Path.Combine(root, "Portable");
         var destination = Path.Combine(root, "Target");
         var cancelTarget = Path.Combine(root, "CancelTarget");
@@ -378,16 +604,93 @@ internal static class ExpansionChecks
             "Reject a destination inside another registered application.");
         File.SetLastWriteTimeUtc(payload, DateTime.UtcNow.AddDays(-12));
         var plan = Win32MigrationPlan.Create(registration, app.Key, "", target, CancellationToken.None);
+        var winLock = Path.Combine(Directory.CreateDirectory(journal).FullName, "migration.lock");
+        var lockSource = Path.Combine(fixture, "shared-lock.dat");
+        File.WriteAllText(lockSource, "shared");
+        Require(CreateTestHardLink(winLock, lockSource, IntPtr.Zero), "Create shared lock file.");
+        Expect<IOException>(() => migration.Execute(plan, apps, CancellationToken.None, null), "Shared journal lock allowed.");
+        Require(File.ReadAllText(lockSource) == "shared" && !Directory.Exists(plan.Destination), "Changed data under unsafe lock.");
+        File.Delete(winLock);
+        using (LocalDataGuard.AcquireLock(winLock))
+        {
+            Expect<IOException>(() => Directory.Move(journal, journal + "-renamed"), "Journal was not pinned.");
+            Expect<IOException>(() => migration.Execute(plan, apps, CancellationToken.None, null), "Parallel migration allowed.");
+        }
         var receipt = migration.Execute(plan, apps, CancellationToken.None, null);
         Require(File.GetAttributes(original).HasFlag(FileAttributes.ReparsePoint) && File.ReadAllText(payload) == "approved test data",
             "Cutover must preserve the opening path and use a junction.");
         var restarted = new Win32Migration(journal, fixture, path => { });
+        var journalEntry = Path.Combine(journal, receipt.Id.ToString("N") + ".json");
+        WriteDirectoryAds(journalEntry + ":Side", "keep");
+        Expect<IOException>(() => restarted.ReadProtectedReceipts(), "Unexpected stream on Win32 receipt was accepted.");
+        Expect<IOException>(() => restarted.Rollback(receipt, apps, CancellationToken.None), "Rollback used a multi-stream receipt.");
+        Require(restarted.List().Count == 0 && ReadDirectoryAds(journalEntry + ":Side") == "keep", "Invalid receipt remained actionable.");
+        DeleteDirectoryAds(journalEntry + ":Side");
+        var journalAlias = Path.Combine(fixture, "record-alias.json");
+        Require(CreateTestHardLink(journalAlias, journalEntry, IntPtr.Zero), "Create linked journal entry.");
+        Expect<IOException>(() => restarted.ReadProtectedReceipts(), "Shared Win32 receipt was accepted.");
+        File.Delete(journalAlias);
+        var aliasParent = Path.Combine(root, "journal-parent-link");
+        MigrationJunction.Create(aliasParent, fixture);
+        try
+        {
+            var redirected = new Win32Migration(Path.Combine(aliasParent, "journal"), fixture, path => { });
+            Expect<IOException>(() => redirected.ReadProtectedReceipts(), "History followed a junction ancestor.");
+            Expect<IOException>(() => redirected.List(), "UI followed a junction ancestor.");
+        }
+        finally { Directory.Delete(aliasParent); }
+        Console.WriteLine("PASS: HARDEN Win32 receipt reads reject ADS, hard links and redirected parent directories.");
         var saved = restarted.List().Single();
         var active = restarted.History(apps, CancellationToken.None).Single();
         Require(active.Name == app.Name && active.Source == original && active.Destination == receipt.Destination &&
             active.Status == "已迁移" && active.CanRollback && active.CanClean, "Active history must identify both paths and actions.");
+        foreach (var incomplete in new InstalledApp[][] { null, new[] { app, null }, new[] { app, new InstalledApp() }, new[] { app, app } })
+        {
+            Expect<IOException>(() => Win32MigrationPlan.Create(incomplete, app.Key, "", target, CancellationToken.None),
+                "Invalid inventory was accepted for a migration preview.");
+            var disabled = restarted.History(token => incomplete, CancellationToken.None).Single();
+            Require(!disabled.CanRollback && !disabled.CanClean && disabled.Status == "登记已变化",
+                "Incomplete installation data enabled migration actions.");
+            Expect<IOException>(() => restarted.Rollback(saved, token => incomplete, CancellationToken.None),
+                "Incomplete inventory used for rollback.");
+        }
+        string badHive, badView, badId;
+        Require(!Win32MigrationPlan.TrySplitAppKey("CurrentUser|Registry64|", out badHive, out badView, out badId) &&
+            !Win32MigrationPlan.TrySplitAppKey("CurrentUser|", out badHive, out badView, out badId), "Empty app ID accepted.");
+        Console.WriteLine("PASS: HARDEN null, partial and ambiguous inventory cannot authorize migration actions.");
         var invalid = restarted.History(token => new InstalledApp[0], CancellationToken.None).Single();
         Require(!invalid.CanRollback && !invalid.CanClean, "Missing registration must disable history actions.");
+        var lateApproval = restarted.PreviewBackupCleanup(saved, apps, true, CancellationToken.None);
+        var oldJournal = File.ReadAllText(journalEntry);
+        var altered = oldJournal.Replace("Test application", "Changed title");
+        Require(oldJournal != altered, "No stored app name to replace.");
+        File.WriteAllText(journalEntry, altered);
+        app.Name = "Changed title";
+        Expect<IOException>(() => restarted.PreviewBackupCleanup(saved, apps, true, CancellationToken.None),
+            "Stale confirmation used for backup preview.");
+        Expect<IOException>(() => restarted.CleanBackup(lateApproval, apps, true, CancellationToken.None),
+            "Replaced receipt permitted backup cleanup.");
+        Expect<IOException>(() => restarted.Rollback(saved, apps, CancellationToken.None), "Stale confirmation used for rollback.");
+        File.WriteAllText(journalEntry, oldJournal);
+        app.Name = saved.Name;
+        bool pinnedForPreview = false;
+        restarted.PreviewBackupCleanup(saved, token =>
+        {
+            Expect<IOException>(() => File.WriteAllText(journalEntry, altered), "Receipt not pinned during registration check.");
+            pinnedForPreview = true;
+            return registration;
+        }, true, CancellationToken.None);
+        Require(pinnedForPreview && File.ReadAllText(journalEntry) == oldJournal, "Receipt mutated after confirmation.");
+        Console.WriteLine("PASS: HARDEN Win32 confirmation matches the whole receipt and holds its read handle during use.");
+        var conflictingMarker = journalEntry + ".restored";
+        File.WriteAllText(conflictingMarker, "");
+        Require(restarted.History(apps, CancellationToken.None).Single().Status.Contains("冲突") && restarted.List().Count == 0,
+            "Outcome marker hid a still present backup.");
+        Expect<IOException>(() => restarted.CleanBackup(lateApproval, apps, true, CancellationToken.None),
+            "Late terminal marker allowed deletion.");
+        Expect<IOException>(() => restarted.Rollback(saved, apps, CancellationToken.None), "Conflicting rollback allowed.");
+        Require(Directory.Exists(saved.Backup) && File.Exists(payload), "Conflict changed live data.");
+        File.Delete(conflictingMarker);
         var approval = restarted.PreviewBackupCleanup(saved, apps, true, CancellationToken.None);
         foreach (var path in new[] { saved.Backup, saved.CleaningBackup, saved.Destination, Path.Combine(saved.Destination, "child") })
         {
@@ -576,6 +879,27 @@ internal static class ExpansionChecks
         Require(File.Exists(backupFile), "Changing the active destination must preserve the backup.");
         Directory.Delete(toClean.Destination);
         Directory.Move(toClean.Destination + "-old", toClean.Destination);
+        using (var cancel = new CancellationTokenSource())
+        {
+            var pendingApproval = migration.PreviewBackupCleanup(toClean, apps, true, CancellationToken.None);
+            try
+            {
+                CopyObject.TestAttributeOverride = name =>
+                {
+                    if (name.StartsWith(toClean.CleaningBackup + "\\", StringComparison.OrdinalIgnoreCase))
+                        cancel.Cancel();
+                    return null;
+                };
+                var stoppedBeforeDelete = migration.CleanBackup(pendingApproval, apps, true, cancel.Token);
+                Require(cancel.IsCancellationRequested && !stoppedBeforeDelete.Completed &&
+                    stoppedBeforeDelete.DeletedFiles == 0 && stoppedBeforeDelete.DeletedDirectories == 0 &&
+                    stoppedBeforeDelete.RemainingFolder == toClean.Backup && File.Exists(backupFile) &&
+                    File.Exists(Path.Combine(toClean.Backup, @"details\allocated.dat")) && !Directory.Exists(toClean.CleaningBackup),
+                    "Cancellation inside backup handle verification must preserve the first file and restore the backup.");
+            }
+            finally { CopyObject.TestAttributeOverride = null; }
+        }
+        Console.WriteLine("PASS: HARDEN backup cancellation in final identity check preserves and restores the entire backup.");
         var ready = migration.PreviewBackupCleanup(toClean, apps, true, CancellationToken.None);
         var cleanup = migration.CleanBackup(ready, apps, true, CancellationToken.None);
         Require(cleanup.Completed && cleanup.DeletedFiles == 2 && !Directory.Exists(toClean.Backup) &&
@@ -690,6 +1014,36 @@ internal static class ExpansionChecks
             "Post-preview root directory ADS must preserve backup root and ADS.");
         DeleteDirectoryAds(rootAds);
 
+        var replacedDirectoryPreview = migration.PreviewBackupCleanup(receipt, apps, true, CancellationToken.None);
+        string activeEmpty = Path.Combine(receipt.Destination, "empty-subdirectory");
+        bool exchanged = false;
+        try
+        {
+            CopyObject.TestAttributeOverride = current =>
+            {
+                if (!exchanged && current == receipt.CleaningBackup)
+                {
+                    Directory.Move(activeEmpty, activeEmpty + "-retained");
+                    Directory.CreateDirectory(activeEmpty);
+                    exchanged = true;
+                }
+                return null;
+            };
+            var blocked = migration.CleanBackup(replacedDirectoryPreview, apps, true, CancellationToken.None);
+            Require(exchanged && !blocked.Completed && blocked.DeletedFiles == 0 && blocked.DeletedDirectories == 0 &&
+                Directory.Exists(backupEmptySub) && Directory.Exists(activeEmpty + "-retained"),
+                "Replacing the live empty directory allowed the corresponding backup to be deleted.");
+        }
+        finally
+        {
+            CopyObject.TestAttributeOverride = null;
+            if (exchanged)
+            {
+                Directory.Delete(activeEmpty);
+                Directory.Move(activeEmpty + "-retained", activeEmpty);
+            }
+        }
+        Console.WriteLine("PASS: HARDEN backup cleanup pins the live counterpart, including empty directories.");
         var finalPreview = migration.PreviewBackupCleanup(receipt, apps, true, CancellationToken.None);
         Require(migration.CleanBackup(finalPreview, apps, true, CancellationToken.None).Completed && !Directory.Exists(receipt.Backup),
             "Backup without ADS should clean up normally.");
@@ -739,7 +1093,18 @@ internal static class ExpansionChecks
         };
         var gap = PartitionGap.Options(new[] { disk }).Single();
         Require(gap.Offset == 101 * MiB && gap.Capacity == 100 * MiB, "A creation target must be aligned and bounded by the reported free extent.");
+        disk.Partitions[0].Letter = "F:";
+        disk.Partitions[0].AccessPaths = new[] { @"F:\", @"h:\", @"C:\mount\folder" };
+        var available = PartitionCommands.AvailableLetters(new[] { disk }, new[] { @"D:\", @"e:\" });
+        Require(!available.Intersect(new[] { 'D', 'E', 'F', 'H' }).Any() && available.Contains('G'),
+            "Mounted drive or secondary access path was offered as a free letter.");
+        Require(!PartitionCommands.AvailableLetters(new[] { disk, null }, new string[0]).Any() &&
+            !PartitionCommands.AvailableLetters(new[] { disk }, null).Any() && !PartitionGap.Options(null).Any(),
+            "Missing inventory supplied a writable option.");
+        Expect<InvalidOperationException>(() => PartitionCommands.CheckLetter('G', null), "Missing letter inventory accepted.");
         var plan = NewDataPartitionPlan.Create(gap, 80 * MiB, 'G', new[] { 'G' });
+        Expect<InvalidOperationException>(() => plan.Verify(new[] { disk, disk }, new[] { 'G' }), "Duplicate disk number verified.");
+        Console.WriteLine("PASS: HARDEN secondary mounted drive letters, missing inventory and duplicate disk numbers.");
         plan.Verify(new[] { disk }, new[] { 'G' });
         Expect<InvalidOperationException>(() => plan.Verify(new[] { disk }, new[] { 'H' }), "A newly occupied letter must invalidate creation.");
         disk.Partitions.Add(new LayoutPartition { Identity = "new", Offset = 130 * MiB, Bytes = 50 * MiB });
@@ -766,16 +1131,23 @@ internal static class ExpansionChecks
     {
         const string fakeStorage = @"
 $script:steps = @()
-$script:mode = 'SCENARIO'
-$script:diskFixture = [pscustomobject]@{ Number=1; Path='\\?\SCSI#device-fixture'; UniqueId='disk-fixture'; PartitionStyle='GPT'; Size=500MB; LargestFreeExtent=100MB; NumberOfPartitions=1 }
+$script:letterChecks = 0
+$script:mode = $scenario
+$script:diskFixture = [pscustomobject]@{ Number=1; Path='\\?\SCSI#device-fixture'; UniqueId='disk-fixture'; PartitionStyle='GPT'; Size=500MB; LargestFreeExtent=100MB; NumberOfPartitions=1; IsReadOnly=$false; IsOffline=$false; IsClustered=$false }
+if ($script:mode -eq 'disk-unknown') { $script:diskFixture.IsReadOnly=$null }
 $script:existing = [pscustomobject]@{ Guid='{72db293b-7b20-4449-8ec0-29852655a498}'; DiskId='\\?\SCSI#device-fixture'; Offset=1MB; Size=100MB; DriveLetter='F';
-    GptType='{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'; TransitionState=1 }
+    GptType='{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'; TransitionState=1; DiskNumber=1; PartitionNumber=2;
+    IsBoot=$false; IsSystem=$false; IsHidden=$false; IsReadOnly=$false; IsOffline=$false; IsShadowCopy=$false; IsDAX=$false }
+if ($script:mode -eq 'partition-unknown') { $script:existing.IsSystem=$null }
+if ($script:mode -eq 'partition-renumbered') { $script:existing.PartitionNumber=8 }
+if ($script:mode -eq 'prior-missing-offset') { $script:existing.Offset=$null }
 $script:fresh = $null
 $script:currentVolume = $null
 function Get-Disk { param($UniqueId) if ($UniqueId -ne 'disk-fixture') { throw 'Unexpected disk' }; $script:diskFixture }
 function Get-PSDrive {
     param($PSProvider)
-    if ($script:mode -eq 'occupied') { [pscustomobject]@{Name='G'} }
+    $script:letterChecks++
+    if ($script:mode -eq 'occupied' -or ($script:mode -eq 'late-letter' -and $script:letterChecks -gt 1)) { [pscustomobject]@{Name='G'} }
 }
 function Get-Partition {
     param($DiskNumber, $PartitionNumber, $ErrorAction)
@@ -792,9 +1164,14 @@ function New-Partition {
     }
     $script:steps += 'create'
     if ($script:mode -eq 'create-error') { throw 'create failed after submission' }
-    $script:fresh = [pscustomobject]@{ Guid='{32580d0a-702e-4b52-bb29-6dd8b737fb2b}'; DiskId='\\?\SCSI#device-fixture'; Offset=$Offset; Size=$Size; GptType=$GptType; DriveLetter='G' }
+    $script:fresh = [pscustomobject]@{ Guid='{32580d0a-702e-4b52-bb29-6dd8b737fb2b}'; DiskId='\\?\SCSI#device-fixture'; Offset=$Offset; Size=$Size; GptType=$GptType; DriveLetter='G';
+        DiskNumber=1; PartitionNumber=3; TransitionState=1; IsBoot=$false; IsSystem=$false; IsHidden=$false;
+        IsReadOnly=$false; IsOffline=$false; IsShadowCopy=$false; IsDAX=$false }
+    if ($script:mode -eq 'hidden-new') { $script:fresh.IsHidden=$true }
+    if ($script:mode -eq 'reuse-guid') { $script:fresh.Guid=$script:existing.Guid.Trim('{}') }
     $script:currentVolume = [pscustomobject]@{ DriveLetter='G'; FileSystem=''; FileSystemType='Unknown' }
     if ($script:mode -eq 'already-formatted') { $script:currentVolume.FileSystem = 'NTFS' }
+    if ($script:mode -eq 'missing-volume-info') { $script:currentVolume.FileSystemType = $null }
     $script:fresh
 }
 function Get-Volume {
@@ -817,12 +1194,20 @@ function Format-Volume {
 function Get-CimInstance {
     param($Namespace, $ClassName)
     if ($script:mode -eq 'paging' -and $ClassName -eq 'Win32_PageFileUsage') { [pscustomobject]@{Name='F:\pagefile.sys'} }
+    if ($ClassName -eq 'Win32_PageFileSetting') {
+        if ($script:mode -eq 'auto-paging') { [pscustomobject]@{Name='?:\pagefile.sys'} }
+        if ($script:mode -eq 'other-paging') { [pscustomobject]@{Name='D:\pagefile.sys'} }
+        if ($script:mode -eq 'slash-paging') { [pscustomobject]@{Name='f:/pagefile.sys'} }
+    }
     if ($ClassName -eq 'Win32_EncryptableVolume') { [pscustomobject]@{DriveLetter='F:'} }
 }
 function Invoke-CimMethod {
     param($InputObject, $MethodName, $Arguments)
     if ($MethodName -ne 'GetConversionStatus' -or $InputObject.DriveLetter -ne 'F:') { throw 'Unexpected encryption query' }
-    [pscustomobject]@{ReturnValue=0; ConversionStatus=[int]($script:mode -eq 'encrypted')}
+    if ($script:mode -eq 'late-offset') { $script:existing.Offset=5MB }
+    if ($script:mode -eq 'malformed-encryption') { [pscustomobject]@{ ReturnValue=$false; ConversionStatus=$false }; return }
+    if ($script:mode -eq 'duplicate-encryption') { [pscustomobject]@{ ReturnValue=0; ConversionStatus=0 } }
+    [pscustomobject]@{ReturnValue=[uint32]0; ConversionStatus=[uint32]($script:mode -eq 'encrypted')}
 }
 function Set-Partition {
     [CmdletBinding(SupportsShouldProcess=$true)]
@@ -832,14 +1217,25 @@ function Set-Partition {
     }
     $script:steps += 'change'
     $InputObject.DriveLetter = $NewDriveLetter
+    if ($script:mode -eq 'wrong-post') { $InputObject.Size=1MB }
 }
 ";
         var creating = PartitionCommands.CreationParameters(create);
         var changing = PartitionCommands.LetterParameters(change);
-        CheckPartitionScript(fakeStorage, "normal", PartitionCommands.CreationScript, creating, "ok:create,format");
-        CheckPartitionScript(fakeStorage, "overlap", PartitionCommands.CreationScript, creating, "blocked:");
-        CheckPartitionScript(fakeStorage, "already-formatted", PartitionCommands.CreationScript, creating, "blocked:create");
-        CheckPartitionScript(fakeStorage, "occupied", PartitionCommands.CreationScript, creating, "blocked:");
+        var errors = CheckPartitionScripts(fakeStorage, PartitionCommands.CreationScript, creating,
+            new Dictionary<string, string>
+            {
+                { "normal", "ok:create,format" }, { "overlap", "blocked:" }, { "already-formatted", "blocked:create" },
+                { "occupied", "blocked:" }, { "disk-unknown", "blocked:" }, { "hidden-new", "blocked:create" },
+                { "prior-missing-offset", "blocked:" }, { "missing-volume-info", "blocked:create" },
+                { "reuse-guid", "blocked:create" }, { "create-error", "blocked:create" },
+                { "format-error", "blocked:create,format" }, { "query-error", "blocked:create,format" },
+                { "retry-normal", "ok:create,format" }
+            });
+        Require(PartitionCommands.InterpretCreateFailure('G', errors["reuse-guid"]).Stage == PartitionCreateStage.Unconfirmed &&
+            errors["reuse-guid"].Contains("无法核对 Windows 新建的分区"),
+            "GUID reuse in a different spelling must stop before the volume query.");
+        Console.WriteLine("PASS: HARDEN creation rejects missing extents, reused partition IDs and absent volume metadata.");
         var notCreated = PartitionCommands.InterpretCreateFailure('G', "所选区域已不满足新建分区条件。", false);
         foreach (var broken in new[] { "", "échec", "[DISKDESK_STAGE:FORMAT_UNCONF", "[DISKDESK_STAGE:OTHER]" })
             Require(PartitionCommands.InterpretCreateFailure('G', broken).Stage == PartitionCreateStage.Unconfirmed,
@@ -857,17 +1253,41 @@ function Set-Partition {
             "Partition creation failures must clearly distinguish NotCreated, CreatedUnformatted, and Unconfirmed.");
         foreach (var mode in new[] { "create-error", "already-formatted", "format-error", "query-error" })
         {
-            string message = WindowsPowerShell.Run(fakeStorage.Replace("SCENARIO", mode) + "\ntry {\n" +
-                PartitionCommands.CreationScript + "\n} catch { [Console]::Write($_.Exception.Message) }", 10000, creating);
+            string message = errors[mode];
             var expectedStage = mode == "create-error" ? PartitionCreateStage.Unconfirmed :
                 mode == "already-formatted" ? PartitionCreateStage.CreatedUnformatted : PartitionCreateStage.FormatUnconfirmed;
             Require(PartitionCommands.InterpretCreateFailure('G', message).Stage == expectedStage,
                 "Incorrect simulated partition failure stage: " + mode + " " + message);
         }
         Console.WriteLine("PASS: 10 partition submission and post-format read failures.");
-        CheckPartitionScript(fakeStorage, "normal", PartitionCommands.LetterScript, changing, "ok:change");
-        CheckPartitionScript(fakeStorage, "paging", PartitionCommands.LetterScript, changing, "blocked:");
-        CheckPartitionScript(fakeStorage, "encrypted", PartitionCommands.LetterScript, changing, "blocked:");
+        CheckPartitionScripts(fakeStorage, PartitionCommands.LetterScript, changing, new Dictionary<string, string>
+        {
+            { "normal", "ok:change" }, { "paging", "blocked:" }, { "late-letter", "blocked:" },
+            { "late-offset", "blocked:" }, { "slash-paging", "blocked:" }, { "auto-paging", "blocked:" },
+            { "other-paging", "ok:change" }, { "wrong-post", "blocked:change" }, { "encrypted", "blocked:" },
+            { "malformed-encryption", "blocked:" }, { "duplicate-encryption", "blocked:" },
+            { "partition-unknown", "blocked:" }, { "partition-renumbered", "blocked:" }, { "retry-normal", "ok:change" }
+        });
+        Console.WriteLine("PASS: HARDEN missing disk or partition flags, hidden new partitions and renumbering block commands.");
+        Console.WriteLine("PASS: HARDEN drive-letter changes recheck late occupancy, paging, layout and post-change identity.");
+        Console.WriteLine("PASS: HARDEN each simulated partition batch resets its Storage state after failures.");
+        foreach (object invalid in new object[] { null, DBNull.Value, false, "", "0", 0.0, -1, UInt32.MaxValue })
+        {
+            var result = new BitLockerStatus();
+            result.Observe(invalid, 0);
+            var conversion = new BitLockerStatus();
+            conversion.Observe(0, invalid);
+            Require(!result.Unencrypted.HasValue && !conversion.Unencrypted.HasValue, "Unexpected conversion result was trusted.");
+        }
+        var duplicate = new BitLockerStatus();
+        duplicate.Observe(0U, 0U);
+        Require(duplicate.Unencrypted == true, "Single decrypted result missing.");
+        duplicate.Observe(0U, 0U);
+        Require(!duplicate.Unencrypted.HasValue, "Two matching volumes treated as one.");
+        var encrypted = new BitLockerStatus();
+        encrypted.Observe(0, 1);
+        Require(encrypted.Unencrypted == false, "Encrypted state lost.");
+        Console.WriteLine("PASS: HARDEN unknown, malformed and duplicate BitLocker results block simulated partition actions.");
         Require(PartitionCommands.Describe(create).Contains(creating["DISKDESK_BYTES"]) &&
             PartitionCommands.Describe(change).Contains(changing["DISKDESK_PARTITION_ID"]), "Confirmation details must describe the validated command inputs.");
         Require(!PartitionCommands.CreationScript.Contains(creating["DISKDESK_DISK_ID"]), "Disk identifiers must remain outside the fixed script.");
@@ -894,13 +1314,42 @@ function Set-Partition {
         Console.WriteLine("PASS: native command scripts tested with simulated Storage commands only; format targets only the new raw fixture.");
     }
 
-    private static void CheckPartitionScript(string fixture, string mode, string script,
-        System.Collections.Generic.IReadOnlyDictionary<string, string> parameters, string expected)
+    private static IDictionary<string, string> CheckPartitionScripts(string fixture, string script,
+        IReadOnlyDictionary<string, string> parameters, IDictionary<string, string> expected)
     {
-        var output = WindowsPowerShell.Run(fixture.Replace("SCENARIO", mode) + "\ntry {\n" + script
-            + "\n$outcome = 'ok'} catch { $outcome = 'blocked'; [Console]::Error.WriteLine($_.Exception.Message) }\n"
-            + "$outcome + ':' + ($script:steps -join ',')", 10000, parameters);
-        Require(output == expected, "Simulated partition script failed for " + mode + ": " + output);
+        // Each case gets a new local scope and freshly initialized simulated storage.
+        var values = parameters.ToDictionary(pair => pair.Key, pair => pair.Value);
+        values.Add("DISKDESK_FIXTURE_MODES", String.Join(",", expected.Keys));
+        var output = WindowsPowerShell.Run(@"
+foreach ($scenario in $env:DISKDESK_FIXTURE_MODES.Split(',')) {
+    & {
+" + fixture + @"
+        $message = ''
+        try {
+" + script + @"
+            $outcome = 'ok'
+        } catch {
+            $outcome = 'blocked'
+            $message = $_.Exception.Message
+        }
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($message))
+        [Console]::WriteLine($scenario + '|' + $outcome + ':' + ($script:steps -join ',') + '|' + $encoded)
+    }
+}
+", 20000, values);
+        var messages = new Dictionary<string, string>();
+        foreach (var line in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var parts = line.Split('|');
+            Require(parts.Length == 3 && expected.ContainsKey(parts[0]), "Unexpected simulation output: " + line);
+            var message = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(parts[2]));
+            Require(parts[1] == expected[parts[0]], "Simulated partition script failed for " + parts[0] + ": " + parts[1] + " " + message);
+            Require(parts[1].StartsWith("blocked:", StringComparison.Ordinal) == (message.Length != 0),
+                "Missing or unexpected exception for " + parts[0]);
+            messages.Add(parts[0], message);
+        }
+        Require(messages.Count == expected.Count, "Missing partition scenario.");
+        return messages;
     }
 
     private static void Win32PreviewChecks(string root, string junction)
@@ -953,6 +1402,16 @@ function Set-Partition {
         var same = new StoreVolume { Id = @"\\?\Volume{365f6063-018f-4f30-b49a-1c9bd7814375}", Store = @"C:\Program Files\WindowsApps" };
         var target = new StoreVolume { Id = @"\\?\Volume{e87d19a2-e439-4f49-80a7-3982afa0388a}", Store = @"D:\WindowsApps" };
         Expect<InvalidOperationException>(() => StoreMovePlan.Create(app, same), "Moving back onto the source volume must be rejected.");
+        foreach (var invalid in new[] { null, "", "null", "{}", "{\"Apps\":[null],\"Volumes\":[]}",
+            "{\"Apps\":[],\"Volumes\":[{}]}" })
+            Expect<InvalidDataException>(() => StoreMigration.ParseInventory(invalid), "Incomplete Store inventory accepted.");
+        var empty = StoreMigration.ParseInventory("{\"Apps\":[],\"Volumes\":[]}");
+        Require(empty.Apps.Length == 0 && empty.Volumes.Length == 0, "Empty Store inventory is valid.");
+        foreach (var invalid in new[] { null, @"D:\\", @"D:\stage.\apps", @"D:\apps:temp", @"D:\a\..\b", @"D:\apps\\" })
+            Expect<InvalidOperationException>(() => StoreMigration.Validate(app.FullName, app.Location, target.Id, invalid),
+                "Unsafe Store target accepted.");
+        StoreMigration.Validate(app.FullName, app.Location, target.Id, @"D:\apps\" + new string('x', 160) + "\\" + new string('y', 160));
+        Console.WriteLine("PASS: HARDEN Store inventory separates missing records from empty lists and rejects ambiguous paths.");
         var plan = StoreMovePlan.Create(app, target);
         Require(plan.FullName == app.FullName && plan.OriginalLocation == app.Location &&
             plan.TargetId == target.Id && plan.TargetStore == target.Store, "The preview must freeze app and volume identity.");
@@ -970,13 +1429,66 @@ function Set-Partition {
             Letter = "F:", Offset = 200 * MiB, Bytes = 100 * MiB, Minimum = 60 * MiB, Maximum = 150 * MiB,
             AdjacentBytes = 50 * MiB, Eligible = true, Unencrypted = true, HasPaging = false
         };
+        int invoked = 0;
+        var firstRow = new MemoryStream();
+        var secondRow = new MemoryStream();
+        Expect<InvalidOperationException>(() => DiskLayout.WithUniqueRow(new[] { firstRow, secondRow }, row => invoked++),
+            "Duplicate resize rows reached the command.");
+        Expect<InvalidOperationException>(() => DiskLayout.WithUniqueRow(new MemoryStream[0], row => invoked++),
+            "Empty resize result reached the command.");
+        Expect<InvalidOperationException>(() => DiskLayout.WithUniqueRow(new MemoryStream[] { null }, row => invoked++),
+            "Missing row reached the command.");
+        Require(invoked == 0 && !firstRow.CanRead && !secondRow.CanRead, "Duplicate rows used or leaked.");
+        var oneRow = new MemoryStream();
+        DiskLayout.WithUniqueRow(new[] { oneRow }, row => { Require(row.CanRead, "Disposed too soon."); invoked++; });
+        var exceptionRow = new MemoryStream();
+        Expect<IOException>(() => DiskLayout.WithUniqueRow(new[] { exceptionRow }, row => { throw new IOException(); }),
+            "Expected simulated resize failure.");
+        Require(invoked == 1 && !oneRow.CanRead && !exceptionRow.CanRead, "Result handles must close on success and failure.");
+        Console.WriteLine("PASS: HARDEN resize checks the entire unique match before invoking and releases every acquired row.");
         var shrink = PartitionResizePlan.Create(state, 20 * MiB, false);
         var extend = PartitionResizePlan.Create(state, 30 * MiB, true);
         Require(extend.Describe().Contains("MSFT_Partition.Resize(Size = 136314880)"),
             "Resize confirmation must describe the exact native target size.");
         Require(shrink.TargetBytes == 80 * MiB && extend.TargetBytes == 130 * MiB, "Preview must calculate exact target sizes.");
         shrink.Verify(state);
+        var rowData = new System.Collections.Generic.Dictionary<string, object>
+        {
+            { "Guid", state.PartitionId }, { "DiskId", state.DevicePath }, { "GptType", PartitionCommands.BasicData },
+            { "DiskNumber", 0U }, { "PartitionNumber", 4U }, { "DriveLetter", 'F' }, { "TransitionState", (ushort)1 },
+            { "Offset", (ulong)state.Offset }, { "Size", (ulong)state.Bytes }, { "IsBoot", false },
+            { "IsOffline", false }, { "IsReadOnly", false }, { "IsSystem", false }, { "IsHidden", false },
+            { "IsShadowCopy", false }, { "IsDAX", false }
+        };
+        shrink.VerifyProviderRow(name => rowData[name]);
+        foreach (string key in rowData.Keys)
+            Expect<InvalidOperationException>(() => shrink.VerifyProviderRow(name => key == name ? null : rowData[name]),
+                "Missing partition field was trusted: " + key);
+        foreach (object wrong in new object[] { "0", 0.0, false, UInt64.MaxValue, 1U })
+            Expect<InvalidOperationException>(() => shrink.VerifyProviderRow(name => name == "DiskNumber" ? wrong : rowData[name]),
+                "Wrong number was coerced to the approved disk.");
+        rowData["IsBoot"] = true;
+        Expect<InvalidOperationException>(() => shrink.VerifyProviderRow(name => rowData[name]), "Boot flag changed before shrink.");
+        extend.VerifyProviderRow(name => rowData[name]);
+        Console.WriteLine("PASS: HARDEN final resize provider check rejects missing fields and coerced disk identities.");
         Expect<InvalidOperationException>(() => PartitionResizePlan.Create(state, 41 * MiB, false), "Windows minimum must be respected.");
+        PartitionResizePlan.VerifyReturnCode(0U);
+        foreach (object code in new object[] { null, DBNull.Value, "0", false, -1, 4096U, UInt32.MaxValue })
+            Expect<InvalidOperationException>(() => PartitionResizePlan.VerifyReturnCode(code), "Unknown resize code accepted.");
+        var observed = new LayoutPartition { Number = state.PartitionNumber, Identity = state.PartitionId, Letter = "F:",
+            Offset = state.Offset, Bytes = shrink.TargetBytes };
+        var after = new LayoutDisk { Number = state.DiskNumber, Identity = state.DiskId, DevicePath = state.DevicePath,
+            Bytes = 500 * MiB, Partitions = { observed } };
+        Require(shrink.VerifyResult(new[] { after }) == shrink.TargetBytes, "Verified resize result rejected.");
+        observed.Bytes -= 1;
+        Expect<InvalidOperationException>(() => shrink.VerifyResult(new[] { after }), "Wrong final resize capacity accepted.");
+        observed.Bytes = shrink.TargetBytes;
+        observed.Offset += MiB;
+        Expect<InvalidOperationException>(() => shrink.VerifyResult(new[] { after }), "Moved partition accepted after resize.");
+        observed.Offset = state.Offset;
+        after.DevicePath += "-new";
+        Expect<InvalidOperationException>(() => shrink.VerifyResult(new[] { after }), "Replaced disk accepted after resize.");
+        Console.WriteLine("PASS: HARDEN resize outcome requires success code, matching device, partition, offset and target bytes.");
         state.AdjacentBytes = 0;
         Expect<InvalidOperationException>(() => extend.Verify(state), "Space elsewhere on the disk cannot count as contiguous.");
         state.HasPaging = true;
@@ -1055,6 +1567,25 @@ function Set-Partition {
                 new VolumeInfo { Root = @"R:\", Format = "NTFS", Total = 100 * g, Free = 76 * g }
             }
         };
+        Require(TransferPlan.Create(null, "M:", "R:", g).Error != null && TransferPlan.SuggestedGiB(null, "R:") == 0,
+            "Missing layout must not imply available space.");
+        view.Volumes.Add(new VolumeInfo { Root = "r:", Format = "NTFS", Total = 100 * g, Free = 12 * g });
+        Require(TransferPlan.Create(view, "M:", "R:", g).Error != null, "Duplicated donor root accepted.");
+        view.Volumes.RemoveAt(2);
+        view.Volumes[0].Free = Int64.MaxValue;
+        Require(TransferPlan.Create(view, "M:", "R:", g).Error != null, "Impossible target free bytes wrapped.");
+        view.Volumes[0].Free = 80 * g;
+        view.Volumes[1].Free = Int64.MinValue;
+        Require(TransferPlan.SuggestedGiB(view, "R:") == 0 && TransferPlan.Create(view, "M:", "R:", g).Error != null,
+            "Negative donor space wrapped into a suggestion.");
+        view.Volumes[1].Free = g;
+        Require(TransferPlan.SuggestedGiB(view, "R:") == 0, "Exactly 1 GiB free should not suggest consuming all space.");
+        view.Volumes[1].Free = 76 * g;
+        view.Volumes[1].Total = 101 * g;
+        Require(TransferPlan.Create(view, "M:", "R:", g).Error != null, "Out-of-layout volume accepted.");
+        view.Volumes[1].Total = 100 * g;
+        Require(TransferPlan.SuggestedGiB(view, "R:") == 30, "Valid suggestion changed.");
+        Console.WriteLine("PASS: HARDEN transfer preview rejects ambiguous volumes and invalid free-space arithmetic.");
         var info = new PartitionMeasurements { Minimum = 80 * g, Paging = new PagingStatus { Active = true, Allocated = 24 * g } };
         var plan = TransferPlan.Create(view, "m:", @"r:\", 30 * g);
         plan.ApplyMeasurements(info);
@@ -1087,6 +1618,19 @@ function Set-Partition {
         Require(!unmeasuredPlan.PageFileBytes.HasValue && !unmeasuredPlan.TargetFreeDeltaWithPageFile.HasValue &&
             unmeasuredPlan.ConfiguredPageFileBytes == 8 * g,
             "Configured initial pagefile size must never be mixed into exact free-space delta.");
+        info.Paging.Allocated = 900 * g;
+        Require(plan.PageFileBytes == 24 * g && plan.TargetFreeDeltaWithPageFile == 6 * g,
+            "A provider update changed the previous paging snapshot.");
+        plan.ApplyMeasurements(info);
+        Require(plan.HasPageFile == true && !plan.TargetFreeDeltaWithPageFile.HasValue,
+            "Impossible page file size used as an exact delta.");
+        plan.ApplyMeasurements(new PartitionMeasurements { Minimum = 80 * g, Maximum = 90 * g, Paging = null });
+        Require(!plan.ShrinkLimit.HasValue && plan.Paging.Present == null && !plan.PageFileBytes.HasValue,
+            "Contradictory sizes or missing paging reused a previous result.");
+        plan.ApplyMeasurements(null);
+        Require(plan.Paging.Present == null && plan.ShrinkLimit == null && !TransferPlan.Create(null, null, null, 0).HasPageFile.HasValue,
+            "Absent measurements must remain unknown.");
+        Console.WriteLine("PASS: HARDEN transfer estimates snapshot paging status and forget stale or invalid measurements.");
         view.Disks[0].Partitions.Remove(f);
         view.Disks.Add(new LayoutDisk { Number = 1, Style = 2, Bytes = 128 * g, Partitions = { f } });
         Require(TransferPlan.Create(view, "M:", "R:", 30 * g).Error != null, "A transfer across physical disks is invalid.");
@@ -1096,12 +1640,14 @@ function Set-Partition {
     {
         public bool RejectRead;
         public Action<string, string> BeforeSet;
+        public Action<string> BeforeGet;
         public readonly System.Collections.Generic.Dictionary<string, string> Values =
             new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         public string Get(string name)
         {
             if (RejectRead) throw new IOException("fixture read failed");
+            if (BeforeGet != null) BeforeGet(name);
             string value;
             return Values.TryGetValue(name, out value) ? value : null;
         }
@@ -1167,12 +1713,35 @@ function Set-Partition {
         var pipPlan = migrator.Prepare("pip", targetRoot, CancellationToken.None);
         Require(pipPlan.Block == null && !pipPlan.HadPreviousValue && pipPlan.FileCount == 1 && pipPlan.Bytes == 256,
             "Valid pip plan should pass pre-checks with no prior env var.");
+        var devLock = Path.Combine(Directory.CreateDirectory(receiptsDir).FullName, "migration.lock");
+        File.WriteAllText(devLock, "lock");
+        WriteDirectoryAds(devLock + ":Secret", "kept");
+        Expect<IOException>(() => migrator.Execute(pipPlan, CancellationToken.None), "Multi-stream cache lock allowed.");
+        Require(env.Get("PIP_CACHE_DIR") == null && ReadDirectoryAds(devLock + ":Secret") == "kept" &&
+            !Directory.Exists(pipPlan.Destination), "Unsafe lock permitted cache migration.");
+        DeleteDirectoryAds(devLock + ":Secret");
+        Console.WriteLine("PASS: HARDEN both migration locks reject shared or multi-stream files and pin the journal.");
         var pipReceipt = migrator.Execute(pipPlan, CancellationToken.None);
         Require(!pipReceipt.Restored && pipReceipt.EnvVar == "PIP_CACHE_DIR" && !pipReceipt.HadPreviousValue &&
             File.Exists(pipWheel) && File.Exists(Path.Combine(pipReceipt.Destination, "demo.whl")) &&
             env.Get("PIP_CACHE_DIR") == pipReceipt.Destination && File.Exists(pipReceipt.ReceiptPath),
             "Execute must copy+verify files, preserve source directory, persist receipt, and write user env var.");
 
+        WriteDirectoryAds(pipReceipt.ReceiptPath + ":cache", "side");
+        Expect<IOException>(() => migrator.ReadProtectedReceipts(), "Cache receipt with ADS skipped by protection.");
+        Expect<IOException>(() => migrator.Rollback(pipReceipt.Id, pipReceipt), "Rollback accepted a receipt with ADS.");
+        Require(migrator.History().Count == 0 && env.Get("PIP_CACHE_DIR") == pipReceipt.Destination,
+            "Unsafe receipt was actionable or modified configuration.");
+        DeleteDirectoryAds(pipReceipt.ReceiptPath + ":cache");
+        var intactCacheRecord = File.ReadAllBytes(pipReceipt.ReceiptPath);
+        File.AppendAllText(pipReceipt.ReceiptPath, new string(' ', 65537));
+        Expect<IOException>(() => migrator.ReadProtectedReceipts(), "Overlong valid receipt accepted.");
+        Require(migrator.History().Count == 0, "Overlong cache receipt remained actionable.");
+        File.WriteAllBytes(pipReceipt.ReceiptPath, intactCacheRecord);
+        WriteDirectoryAds(receiptsDir + ":unexpected", "directory");
+        Expect<IOException>(() => migrator.ReadProtectedReceipts(), "Cache history trusted a multi-stream directory.");
+        DeleteDirectoryAds(receiptsDir + ":unexpected");
+        Console.WriteLine("PASS: HARDEN cache receipt length and single-stream file and parent directory validation.");
         var history = migrator.History();
         Require(history.Count == 1 && history[0].Id == pipReceipt.Id && !history[0].Restored,
             "History must list applied migration receipt.");
@@ -1317,9 +1886,47 @@ function Set-Partition {
 
         Require(!Directory.Exists(concurrentUvPlan.Destination), "Concurrent edit must not occupy the target.");
         toctouEnv.Set("UV_CACHE_DIR", null);
+        using (var lateStop = new CancellationTokenSource())
+        {
+            var lateCancelPlan = toctouMigrator.Prepare("uv", toctouTarget, CancellationToken.None);
+            toctouEnv.BeforeGet = name =>
+            {
+                if (Directory.GetFiles(toctouReceiptsDir, "*.json").Length != 0) lateStop.Cancel();
+            };
+            try
+            {
+                var canceled = ExpectAndReturn<OperationCanceledException>(() => toctouMigrator.Execute(lateCancelPlan, lateStop.Token),
+                    "Late cancellation still wrote the UV environment.");
+                var pendingCopy = Directory.GetDirectories(toctouTarget, ".DiskDesk-*-pending").Single();
+                Require(canceled.CancellationToken == lateStop.Token && canceled.Message.Contains(pendingCopy) &&
+                    File.Exists(Path.Combine(pendingCopy, "uv-data.bin")) && !Directory.Exists(lateCancelPlan.Destination) &&
+                    toctouEnv.Get("UV_CACHE_DIR") == null && toctouMigrator.History().Count == 0,
+                    "Late cancellation left a receipt, changed configuration or lost the verified copy.");
+            }
+            finally { toctouEnv.BeforeGet = null; }
+        }
+        Console.WriteLine("PASS: HARDEN cancellation between cache receipt and environment commit parks the copy for recovery.");
         var retry = toctouMigrator.Prepare("uv", toctouTarget, CancellationToken.None);
-        Require(toctouMigrator.Execute(retry, CancellationToken.None).Destination == concurrentUvPlan.Destination,
-            "After conflict, retry must work at the same destination.");
+        int protectedWrites = 0;
+        toctouEnv.BeforeSet = (key, value) =>
+        {
+            string confirmedPath = Directory.GetFiles(toctouReceiptsDir, "*.json").Single();
+            Expect<IOException>(() =>
+            {
+                using (File.Open(confirmedPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete)) { }
+            }, "Cache receipt was writable during the configuration change.");
+            protectedWrites++;
+        };
+        try
+        {
+            var retryReceipt = toctouMigrator.Execute(retry, CancellationToken.None);
+            Require(retryReceipt.Destination == concurrentUvPlan.Destination,
+                "After conflict, retry must work at the same destination.");
+            Require(toctouMigrator.Rollback(retryReceipt.Id, retryReceipt).Restored && protectedWrites == 2 &&
+                toctouEnv.Get("UV_CACHE_DIR") == null, "Configuration changes proceeded without pinning the receipt.");
+        }
+        finally { toctouEnv.BeforeSet = null; }
+        Console.WriteLine("PASS: HARDEN cache receipts stay read-locked through migration and rollback configuration writes.");
 
         // 8. Tampered / non-whitelist JSON receipts must be flagged Invalid in History() and rejected by Rollback().
         var tamperDir = Directory.CreateDirectory(Path.Combine(fixture, "tamper-checks")).FullName;
@@ -1414,6 +2021,27 @@ function Set-Partition {
         Require(compHistory.Count == 1 && !compHistory[0].Restored && compHistory[0].CanRollback,
             "After compensated marker failure, receipt must remain un-restored and rollbackable.");
 
+        var livePublisher = new DevCacheMigration(compReceiptsDir, compEnv, paths);
+        string replacedMarker = null;
+        compEnv.BeforeSet = (key, value) =>
+        {
+            if (value != prevNuget) return;
+            replacedMarker = Directory.GetFiles(compReceiptsDir, "*.tmp").Single();
+            File.Move(replacedMarker, replacedMarker + ".saved");
+            File.WriteAllText(replacedMarker, "foreign marker");
+        };
+        try
+        {
+            Expect<IOException>(() => livePublisher.Rollback(nugetReceipt.Id, nugetReceipt),
+                "A swapped marker was published.");
+        }
+        finally { compEnv.BeforeSet = null; }
+        Require(!File.Exists(nugetReceipt.ReceiptPath + ".restored") && compEnv.Get("NUGET_PACKAGES") == nugetReceipt.Destination &&
+            File.ReadAllText(replacedMarker) == "foreign marker" && File.Exists(replacedMarker + ".saved"),
+            "Swapped marker was published or removed, or compensation failed.");
+        File.Delete(replacedMarker);
+        File.Delete(replacedMarker + ".saved");
+        Console.WriteLine("PASS: HARDEN developer cache marker publication verifies the staged identity by handle.");
         string replacedTemp = null;
         var manual = Path.Combine(compDir, "manual");
         var concurrentRollback = new DevCacheMigration(compReceiptsDir, compEnv, paths, null, (tmp, target) =>
@@ -1526,6 +2154,20 @@ function Set-Partition {
             DirectoryProtection.Read(null, protMigrator, protDataDir).Contains(protSrc) &&
             DirectoryProtection.Read(null, protMigrator, protDataDir).Contains(protReceipt.Destination),
             "Active DevCacheMigration receipt must protect both Source and Destination.");
+        var fakeMarker = protReceipt.ReceiptPath + ".restored";
+        File.WriteAllText(fakeMarker, "unknown");
+        Require(DirectoryProtection.Read(null, protMigrator, protDataDir).IsUnverifiable &&
+            !protMigrator.History().Single().CanRollback, "Corrupt rollback marker released cache protection.");
+        File.WriteAllText(fakeMarker, DateTime.UtcNow.ToString("o"));
+        Require(protMigrator.ReadProtectedReceipts().Count == 1 && protMigrator.History().Single().Invalid,
+            "Restored marker overrode a still active cache path.");
+        WriteDirectoryAds(fakeMarker + ":Other", "extra");
+        Expect<IOException>(() => protMigrator.ReadProtectedReceipts(), "Unsafe marker released cache protection.");
+        Expect<IOException>(() => protMigrator.Rollback(protReceipt.Id, protReceipt), "Unverified marker allowed rollback.");
+        Require(protEnv.Get("UV_CACHE_DIR") == protReceipt.Destination, "Unsafe marker changed cache settings.");
+        DeleteDirectoryAds(fakeMarker + ":Other");
+        File.Delete(fakeMarker);
+        Console.WriteLine("PASS: HARDEN cache rollback markers cannot override an active environment or silently release protection.");
         protMigrator.Rollback(protReceipt.Id, protReceipt);
         Require(protMigrator.ReadProtectedReceipts().Count == 0 &&
             !DirectoryProtection.Read(null, protMigrator, protDataDir).Contains(protSrc) &&
@@ -1852,6 +2494,16 @@ function Set-Partition {
         File.WriteAllText(b6ReceiptPath + ".restored", "");
         Require(DirectoryProtection.DriveLetterChangeBlock(testDrive, b6Win32, b6Caches) == null,
             "BUG-06: Fully rolled-back migration must no longer block drive-letter change.");
+
+        WriteDirectoryAds(b6ReceiptPath + ".restored:unknown", "keep");
+        Require(DirectoryProtection.DriveLetterChangeBlock(testDrive, b6Win32, b6Caches) != null,
+            "An untrusted migration marker released the drive letter.");
+        DeleteDirectoryAds(b6ReceiptPath + ".restored:unknown");
+        File.WriteAllText(b6ReceiptPath + ".restored", "corrupt");
+        Require(DirectoryProtection.DriveLetterChangeBlock(testDrive, b6Win32, b6Caches) != null,
+            "A corrupt migration marker released the drive letter.");
+        File.WriteAllText(b6ReceiptPath + ".restored", "");
+        Console.WriteLine("PASS: HARDEN conflicting Win32 outcomes and unsafe markers block cleanup, rollback and drive changes.");
 
         // Case 5: DevCache env var pointing to target drive -> blocked; cleared -> allowed.
         b6Env.Set("PIP_CACHE_DIR", testDriveChar + @":\DevCaches\pip");

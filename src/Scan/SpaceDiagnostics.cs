@@ -32,6 +32,28 @@ namespace DiskDesk
         public string Advice { get; set; }
         public string SuggestedCommand { get; set; }
         public string EnvToolId { get; set; }
+        public long? AllocatedBytes { get; set; }
+        internal FileIdentity DiskIdentity;
+        internal PackageCache Cache;
+        internal bool ReviewSelected { get; set; }
+        internal CacheReview Review { get; set; }
+        internal string AllocationLabel
+        {
+            get
+            {
+                return "宿主机已分配 " + (AllocatedBytes.HasValue ? Units.Size(AllocatedBytes.Value) : "未知")
+                    + "  ·  文件逻辑大小 " + Size;
+            }
+        }
+
+        internal bool DiskStillMatches()
+        {
+            FileIdentity now;
+            long allocated;
+            return Category == SpaceHogCategory.VirtualDisk && AllocatedBytes.HasValue &&
+                FileIdentity.ReadLocalAllocation(Path, out now, out allocated) && now.Matches(DiskIdentity) &&
+                allocated == AllocatedBytes.Value;
+        }
         public int SkippedLinks { get; set; }
         public int SkippedErrors { get; set; }
         public string Size { get { return Units.Size(Bytes); } }
@@ -62,14 +84,21 @@ namespace DiskDesk
         public readonly List<KnownUserFolderItem> UserFolders = new List<KnownUserFolderItem>();
         public int SkippedLinks;
         public int SkippedErrors;
-        public long TotalBytes
+        public decimal TotalBytes
         {
             get
             {
-                // A cache override may point inside another reported directory.
-                var prefixes = Items.Where(item => item.IsDirectory).Select(item => item.Path + "\\").ToArray();
-                return Items.Where(item => !prefixes.Any(prefix =>
-                    item.Path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))).Sum(item => item.Bytes);
+                var entries = Items.Where(item => item != null && item.Bytes >= 0 && !String.IsNullOrWhiteSpace(item.Path)).ToList();
+                var prefixes = entries.Where(item => item.IsDirectory).Select(item => item.Path.TrimEnd('\\') + "\\").ToArray();
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                decimal total = 0;
+                foreach (var item in entries)
+                {
+                    string path = item.Path.TrimEnd('\\');
+                    if (seen.Add(path) && !prefixes.Any(prefix => path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+                        total += item.Bytes;
+                }
+                return total;
             }
         }
     }
@@ -92,6 +121,7 @@ namespace DiskDesk
         public string NugetPackages { get; set; }
         public string GradleHome { get; set; }
         public string CargoHome { get; set; }
+        public string YarnCache { get; set; }
 
         public static SpaceDiagnosticPaths FromEnvironment()
         {
@@ -117,6 +147,7 @@ namespace DiskDesk
                 UvCache = Environment.GetEnvironmentVariable("UV_CACHE_DIR"),
                 NugetPackages = Environment.GetEnvironmentVariable("NUGET_PACKAGES"),
                 GradleHome = Environment.GetEnvironmentVariable("GRADLE_USER_HOME"),
+                YarnCache = Environment.GetEnvironmentVariable("YARN_CACHE_FOLDER"),
                 CargoHome = Environment.GetEnvironmentVariable("CARGO_HOME")
             };
         }
@@ -305,6 +336,13 @@ namespace DiskDesk
                     }
                     if (!entry.Name.EndsWith(".vhdx", StringComparison.OrdinalIgnoreCase) || entry.Length <= 0) return;
                     if (!seen.Add(path)) return;
+                    FileIdentity identity;
+                    long allocated;
+                    if (!FileIdentity.ReadLocalAllocation(path, out identity, out allocated) || identity.Bytes != entry.Length)
+                    {
+                        stats.Errors++;
+                        return;
+                    }
                     found.Add(new SpaceHogItem
                     {
                         Name = label + " · " + entry.Name,
@@ -314,95 +352,44 @@ namespace DiskDesk
                         IsDirectory = false,
                         Category = SpaceHogCategory.VirtualDisk,
                         CategoryLabel = "虚拟磁盘",
+                        AllocatedBytes = allocated,
+                        DiskIdentity = identity,
                         BadgeTheme = "BadgeWarning",
-                        Advice = "WSL2 / Docker 虚拟磁盘（.vhdx）在内部清理后不会自动收缩宿主机体积。请先执行 wsl --shutdown 并退出 Docker Desktop，再在管理员终端通过 Optimize-VHD 或 diskpart（select vdisk → attach vdisk readonly → compact vdisk → detach vdisk）压缩回收空间，切勿在运行中直接删改 .vhdx 文件。",
-                        SuggestedCommand = "wsl --shutdown"
+                        Advice = "先在 Linux 或 Docker 内清理不再需要的数据并备份。保存全部工作、退出 Docker Desktop，"
+                            + "确认所有发行版都可停止后，才可手动使用 wsl --shutdown。它会停止所有 WSL 实例。"
+                            + "核实磁盘归属、备份和动态扩展格式，确保已脱机，再用带 Hyper-V 模块的管理员 PowerShell 操作。"
+                            + "脱机压缩使用 Prezeroed 模式，回收量取决于空闲块，可能为零。切勿直接删除磁盘文件。",
+                        SuggestedCommand = CompactCommand(path)
                     });
                 });
             }
             Accumulate(report, stats);
         }
 
+        internal static string CompactCommand(string path)
+        {
+            // PowerShell recognizes typographic quotes too. Reject ambiguous display / wildcard syntax.
+            if (String.IsNullOrEmpty(path) || path.Length < 4 || path[1] != ':' || path[2] != '\\' ||
+                !Char.IsLetter(path[0]) || path.IndexOf(':', 2) >= 0 ||
+                !path.EndsWith(".vhdx", StringComparison.OrdinalIgnoreCase) ||
+                path.IndexOfAny(new[] { '"', '*', '?', '[', ']', '/', '\u2018', '\u2019', '\u201a', '\u201b' }) >= 0)
+                return null;
+            foreach (char c in path)
+                if (Char.IsControl(c) || Char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format ||
+                    c == '\u2028' || c == '\u2029') return null;
+            foreach (var part in path.Substring(3).Split('\\'))
+                if (part.Length == 0 || part.EndsWith(".", StringComparison.Ordinal) || part.EndsWith(" ", StringComparison.Ordinal))
+                    return null;
+            return "Optimize-VHD -Path '" + path.Replace("'", "''") + "' -Mode Prezeroed -Confirm";
+        }
+
         private static void CheckDevCaches(string root, SpaceDiagnosticPaths paths, SpaceDiagnosticsReport report,
             HashSet<string> seen, CancellationToken token, Action<string> progress)
         {
-            var npmPaths = new List<string>();
-            if (!String.IsNullOrWhiteSpace(paths.NpmCache)) npmPaths.Add(paths.NpmCache);
-            if (!String.IsNullOrWhiteSpace(paths.LocalAppData)) npmPaths.Add(Path.Combine(paths.LocalAppData, "npm-cache"));
-            if (!String.IsNullOrWhiteSpace(paths.AppData)) npmPaths.Add(Path.Combine(paths.AppData, "npm-cache"));
-            foreach (var path in npmPaths)
+            foreach (var rule in PackageCache.Catalog(root, paths))
             {
-                InspectDirectory(root, path, "npm 包缓存", SpaceHogCategory.DevCache, "开发缓存", "BadgeInfo",
-                    "npm 下载的包缓存目录。确认没有正在进行的构建后，可执行 npm 官方命令清理缓存，后续按需重新下载。",
-                    "npm cache clean --force", report, seen, token, progress);
-            }
-
-            var pnpmPaths = new List<string>();
-            if (!String.IsNullOrWhiteSpace(paths.PnpmStore)) pnpmPaths.Add(paths.PnpmStore);
-            if (!String.IsNullOrWhiteSpace(paths.LocalAppData))
-            {
-                pnpmPaths.Add(Path.Combine(paths.LocalAppData, @"pnpm\store"));
-                pnpmPaths.Add(Path.Combine(paths.LocalAppData, "pnpm-store"));
-            }
-            if (!String.IsNullOrWhiteSpace(paths.UserProfile)) pnpmPaths.Add(Path.Combine(paths.UserProfile, ".pnpm-store"));
-            pnpmPaths.Add(Path.Combine(root, ".pnpm-store"));
-            foreach (var path in pnpmPaths)
-            {
-                InspectDirectory(root, path, "pnpm 全局包存储", SpaceHogCategory.DevCache, "开发缓存", "BadgeInfo",
-                    "pnpm 内容寻址存储通过硬链接供各项目复用，请勿直接手工删除目录以免破坏已有项目的 node_modules。建议运行官方命令安全回收未被引用的包。",
-                    "pnpm store prune", report, seen, token, progress);
-            }
-
-            var pipPaths = new List<string>();
-            if (!String.IsNullOrWhiteSpace(paths.PipCache)) pipPaths.Add(paths.PipCache);
-            if (!String.IsNullOrWhiteSpace(paths.LocalAppData)) pipPaths.Add(Path.Combine(paths.LocalAppData, @"pip\Cache"));
-            foreach (var path in pipPaths)
-            {
-                InspectDirectory(root, path, "pip 包缓存", SpaceHogCategory.DevCache, "开发缓存", "BadgeInfo",
-                    "Python pip 下载的 wheel 与源码包缓存。确认无安装任务后，可使用 pip 官方命令安全清理。",
-                    "pip cache purge", report, seen, token, progress, "pip");
-            }
-
-            var uvPaths = new List<string>();
-            if (!String.IsNullOrWhiteSpace(paths.UvCache)) uvPaths.Add(paths.UvCache);
-            if (!String.IsNullOrWhiteSpace(paths.LocalAppData)) uvPaths.Add(Path.Combine(paths.LocalAppData, @"uv\cache"));
-            foreach (var path in uvPaths)
-            {
-                InspectDirectory(root, path, "uv 包缓存", SpaceHogCategory.DevCache, "开发缓存", "BadgeInfo",
-                    "Python uv 工具的依赖与构建缓存。确认无运行中的 uv 任务后，可执行 uv 官方命令清理。",
-                    "uv cache clean", report, seen, token, progress, "uv");
-            }
-
-            var nugetPaths = new List<string>();
-            if (!String.IsNullOrWhiteSpace(paths.NugetPackages)) nugetPaths.Add(paths.NugetPackages);
-            if (!String.IsNullOrWhiteSpace(paths.UserProfile)) nugetPaths.Add(Path.Combine(paths.UserProfile, @".nuget\packages"));
-            foreach (var path in nugetPaths)
-            {
-                InspectDirectory(root, path, "NuGet 全局包缓存", SpaceHogCategory.DevCache, "开发缓存", "BadgeInfo",
-                    ".NET / NuGet 本地包缓存。清理后下次编译项目会自动重新拉取依赖，建议使用 dotnet CLI 清理。",
-                    "dotnet nuget locals all --clear", report, seen, token, progress, "nuget");
-            }
-
-            var gradlePaths = new List<string>();
-            var gradleHome = SafeTargetPath(root, paths.GradleHome);
-            if (gradleHome != null) gradlePaths.Add(Path.Combine(gradleHome, "caches"));
-            if (!String.IsNullOrWhiteSpace(paths.UserProfile)) gradlePaths.Add(Path.Combine(paths.UserProfile, @".gradle\caches"));
-            foreach (var path in gradlePaths)
-            {
-                InspectDirectory(root, path, "Gradle 构建与依赖缓存", SpaceHogCategory.DevCache, "开发缓存", "BadgeInfo",
-                    "Gradle 下载的依赖与构建缓存。请先执行 gradle --stop 停止守护进程，再手动清理或迁移 GRADLE_USER_HOME。",
-                    null, report, seen, token, progress, "gradle");
-            }
-
-            var cargoPaths = new List<string>();
-            var cargoHome = SafeTargetPath(root, paths.CargoHome);
-            if (cargoHome != null) cargoPaths.Add(Path.Combine(cargoHome, "registry"));
-            if (!String.IsNullOrWhiteSpace(paths.UserProfile)) cargoPaths.Add(Path.Combine(paths.UserProfile, @".cargo\registry"));
-            foreach (var path in cargoPaths)
-            {
-                InspectDirectory(root, path, "Cargo Registry 缓存", SpaceHogCategory.DevCache, "开发缓存", "BadgeInfo",
-                    "Rust Cargo 的 crate 索引与源码缓存（不含 .cargo\\bin 已安装工具）。确认无编译任务后可按需清理旧缓存，或通过环境变量 CARGO_HOME 迁至其他磁盘。",
-                    null, report, seen, token, progress, "cargo");
+                InspectDirectory(root, rule.Path, rule.Title, SpaceHogCategory.DevCache, "开发缓存", "BadgeInfo",
+                    rule.Advice, rule.Command, report, seen, token, progress, rule.Migration, rule);
             }
         }
 
@@ -850,7 +837,7 @@ namespace DiskDesk
         private static void InspectDirectory(string root, string directoryPath, string name, SpaceHogCategory category,
             string categoryLabel, string badgeTheme, string advice, string command,
             SpaceDiagnosticsReport report, HashSet<string> seen, CancellationToken token, Action<string> progress,
-            string envToolId = null)
+            string envToolId = null, PackageCache cache = null)
         {
             token.ThrowIfCancellationRequested();
             var normalized = SafeTargetPath(root, directoryPath);
@@ -880,13 +867,39 @@ namespace DiskDesk
                 Advice = advice,
                 SuggestedCommand = command,
                 EnvToolId = envToolId,
+                Cache = cache,
                 SkippedLinks = stats.Links,
                 SkippedErrors = stats.Errors
             });
         }
 
+        internal static CacheReview PreviewPackage(SpaceHogItem item, DirectoryProtection protection, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (item == null || item.Cache == null || !item.IsDirectory || item.Category != SpaceHogCategory.DevCache ||
+                !String.Equals(item.Path, item.Cache.Path, StringComparison.Ordinal) || protection == null)
+                throw new InvalidDataException("无法核实缓存白名单。");
+            protection.RequireVerified();
+            var stats = new TraversalStats();
+            var result = new CacheReview();
+            if (protection.Contains(item.Path) || !ReachableDirectory(item.Path, stats, false) ||
+                !FileIdentity.IsPlainDirectory(item.Path))
+            {
+                result.Skipped = 1;
+                return result;
+            }
+            long bytes, files;
+            MeasureDirectory(item.Path, stats, token, out bytes, out files, protection);
+            result.Bytes = bytes;
+            result.Files = files;
+            result.Skipped = stats.Errors + stats.Links;
+            result.Consistent = result.Skipped == 0 && files == item.FileCount && bytes == item.Bytes &&
+                files > 0 && FileIdentity.IsPlainDirectory(item.Path);
+            return result;
+        }
+
         private static void MeasureDirectory(string normalized, TraversalStats stats, CancellationToken token,
-            out long bytes, out long files)
+            out long bytes, out long files, DirectoryProtection protection = null)
         {
             long localBytes = 0;
             long localFiles = 0;
@@ -897,12 +910,28 @@ namespace DiskDesk
                 token.ThrowIfCancellationRequested();
                 var folder = remaining.Pop();
                 if (!DirectorySafe(folder, stats, false)) continue;
+                if (protection != null && (protection.Contains(folder) || !FileIdentity.IsPlainDirectory(folder)))
+                {
+                    stats.Errors++;
+                    continue;
+                }
                 Visit(folder, stats, token, (entry, path) =>
                 {
                     if (entry.IsDirectory) remaining.Push(path);
                     else
                     {
-                        localBytes += entry.Length;
+                        if (protection != null)
+                        {
+                            FileIdentity identity;
+                            long allocation;
+                            if (protection.Contains(path) || !FileIdentity.ReadLocalAllocation(path, out identity, out allocation) ||
+                                identity.Bytes != entry.Length)
+                            {
+                                stats.Errors++;
+                                return;
+                            }
+                        }
+                        localBytes = DiskScanner.AddBytes(localBytes, entry.Length);
                         localFiles++;
                     }
                 });

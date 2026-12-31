@@ -207,9 +207,8 @@ namespace DiskDesk
             win32CleanupPlan = null;
             await RunWin32Check("正在重新核对并清理回滚副本…", async token =>
             {
-                var result = await Task.Run(() => win32Migration.CleanBackup(plan, readWin32Apps, true, token), token);
-                if (result.DeletedFiles > 0 || result.DeletedDirectories > 0 || result.Completed)
-                    InvalidateDriveScanCache(plan.Folder);
+                var result = await RunDriveWrite(() => win32Migration.CleanBackup(plan, readWin32Apps, true, token),
+                    plan.Folder);
                 var text = result.Completed ? "回滚副本已清理。" : result.Problem + "\n剩余目录  " + result.RemainingFolder;
                 text += "\n已删除 " + result.DeletedFiles.ToString("N0") + " 个文件。";
                 if (result.FreeSpaceChange.HasValue)

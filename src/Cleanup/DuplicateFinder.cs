@@ -70,11 +70,11 @@ namespace DiskDesk
         public string ShortHash { get { return !String.IsNullOrEmpty(HashHex) && HashHex.Length > 12 ? HashHex.Substring(0, 12) : (HashHex ?? ""); } }
         public string FileSize { get { return Units.Size(FileBytes); } }
         public int Count { get { return Entries.Count; } }
-        public long ReclaimableBytes
+        public decimal ReclaimableBytes
         {
-            get { return FileBytes * Math.Max(0, Math.Min(Entries.Count - 1, Entries.Count(e => e.CanDelete))); }
+            get { return (decimal)FileBytes * Math.Max(0, Math.Min(Entries.Count - 1, Entries.Count(e => e.CanDelete))); }
         }
-        public string ReclaimableSize { get { return Units.Size(ReclaimableBytes); } }
+        public string ReclaimableSize { get { return Units.TotalSize(ReclaimableBytes); } }
         public int SelectedCount { get { return Entries.Count(entry => entry.Selected); } }
         public int KeptCount { get { return Entries.Count(entry => !entry.Selected); } }
     }
@@ -82,6 +82,7 @@ namespace DiskDesk
     internal sealed class DuplicateScanResult
     {
         internal Func<DirectoryProtection> Protection;
+        internal DuplicatePathEnvironment Environment;
         public string Root { get; set; }
         public string DriveRoot { get; set; }
         public long MinBytes { get; set; }
@@ -93,9 +94,9 @@ namespace DiskDesk
         public int SkippedErrors { get; set; }
         public readonly List<DuplicateGroup> Groups = new List<DuplicateGroup>();
 
-        public long MaxReclaimableBytes { get { return Groups.Sum(g => g.ReclaimableBytes); } }
+        public decimal MaxReclaimableBytes { get { return Groups.Sum(g => g.ReclaimableBytes); } }
         public int SelectedCount { get { return Groups.Sum(g => g.SelectedCount); } }
-        public long SelectedBytes { get { return Groups.Sum(g => g.Entries.Where(e => e.Selected).Sum(e => e.Bytes)); } }
+        public decimal SelectedBytes { get { return Groups.Sum(g => g.Entries.Where(e => e.Selected).Sum(e => (decimal)e.Bytes)); } }
     }
 
     internal sealed class DuplicatePlan
@@ -103,7 +104,44 @@ namespace DiskDesk
         private int consumed;
         public readonly DuplicateScanResult Scan;
         public readonly IReadOnlyList<DuplicateFileEntry> Files;
-        internal readonly HashSet<DuplicateFileEntry> OriginalSelected;
+        internal readonly IReadOnlyList<DuplicateFileEntry> OriginalSelected;
+        private readonly Dictionary<DuplicateFileEntry, Target> targets = new Dictionary<DuplicateFileEntry, Target>();
+        private readonly string root;
+
+        internal sealed class Target
+        {
+            internal readonly string Path;
+            internal readonly string GroupHash;
+            internal readonly FileIdentity Identity;
+
+            internal Target(DuplicateFileEntry file)
+            {
+                Path = file.Path;
+                GroupHash = file.GroupHash;
+                Identity = file.Identity;
+            }
+        }
+
+        internal Target TargetFor(DuplicateFileEntry entry)
+        {
+            return targets[entry];
+        }
+
+        internal bool InScope(string path)
+        {
+            return root == Scan.Root && !String.IsNullOrEmpty(root) && root.Length > 3 &&
+                DiskScanner.LocalScanPath(path) == path && DiskScanner.IsWithin(root, path) &&
+                DuplicateFinder.ProtectedReason(path, Scan.Environment) == null;
+        }
+
+        internal bool MatchesTarget(DuplicateFileEntry entry, byte[] digest)
+        {
+            var expected = targets[entry];
+            return entry.CanDelete && expected.Path == entry.Path && expected.GroupHash == entry.GroupHash &&
+                entry.Bytes == expected.Identity.Bytes && expected.Identity.Matches(entry.Identity) &&
+                entry.Sha256Bytes != null && digest != null && entry.Sha256Bytes.SequenceEqual(digest) &&
+                InScope(expected.Path);
+        }
         public readonly long Bytes;
 
         internal DuplicatePlan(DuplicateScanResult scan, List<DuplicateFileEntry> files,
@@ -111,8 +149,16 @@ namespace DiskDesk
         {
             Scan = scan;
             Files = new List<DuplicateFileEntry>(files).AsReadOnly();
-            OriginalSelected = new HashSet<DuplicateFileEntry>(originalSelected ?? files);
-            Bytes = Files.Sum(file => file.Bytes);
+            OriginalSelected = new List<DuplicateFileEntry>(originalSelected ?? files).AsReadOnly();
+            root = scan.Root;
+            long bytes = 0;
+            foreach (var file in Files)
+            {
+                if (file == null) throw new InvalidDataException("重复文件清单包含空项。");
+                bytes = DiskScanner.AddBytes(bytes, file.Bytes);
+                targets.Add(file, new Target(file));
+            }
+            Bytes = bytes;
         }
 
         public void Consume()
@@ -191,7 +237,6 @@ namespace DiskDesk
         public const long DefaultMinBytes = 1048576L;
         private const int EdgeSampleBytes = 65536;
         private const int StreamChunkBytes = 65536;
-        private const uint InvalidAttributes = 0xffffffff;
         private const uint DirectoryAttribute = 0x10;
         private const uint LinkOrCloudAttributes = 0x400 | 0x1000 | 0x40000 | 0x400000;
         private static readonly IntPtr InvalidHandle = new IntPtr(-1);
@@ -213,7 +258,10 @@ namespace DiskDesk
             if (String.IsNullOrWhiteSpace(folderPath))
                 throw new IOException("请选择要查重的个人文件夹。");
             var activeEnv = env ?? DuplicatePathEnvironment.FromSystem();
-            var normalized = PortableCopy.LocalPath(folderPath);
+            var normalized = DiskScanner.LocalScanPath(folderPath);
+            if (normalized == null) throw new IOException("请选择规范的本机绝对路径。");
+            // Retain the fixed/removable volume check without sending the long suffix to Path.GetFullPath.
+            PortableCopy.LocalPath(normalized.Substring(0, 3));
             if (normalized.Length <= 3)
                 throw new IOException("严禁直接扫描磁盘根目录（如 " + normalized + "），请选择具体的个人资料目录（如下载、文档、照片、项目目录）。");
 
@@ -239,8 +287,9 @@ namespace DiskDesk
             var result = new DuplicateScanResult
             {
                 Protection = protection,
+                Environment = activeEnv,
                 Root = root,
-                DriveRoot = Path.GetPathRoot(root),
+                DriveRoot = root.Substring(0, 3),
                 MinBytes = minBytes
             };
 
@@ -252,7 +301,6 @@ namespace DiskDesk
             {
                 token.ThrowIfCancellationRequested();
                 var folder = folders.Pop();
-                if (!DirectorySafe(folder, result)) continue;
                 if (progress != null) progress("正在扫描目录  " + folder);
 
                 VisitDirectory(folder, result, token, (entry, entryPath) =>
@@ -417,6 +465,7 @@ namespace DiskDesk
                 }
             }
 
+            token.ThrowIfCancellationRequested();
             result.Groups.Sort((a, b) =>
             {
                 int byReclaim = b.ReclaimableBytes.CompareTo(a.ReclaimableBytes);
@@ -424,6 +473,7 @@ namespace DiskDesk
                 int byFile = b.FileBytes.CompareTo(a.FileBytes);
                 return byFile != 0 ? byFile : String.Compare(a.HashHex, b.HashHex, StringComparison.Ordinal);
             });
+            token.ThrowIfCancellationRequested();
             result.CompletedAt = DateTime.Now;
             return result;
         }
@@ -480,7 +530,8 @@ namespace DiskDesk
             {
                 if (!knownEntries.Contains(item))
                     throw new InvalidOperationException("所选文件不属于当前查重扫描结果，请重新扫描。");
-                if (guarded.Contains(item.Path) || SensitiveSegmentReason(item.Path) != null)
+                if (guarded.Contains(item.Path) || !DiskScanner.IsWithin(scan.Root, item.Path) ||
+                    ProtectedReason(item.Path, scan.Environment) != null)
                     throw new IOException("所选文件位于受保护的迁移或安全禁区目录，禁止删除：" + item.Path);
                 if (!item.CanDelete)
                     throw new InvalidOperationException("所选文件存在多处硬链接，禁止删除：" + item.Path);
@@ -523,12 +574,12 @@ namespace DiskDesk
                     if (problem == null)
                     {
                         outcome.Deleted++;
-                        outcome.DeletedBytes += file.Bytes;
+                        outcome.DeletedBytes += plan.TargetFor(file).Identity.Bytes;
                     }
                     else
                     {
                         outcome.Skipped++;
-                        outcome.Details.Add(file.Path + "：" + problem);
+                        outcome.Details.Add(plan.TargetFor(file).Path + "：" + problem);
                     }
                 });
             }
@@ -578,20 +629,22 @@ namespace DiskDesk
             foreach (var item in plan.Files) selected.Add(item);
             EnforceKeepOnePerGroup(plan.Scan, selected);
             var groups = plan.Scan.Groups.ToDictionary(g => g.HashHex, StringComparer.Ordinal);
-            foreach (var batch in plan.Files.GroupBy(e => e.GroupHash, StringComparer.Ordinal))
+            foreach (var batch in plan.Files.GroupBy(e => plan.TargetFor(e).GroupHash, StringComparer.Ordinal))
             {
                 token.ThrowIfCancellationRequested();
                 DuplicateGroup group;
-                var digest = batch.First().Sha256Bytes;
+                var firstDigest = batch.First().Sha256Bytes;
+                var digest = firstDigest == null ? null : (byte[])firstDigest.Clone();
                 bool valid = digest != null && digest.Length == 32 && ToHex(digest) == batch.Key &&
                     batch.All(e => e.Sha256Bytes != null && e.Sha256Bytes.SequenceEqual(digest));
                 using (var keeper = valid && groups.TryGetValue(batch.Key, out group)
-                    ? PinKeeper(group, selected, digest, token) : null)
+                    ? PinKeeper(plan, group, selected, digest, guarded, token) : null)
                 {
                     foreach (var file in batch)
                     {
                         token.ThrowIfCancellationRequested();
-                        if (guarded.Contains(file.Path) || SensitiveSegmentReason(file.Path) != null)
+                        var target = plan.TargetFor(file);
+                        if (guarded.Contains(target.Path) || !plan.MatchesTarget(file, digest))
                         {
                             record(file, "迁移、回滚或安全禁区受保护");
                             continue;
@@ -601,22 +654,32 @@ namespace DiskDesk
                             record(file, "无法锁定并验证任何保留副本，已跳过整组");
                             continue;
                         }
-                        if (progress != null) progress("正在安全删除重复副本  " + file.Path);
+                        if (progress != null) progress("正在安全删除重复副本  " + target.Path);
+                        token.ThrowIfCancellationRequested();
+                        if (!plan.MatchesTarget(file, digest))
+                        {
+                            record(file, "预演后清理目标发生变化，已安全保留");
+                            continue;
+                        }
                         record(file, delete
-                            ? FileIdentity.DeleteVerified(file.Path, file.Identity, digest, token,
-                                () => DirectoryProtection.BeforeDelete(plan.Scan.Protection, file.Path))
-                            : FileIdentity.VerifyUnchanged(file.Path, file.Identity, digest, token));
+                            ? FileIdentity.DeleteVerified(target.Path, target.Identity, digest, token, () =>
+                            {
+                                var reason = DirectoryProtection.BeforeDelete(plan.Scan.Protection, target.Path, token);
+                                if (reason != null) return reason;
+                                return plan.MatchesTarget(file, digest) ? null : "预演后清理目标发生变化，已安全保留";
+                            })
+                            : FileIdentity.VerifyUnchanged(target.Path, target.Identity, digest, token));
                     }
                 }
             }
         }
 
-        private static IDisposable PinKeeper(DuplicateGroup group, HashSet<DuplicateFileEntry> selected,
-            byte[] digest, CancellationToken token)
+        private static IDisposable PinKeeper(DuplicatePlan plan, DuplicateGroup group, HashSet<DuplicateFileEntry> selected,
+            byte[] digest, DirectoryProtection guarded, CancellationToken token)
         {
             foreach (var entry in group.Entries)
             {
-                if (selected.Contains(entry)) continue;
+                if (entry == null || selected.Contains(entry) || guarded.Contains(entry.Path) || !plan.InScope(entry.Path)) continue;
                 var keeper = FileIdentity.PinVerifiedKeeper(entry.Path, entry.Identity, digest, token);
                 if (keeper != null) return keeper;
             }
@@ -666,9 +729,11 @@ namespace DiskDesk
 
         internal static string ProtectedReason(string normalizedPath, DuplicatePathEnvironment env)
         {
+            normalizedPath = DiskScanner.LocalScanPath(normalizedPath);
+            if (normalizedPath == null || env == null) return "无法核实本地路径或受保护目录";
             var sensitive = SensitiveSegmentReason(normalizedPath);
             if (sensitive != null) return sensitive;
-            var drive = Path.GetPathRoot(normalizedPath);
+            var drive = normalizedPath.Substring(0, 3);
             if (!String.IsNullOrEmpty(drive))
             {
                 var fixedDirs = new[]
@@ -721,58 +786,34 @@ namespace DiskDesk
 
         private static bool IsSameOrChild(string candidate, string blockedRoot)
         {
-            try
-            {
-                var left = Path.GetFullPath(candidate).TrimEnd('\\');
-                var right = Path.GetFullPath(blockedRoot).TrimEnd('\\');
-                if (String.Equals(left, right, StringComparison.OrdinalIgnoreCase)) return true;
-                return left.StartsWith(right + "\\", StringComparison.OrdinalIgnoreCase);
-            }
-            catch (ArgumentException) { return false; }
-            catch (NotSupportedException) { return false; }
-            catch (PathTooLongException) { return false; }
+            var root = DiskScanner.LocalScanPath(blockedRoot);
+            return root == null || PortableCopy.Within(root, candidate);
         }
 
         internal static bool ReachablePlainDirectory(string path)
         {
-            var full = Path.GetFullPath(path);
-            var root = Path.GetPathRoot(full);
-            if (!PlainDirectoryExists(root)) return false;
-            var cursor = root;
-            foreach (var segment in full.Substring(root.Length).Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries))
-            {
-                cursor = Path.Combine(cursor, segment);
-                if (!PlainDirectoryExists(cursor)) return false;
-            }
-            return true;
-        }
-
-        private static bool PlainDirectoryExists(string path)
-        {
-            uint attrs = GetFileAttributes(@"\\?\" + path);
-            if (attrs == InvalidAttributes) return false;
-            if ((attrs & LinkOrCloudAttributes) != 0) return false;
-            return (attrs & DirectoryAttribute) != 0;
-        }
-
-        private static bool DirectorySafe(string path, DuplicateScanResult result)
-        {
-            uint attrs = GetFileAttributes(@"\\?\" + path);
-            if (attrs == InvalidAttributes)
-            {
-                result.SkippedErrors++;
-                return false;
-            }
-            if ((attrs & LinkOrCloudAttributes) != 0)
-            {
-                result.SkippedLinksOrCloud++;
-                return false;
-            }
-            return (attrs & DirectoryAttribute) != 0;
+            return DiskScanner.LocalDirectoryChain(path);
         }
 
         private static void VisitDirectory(string folder, DuplicateScanResult result, CancellationToken token, Action<FindData, string> yieldEntry)
         {
+            token.ThrowIfCancellationRequested();
+            var safety = new ScanResult();
+            using (var pin = DiskScanner.PinReachableDirectory(folder, safety))
+            {
+                if (pin == null)
+                {
+                    result.SkippedErrors += safety.ErrorCount;
+                    result.SkippedLinksOrCloud += safety.LinkCount;
+                    return;
+                }
+                VisitPinnedDirectory(folder, result, token, yieldEntry);
+            }
+        }
+
+        private static void VisitPinnedDirectory(string folder, DuplicateScanResult result, CancellationToken token, Action<FindData, string> yieldEntry)
+        {
+            token.ThrowIfCancellationRequested();
             var prefix = folder.EndsWith("\\") ? folder : folder + "\\";
             FindData entry;
             var handle = FindFirstFileEx(@"\\?\" + prefix + "*", 1, out entry, 0, IntPtr.Zero, 2);
@@ -931,7 +972,5 @@ namespace DiskDesk
         private static extern bool FindNextFile(IntPtr handle, out FindData data);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool FindClose(IntPtr handle);
-        [DllImport("kernel32.dll", EntryPoint = "GetFileAttributesW", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern uint GetFileAttributes(string path);
     }
 }

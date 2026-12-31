@@ -26,8 +26,14 @@ namespace DiskDesk
         public List<LayoutSegment> ShrinkOnly;
         public List<LayoutSegment> Target;
 
+        private TransferPlan()
+        {
+            Paging = new PagingStatus();
+        }
+
         public static TransferPlan Create(LayoutView view, string targetDrive, string donorDrive, long amount)
         {
+            if (view == null) return Invalid("尚未读取磁盘布局。");
             LayoutDisk disk, donorDisk;
             LayoutPartition target, donor;
             if (!DiskLayout.FindPartition(view.Disks, targetDrive, out disk, out target))
@@ -46,7 +52,8 @@ namespace DiskDesk
                 return Invalid("此布局预览需要划出卷直接位于接收卷右侧，且两者紧邻。");
             var targetVolume = view.Volume(targetDrive);
             var donorVolume = view.Volume(donorDrive);
-            if (targetVolume == null || donorVolume == null) return Invalid("未读取到所选卷的可用空间。");
+            if (!ValidVolume(targetVolume, target.Bytes) || !ValidVolume(donorVolume, donor.Bytes))
+                return Invalid("所选卷容量与分区布局不一致或可用空间无法确认，请刷新布局。");
             if (!String.Equals(targetVolume.Format, "NTFS", StringComparison.OrdinalIgnoreCase) || !String.Equals(donorVolume.Format, "NTFS", StringComparison.OrdinalIgnoreCase))
                 return Invalid("当前预览适用于两个 NTFS 卷。");
             if (amount <= 0) return Invalid("请输入大于 0 的容量。");
@@ -54,7 +61,7 @@ namespace DiskDesk
                 return Invalid("划出容量需小于 " + DiskLayout.DriveName(donorDrive) + "当前剩余空间 " + Units.Size(donorVolume.Free) + "，以便容纳已有数据。");
             var plan = new TransferPlan
             {
-                Disk = disk, Recipient = target, Donor = donor, Amount = amount, Paging = new PagingStatus(),
+                Disk = disk, Recipient = target, Donor = donor, Amount = amount,
                 OriginalTargetCap = target.Bytes, OriginalDonorCap = donor.Bytes,
                 OriginalTargetFree = targetVolume.Free, OriginalDonorFree = donorVolume.Free,
                 Current = DiskLayout.Segments(disk), ShrinkOnly = new List<LayoutSegment>(), Target = new List<LayoutSegment>()
@@ -81,17 +88,35 @@ namespace DiskDesk
             return plan;
         }
 
+        private static bool ValidVolume(VolumeInfo volume, long partitionBytes)
+        {
+            return volume != null && volume.Total > 0 && volume.Total <= partitionBytes &&
+                volume.Free >= 0 && volume.Free <= volume.Total;
+        }
+
         public void ApplyMeasurements(PartitionMeasurements details)
         {
-            ShrinkLimit = details.Minimum > 0 && details.Minimum <= OriginalDonorCap ? OriginalDonorCap - details.Minimum : null;
-            Paging = details.Paging;
+            ShrinkLimit = null;
+            Paging = new PagingStatus();
+            if (details == null || Error != null) return;
+            if (details.Minimum > 0 && details.Minimum <= OriginalDonorCap &&
+                (!details.Maximum.HasValue || details.Maximum >= OriginalDonorCap))
+                ShrinkLimit = OriginalDonorCap - details.Minimum.Value;
+            var paging = details.Paging;
+            if (paging == null) return;
+            Paging.Active = paging.Active;
+            Paging.Configured = paging.Configured;
+            if (paging.Active == true && paging.Allocated > 0 && paging.Allocated <= OriginalDonorCap)
+                Paging.Allocated = paging.Allocated;
+            if (paging.Configured == true && paging.ConfiguredInitialBytes > 0)
+                Paging.ConfiguredInitialBytes = paging.ConfiguredInitialBytes;
         }
 
         public static int SuggestedGiB(LayoutView view, string donorDrive)
         {
-            var donor = view.Volume(donorDrive);
-            if (donor == null) return 30;
-            return (int)Math.Max(1, Math.Min(30, (donor.Free - 1) / GiB));
+            var donor = view == null ? null : view.Volume(donorDrive);
+            if (!ValidVolume(donor, Int64.MaxValue) || donor.Free <= GiB) return 0;
+            return (int)Math.Min(30, (donor.Free - 1) / GiB);
         }
 
         private static TransferPlan Invalid(string reason) { return new TransferPlan { Error = reason }; }

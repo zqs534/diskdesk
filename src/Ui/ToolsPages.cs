@@ -201,9 +201,11 @@ namespace DiskDesk
             {
                 var conflict = DirectoryProtection.MigrationBlock(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), plan.Destination);
                 if (conflict != null) throw new System.IO.IOException(conflict);
-                await Task.Run(() => PortableCopy.Execute(plan, operation.Token, ((IProgress<string>)progress).Report));
-                InvalidateDriveScanCache(plan.Destination);
-                migratedFolder = plan.Destination;
+                migratedFolder = await RunDriveWrite(() =>
+                {
+                    PortableCopy.Execute(plan, operation.Token, ((IProgress<string>)progress).Report);
+                    return plan.Destination;
+                }, plan.Destination);
                 migrationStatus = "";
                 migrationPlan = null;
             }
@@ -304,7 +306,7 @@ namespace DiskDesk
             var segments = DiskLayout.Segments(disk);
             if (segments.Count == 0)
             {
-                panel.Children.Add(ui.Text("当前没有可显示的分区。", 13, ui.Muted));
+                panel.Children.Add(ui.Text(DiskLayout.ValidExtents(disk) ? "当前没有可显示的分区。" : "分区范围异常，已停用此磁盘的布局预览和修改选项。", 13, ui.Muted));
                 return ui.Card(panel);
             }
             panel.Children.Add(PartitionBar(disk.Bytes, segments));

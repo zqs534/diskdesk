@@ -1,4 +1,3 @@
-using Microsoft.Win32.SafeHandles;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -15,63 +14,59 @@ namespace DiskDesk
         public string UnverifiableReason { get; private set; }
         public bool IsUnverifiable { get { return !String.IsNullOrEmpty(UnverifiableReason); } }
 
-        private readonly HashSet<string> trackedFiles;
-        private readonly Dictionary<string, string> trackedDirSamples;
+        // Store each relative name once, even when thousands of directories share a long absolute prefix.
+        private readonly string[] trackedFiles;
 
         private GitIndexSnapshot(string repoRoot, string gitDirectory, bool hasGit, string unverifiableReason,
-            HashSet<string> trackedFiles, Dictionary<string, string> trackedDirSamples)
+            string[] trackedFiles)
         {
             RepoRoot = repoRoot;
             GitDirectory = gitDirectory;
             HasGit = hasGit;
             UnverifiableReason = unverifiableReason;
-            this.trackedFiles = trackedFiles ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            this.trackedDirSamples = trackedDirSamples ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            this.trackedFiles = trackedFiles ?? new string[0];
         }
 
         public static GitIndexSnapshot None()
         {
-            return new GitIndexSnapshot(null, null, false, null, null, null);
+            return new GitIndexSnapshot(null, null, false, null, null);
         }
 
         public static GitIndexSnapshot EmptyVerified(string repoRoot, string gitDirectory)
         {
-            return new GitIndexSnapshot(repoRoot, gitDirectory, true, null, null, null);
+            return new GitIndexSnapshot(repoRoot, gitDirectory, true, null, null);
         }
 
         public static GitIndexSnapshot Unverifiable(string repoRoot, string reason)
         {
             return new GitIndexSnapshot(repoRoot, null, true,
                 String.IsNullOrWhiteSpace(reason) ? "无法核实 .git/index 状态，为防止误删受版本控制文件已禁止删除。" : reason,
-                null, null);
+                null);
         }
 
         public string CheckArtifactBlock(string artifactPath)
         {
             if (!HasGit) return null;
             if (IsUnverifiable) return UnverifiableReason;
-            if (String.IsNullOrWhiteSpace(artifactPath)) return null;
-
-            var norm = artifactPath.TrimEnd('\\');
-            string sample;
-            if (trackedDirSamples.TryGetValue(norm, out sample))
-                return "包含受版本控制文件（不可删除）：" + sample;
-            if (trackedFiles.Contains(norm))
+            var norm = DiskScanner.LocalScanPath(artifactPath);
+            if (norm == null || !DiskScanner.IsWithin(RepoRoot, norm))
+                return "无法确认构建目录位于本仓库范围内，已禁止删除";
+            var relative = norm.Substring(RepoRoot.TrimEnd('\\').Length + 1);
+            var comparer = StringComparer.OrdinalIgnoreCase;
+            if (Array.BinarySearch(trackedFiles, relative, comparer) >= 0)
                 return "路径本身为 Git 跟踪文件（不可删除）：" + norm;
-
-            var prefix = norm + "\\";
-            foreach (var file in trackedFiles)
-            {
-                if (file.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                    return "包含受版本控制文件（不可删除）：" + file;
-            }
+            var prefix = relative + "\\";
+            int index = Array.BinarySearch(trackedFiles, prefix, comparer);
+            if (index < 0) index = ~index;
+            if (index < trackedFiles.Length && trackedFiles[index].StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                return "包含受版本控制文件（不可删除）：" + trackedFiles[index];
             return null;
         }
 
-        internal static GitIndexSnapshot Verified(string repoRoot, string gitDirectory,
-            HashSet<string> trackedFiles, Dictionary<string, string> trackedDirSamples)
+        internal static GitIndexSnapshot Verified(string repoRoot, string gitDirectory, string[] trackedFiles)
         {
-            return new GitIndexSnapshot(repoRoot, gitDirectory, true, null, trackedFiles, trackedDirSamples);
+            Array.Sort(trackedFiles, StringComparer.OrdinalIgnoreCase);
+            return new GitIndexSnapshot(repoRoot, gitDirectory, true, null, trackedFiles);
         }
     }
 
@@ -81,11 +76,7 @@ namespace DiskDesk
         private const uint DirectoryAttribute = 0x10;
         private const uint HiddenOrSystemOrDevice = 0x4 | 0x40;
         private const uint LinkOrCloudAttributes = 0x400 | 0x1000 | 0x40000 | 0x400000;
-        private const uint ReadAttributes = 0x80;
-        private const uint ReadData = 0x1;
-        private const uint ShareAll = 7;
-        private const uint OpenExisting = 3;
-        private const uint OpenReparsePoint = 0x00200000;
+        private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
         private const int MaxGitPointerBytes = 8192;
         private const int MaxGitIndexBytes = 128 * 1024 * 1024;
 
@@ -101,9 +92,7 @@ namespace DiskDesk
 
         internal static string NormalizeRepoRoot(string path)
         {
-            if (String.IsNullOrWhiteSpace(path)) return null;
-            var full = Path.GetFullPath(path);
-            return full.Length > 3 ? full.TrimEnd('\\') : full;
+            return DiskScanner.LocalScanPath(path);
         }
 
         private static string RepoPrefix(string normalizedRepo)
@@ -130,13 +119,8 @@ namespace DiskDesk
         {
             traversalError = null;
             var repos = new List<string>();
-            if (String.IsNullOrWhiteSpace(startDir)) return repos;
-            string cursor;
-            try
-            {
-                cursor = NormalizeRepoRoot(startDir);
-            }
-            catch (Exception)
+            var cursor = NormalizeRepoRoot(startDir);
+            if (cursor == null)
             {
                 traversalError = "无法规范化目录路径以核实外层 Git 仓库状态，已按安全策略禁止删除";
                 return repos;
@@ -168,7 +152,7 @@ namespace DiskDesk
                 }
 
                 if (cursor.Length <= 3) break;
-                var parent = Path.GetDirectoryName(cursor);
+                var parent = DiskScanner.LocalParent(cursor);
                 if (String.IsNullOrEmpty(parent) || String.Equals(parent, cursor, StringComparison.OrdinalIgnoreCase))
                     break;
                 cursor = NormalizeRepoRoot(parent);
@@ -183,9 +167,19 @@ namespace DiskDesk
             if (String.IsNullOrWhiteSpace(repoRoot)) return false;
 
             var normalizedRepo = NormalizeRepoRoot(repoRoot);
+            if (normalizedRepo == null || !DiskScanner.LocalDirectoryChain(normalizedRepo))
+            {
+                error = "Git 仓库根路径无效或包含链接，已禁止删除";
+                return false;
+            }
             var dotGit = Path.Combine(normalizedRepo, ".git");
             uint attrs = GetFileAttributes(@"\\?\" + dotGit);
-            if (attrs == InvalidAttributes) return false;
+            if (attrs == InvalidAttributes)
+            {
+                int code = Marshal.GetLastWin32Error();
+                if (code != 2) error = "无法核实 .git 的状态（错误 " + code + "），已禁止删除";
+                return false;
+            }
 
             if ((attrs & LinkOrCloudAttributes) != 0)
             {
@@ -208,45 +202,14 @@ namespace DiskDesk
             try
             {
                 var pointerText = ReadPlainFileUtf8(dotGit, MaxGitPointerBytes);
-                if (String.IsNullOrWhiteSpace(pointerText))
+                var resolved = ResolvePointerPath(normalizedRepo, pointerText);
+                if (resolved == null)
                 {
-                    error = "无法安全解析 .git 引用文件（内容为空），已禁止删除";
+                    error = "无法安全解析 .git 引用文件的本地 gitdir 路径，已禁止删除";
                     return false;
                 }
 
-                string firstLine = null;
-                using (var reader = new StringReader(pointerText))
-                {
-                    string line;
-                    while ((line = reader.ReadLine()) != null)
-                    {
-                        var trimmed = line.Trim();
-                        if (trimmed.Length > 0)
-                        {
-                            firstLine = trimmed;
-                            break;
-                        }
-                    }
-                }
-
-                if (firstLine == null || !firstLine.StartsWith("gitdir:", StringComparison.OrdinalIgnoreCase))
-                {
-                    error = "无法安全解析 .git 引用文件（缺少 gitdir 指令），已禁止删除";
-                    return false;
-                }
-
-                var rawTarget = firstLine.Substring("gitdir:".Length).Trim().Replace('/', '\\');
-                if (String.IsNullOrWhiteSpace(rawTarget))
-                {
-                    error = "无法安全解析 .git 引用文件（gitdir 路径为空），已禁止删除";
-                    return false;
-                }
-
-                var resolved = Path.IsPathRooted(rawTarget)
-                    ? Path.GetFullPath(rawTarget)
-                    : Path.GetFullPath(Path.Combine(normalizedRepo, rawTarget));
-                resolved = resolved.TrimEnd('\\');
-
+                PortableCopy.LocalPath(resolved.Substring(0, 3));
                 if (!IsPlainDirectoryHierarchy(resolved))
                 {
                     error = "无法安全访问 .git 引用指向的 gitdir 目录，已禁止删除";
@@ -273,10 +236,17 @@ namespace DiskDesk
             }
         }
 
+        internal static bool IndexUncontended(string path)
+        {
+            if (String.IsNullOrEmpty(path) || DiskScanner.LocalScanPath(path) != path) return false;
+            uint attrs = GetFileAttributes(@"\\?\" + path + ".lock");
+            return attrs == InvalidAttributes && Marshal.GetLastWin32Error() == 2;
+        }
+
         public static GitIndexSnapshot ReadForRepo(string repoRoot)
         {
-            if (String.IsNullOrWhiteSpace(repoRoot)) return GitIndexSnapshot.None();
             var normalizedRepo = NormalizeRepoRoot(repoRoot);
+            if (normalizedRepo == null) return GitIndexSnapshot.Unverifiable(repoRoot, "仓库根路径无效，已禁止删除");
 
             string gitDir;
             string resolveError;
@@ -306,8 +276,12 @@ namespace DiskDesk
 
             try
             {
+                if (!IndexUncontended(indexPath))
+                    return GitIndexSnapshot.Unverifiable(normalizedRepo, "Git 索引锁存在或无法核实，已禁止删除");
                 var data = ReadPlainFileBytes(indexPath, MaxGitIndexBytes);
-                return ParseIndexBytes(normalizedRepo, gitDir, data);
+                var snapshot = ParseIndexBytes(normalizedRepo, gitDir, data);
+                return IndexUncontended(indexPath) ? snapshot :
+                    GitIndexSnapshot.Unverifiable(normalizedRepo, "读取过程中出现 Git 索引锁，已禁止删除");
             }
             catch (IOException error)
             {
@@ -356,9 +330,9 @@ namespace DiskDesk
                 return GitIndexSnapshot.Unverifiable(repoRoot, ".git/index 条目数量异常或文件已截断，已禁止删除");
 
             var normalizedRepo = NormalizeRepoRoot(repoRoot);
+            if (normalizedRepo == null) return GitIndexSnapshot.Unverifiable(repoRoot, "仓库根路径无效，已禁止删除");
             var repoPrefix = RepoPrefix(normalizedRepo);
-            var trackedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var trackedDirs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var trackedFiles = new string[(int)entryCount];
 
             int offset = 12;
             for (uint i = 0; i < entryCount; i++)
@@ -401,35 +375,28 @@ namespace DiskDesk
                     actualNameLen = scan - nameStart;
                 }
 
-                if (actualNameLen > 0)
+                if (actualNameLen == 0 || actualNameLen > 4 * 32760 ||
+                    (nameLen == 0x0FFF && actualNameLen < 0x0FFF))
+                    return GitIndexSnapshot.Unverifiable(normalizedRepo, ".git/index 条目路径长度异常，已禁止删除");
+                string relGit;
+                try { relGit = StrictUtf8.GetString(data, nameStart, actualNameLen); }
+                catch (DecoderFallbackException)
                 {
-                    var relGit = Encoding.UTF8.GetString(data, nameStart, actualNameLen);
-                    var relWin = relGit.Replace('/', '\\').TrimStart('\\');
-                    if (relWin.Length > 0)
-                    {
-                        var full = Path.Combine(normalizedRepo, relWin);
-                        trackedFiles.Add(full);
-
-                        var dir = Path.GetDirectoryName(full);
-                        while (!String.IsNullOrEmpty(dir) &&
-                            dir.Length >= repoPrefix.Length &&
-                            dir.StartsWith(repoPrefix, StringComparison.OrdinalIgnoreCase))
-                        {
-                            var normDir = NormalizeRepoRoot(dir);
-                            if (!trackedDirs.ContainsKey(normDir))
-                                trackedDirs[normDir] = relWin;
-                            var next = Path.GetDirectoryName(normDir);
-                            if (String.IsNullOrEmpty(next) || String.Equals(next, normDir, StringComparison.OrdinalIgnoreCase))
-                                break;
-                            dir = next;
-                        }
-                    }
+                    return GitIndexSnapshot.Unverifiable(normalizedRepo, "无法无损解码 Git 跟踪路径，已禁止删除");
                 }
+                var relWin = relGit.Replace('/', '\\');
+                var full = repoPrefix + relWin;
+                if (relGit.IndexOf('\\') >= 0 || DiskScanner.LocalScanPath(full) != full ||
+                    (full + "\\").IndexOf(@"\.git\", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return GitIndexSnapshot.Unverifiable(normalizedRepo, ".git/index 含不明确的跟踪路径，已禁止删除");
+                trackedFiles[i] = relWin;
 
                 int entryBytesNoNul = (nameStart + actualNameLen) - entryStart;
                 int paddedLen = (entryBytesNoNul + 8) & ~7;
                 if (entryStart + paddedLen > entriesEnd)
                     return GitIndexSnapshot.Unverifiable(normalizedRepo, ".git/index 条目对齐边界超出范围，已禁止删除");
+                for (int pad = nameStart + actualNameLen; pad < entryStart + paddedLen; pad++)
+                    if (data[pad] != 0) return GitIndexSnapshot.Unverifiable(normalizedRepo, ".git/index 条目填充损坏，已禁止删除");
                 offset = entryStart + paddedLen;
             }
 
@@ -465,66 +432,69 @@ namespace DiskDesk
                 offset = (int)nextOffset;
             }
 
-            return GitIndexSnapshot.Verified(normalizedRepo, gitDir, trackedFiles, trackedDirs);
+            return GitIndexSnapshot.Verified(normalizedRepo, gitDir, trackedFiles);
         }
 
         private static string ReadPlainFileUtf8(string path, int maxBytes)
         {
             var bytes = ReadPlainFileBytes(path, maxBytes);
-            return Encoding.UTF8.GetString(bytes);
+            return StrictUtf8.GetString(bytes);
         }
 
         private static byte[] ReadPlainFileBytes(string path, int maxBytes)
         {
-            using (var handle = CreateFile(@"\\?\" + path, ReadAttributes | ReadData, ShareAll,
-                IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            using (var pin = DiskScanner.PinReachableDirectory(DiskScanner.LocalParent(path), new ScanResult()))
             {
-                if (handle.IsInvalid)
-                    throw new IOException("无法打开文件（错误 " + Marshal.GetLastWin32Error() + "）");
-
-                ByHandle info;
-                if (!GetFileInformationByHandle(handle, out info))
-                    throw new IOException("无法核实文件属性");
-                if ((info.Attributes & (DirectoryAttribute | LinkOrCloudAttributes | HiddenOrSystemOrDevice)) != 0)
-                    throw new IOException("文件包含重解析点或非普通文件属性");
-
-                long size = ((long)info.SizeHigh << 32) | info.SizeLow;
-                if (size > maxBytes)
-                    throw new IOException("文件体积超过安全解析上限");
-
-                using (var stream = new FileStream(handle, FileAccess.Read, 8192, false))
+                if (pin == null) throw new IOException("Git 文件的父目录不可核实。");
+                using (var stream = FileIdentity.OpenLocalDataRead(path))
                 {
+                    var size = stream.Length;
+                    if (size < 0 || size > maxBytes) throw new IOException("文件体积超过安全解析上限");
                     var buffer = new byte[(int)size];
                     int readTotal = 0;
                     while (readTotal < buffer.Length)
                     {
                         int n = stream.Read(buffer, readTotal, buffer.Length - readTotal);
-                        if (n <= 0) break;
+                        if (n <= 0) throw new IOException("读取文件内容不完整");
                         readTotal += n;
                     }
-                    if (readTotal != buffer.Length)
-                        throw new IOException("读取文件内容不完整");
                     return buffer;
                 }
             }
         }
 
+        internal static string ResolvePointerPath(string repoRoot, string text)
+        {
+            const string directive = "gitdir: ";
+            var parent = NormalizeRepoRoot(repoRoot);
+            if (parent == null || String.IsNullOrEmpty(text) || !text.StartsWith(directive, StringComparison.Ordinal))
+                return null;
+            string target = text.Substring(directive.Length).TrimEnd('\r', '\n').Replace('/', '\\');
+            if (target.Length == 0 || target != target.Trim() || target[0] == '\\') return null;
+            if (target.Length >= 2 && target[1] == ':')
+            {
+                var absolute = DiskScanner.LocalScanPath(target);
+                return absolute != null && absolute.Length > 3 ? absolute : null;
+            }
+
+            // Resolve worktree-relative "../" prefixes without drive-relative or current-directory expansion.
+            while (target.StartsWith(".\\", StringComparison.Ordinal) || target.StartsWith("..\\", StringComparison.Ordinal))
+            {
+                if (target[1] == '.')
+                {
+                    parent = DiskScanner.LocalParent(parent);
+                    if (parent == null) return null;
+                    target = target.Substring(3);
+                }
+                else target = target.Substring(2);
+            }
+            if (target.Length == 0) return null;
+            return DiskScanner.LocalScanPath(RepoPrefix(parent) + target);
+        }
+
         private static bool IsPlainDirectoryHierarchy(string dirPath)
         {
-            if (String.IsNullOrWhiteSpace(dirPath)) return false;
-            var cursor = NormalizeRepoRoot(dirPath);
-            while (!String.IsNullOrEmpty(cursor))
-            {
-                uint attrs = GetFileAttributes(@"\\?\" + cursor);
-                if (attrs == InvalidAttributes || (attrs & LinkOrCloudAttributes) != 0 || (attrs & DirectoryAttribute) == 0)
-                    return false;
-                if (cursor.Length <= 3) break;
-                var parent = Path.GetDirectoryName(cursor);
-                if (String.IsNullOrEmpty(parent) || String.Equals(parent, cursor, StringComparison.OrdinalIgnoreCase))
-                    break;
-                cursor = NormalizeRepoRoot(parent);
-            }
-            return true;
+            return DiskScanner.LocalDirectoryChain(dirPath);
         }
 
         private static uint ReadUInt32BigEndian(byte[] data, int offset)
@@ -540,21 +510,7 @@ namespace DiskDesk
             return (ushort)(((uint)data[offset] << 8) | (uint)data[offset + 1]);
         }
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct ByHandle
-        {
-            public uint Attributes;
-            public uint CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
-            public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
-        }
-
         [DllImport("kernel32.dll", EntryPoint = "GetFileAttributesW", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern uint GetFileAttributes(string path);
-
-        [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GetFileInformationByHandle(SafeFileHandle file, out ByHandle data);
     }
 }

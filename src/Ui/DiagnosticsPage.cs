@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -18,6 +19,8 @@ namespace DiskDesk
         private string diagnosticsStatus = "";
         private string diagnosticsNotice = "";
         private TextBlock diagnosticsStatusLabel;
+
+        private bool IsDiagnosticsTab { get { return tab == "空间大户" || tab == "包管理器缓存"; } }
 
         private void DiagnosticsTab(StackPanel panel)
         {
@@ -71,6 +74,12 @@ namespace DiskDesk
                 return;
             }
 
+            if (tab == "包管理器缓存")
+            {
+                PackageCacheTab(panel);
+                return;
+            }
+
             if (diagnosticsReport.Items.Count == 0)
             {
                 panel.Children.Add(ui.Text("在 " + ScanDriveName + "未检测到常见的系统大文件、WSL2/Docker 虚拟磁盘、开发缓存或聊天数据目录。", 14, ui.Muted));
@@ -78,12 +87,24 @@ namespace DiskDesk
             else
             {
                 ui.LabelIn(panel, "已识别 " + diagnosticsReport.Items.Count.ToString("N0") + " 项 · 合计约 "
-                    + Units.Size(diagnosticsReport.TotalBytes) + " · 检测于 " + diagnosticsReport.CompletedAt.ToString("yyyy-MM-dd HH:mm:ss"),
+                    + Units.TotalSize(diagnosticsReport.TotalBytes) + " · 检测于 " + diagnosticsReport.CompletedAt.ToString("yyyy-MM-dd HH:mm:ss"),
                     13, ui.Ink, new Thickness(0, 2, 0, 2), true);
             }
             ui.LabelIn(panel, "按文件逻辑大小统计，合计时排除重复的子路径。已跳过 " + diagnosticsReport.SkippedLinks.ToString("N0")
                 + " 处符号链接或云盘占位符、" + diagnosticsReport.SkippedErrors.ToString("N0") + " 处无法读取的位置。",
                 12, ui.Muted, new Thickness(0, 0, 0, 12));
+
+            var disks = diagnosticsReport.Items.Where(i => i.Category == SpaceHogCategory.VirtualDisk).ToList();
+            if (disks.Count != 0)
+            {
+                var diskSummary = new StackPanel();
+                diskSummary.Children.Add(ui.Text("WSL2 / Docker  ·  " + disks.Count + " 个虚拟磁盘", 15, ui.Ink, true));
+                decimal allocation = disks.Sum(d => (decimal)d.AllocatedBytes.GetValueOrDefault());
+                string total = disks.Any(d => !d.AllocatedBytes.HasValue) ? "未知" : Units.TotalSize(allocation);
+                ui.LabelIn(diskSummary, "宿主机已分配 " + total + "。只统计常见位置中可核实的单流文件，"
+                    + "不代表可释放容量。程序不会挂载、关停或压缩。", 13, ui.Muted, new Thickness(0, 5, 0, 0));
+                panel.Children.Add(ui.Card(diskSummary, ui.Pale, notice: true));
+            }
 
             const int maxDiskCards = 12;
             int diskCount = 0;
@@ -196,6 +217,15 @@ namespace DiskDesk
 
             var pathText = "路径  " + item.Path + (item.IsDirectory ? "  ·  " + item.FileCount.ToString("N0") + " 个文件" : "");
             ui.LabelIn(body, pathText, 12, ui.Muted, new Thickness(0, 6, 0, 0));
+            if (item.Category == SpaceHogCategory.VirtualDisk)
+            {
+                var allocation = ui.Text(item.AllocationLabel, 14, ui.BlueInk, true);
+                allocation.Margin = new Thickness(0, 6, 0, 0);
+                if (item.AllocatedBytes.HasValue) allocation.ToolTip = item.AllocatedBytes.Value.ToString("N0") + " 字节";
+                body.Children.Add(allocation);
+                if (String.IsNullOrEmpty(item.SuggestedCommand))
+                    body.Children.Add(ui.Text("路径含特殊字符，已停用命令复制。", 12, ui.Muted));
+            }
             if (item.SkippedLinks + item.SkippedErrors > 0)
             {
                 ui.LabelIn(body, "统计时已跳过 " + item.SkippedLinks.ToString("N0") + " 处链接或云占位、"
@@ -204,7 +234,7 @@ namespace DiskDesk
 
             ui.LabelIn(body, "安全处理建议：" + item.Advice, 13, ui.Ink, new Thickness(0, 8, 0, 0));
 
-            if (!String.IsNullOrWhiteSpace(item.SuggestedCommand))
+            if (item.Cache == null && !String.IsNullOrWhiteSpace(item.SuggestedCommand))
             {
                 var cmdBox = new Border
                 {
@@ -229,8 +259,19 @@ namespace DiskDesk
             var actions = ui.Actions();
             var target = item;
             actions.Children.Add(ui.Button("打开所在文件夹", () => OpenDiagnosticLocation(target)));
-            if (!String.IsNullOrWhiteSpace(item.SuggestedCommand))
-                actions.Children.Add(ui.Button("复制建议命令", () => CopyDiagnosticCommand(target.SuggestedCommand)));
+            if (item.Cache == null && !String.IsNullOrWhiteSpace(item.SuggestedCommand))
+                actions.Children.Add(ui.Button(item.Category == SpaceHogCategory.VirtualDisk ? "复制压缩命令" : "复制建议命令", () =>
+                {
+                    if (target.Category == SpaceHogCategory.VirtualDisk && !target.DiskStillMatches())
+                    {
+                        diagnosticsNotice = "虚拟磁盘已变化或无法复核，请重新诊断。未复制命令。";
+                        Render();
+                        return;
+                    }
+                    CopyDiagnosticCommand(target.SuggestedCommand);
+                }));
+            if (item.Cache != null)
+                actions.Children.Add(ui.Button("前往缓存核对", () => Show(AnalysisPage, "包管理器缓存")));
             if (!String.IsNullOrWhiteSpace(item.EnvToolId))
                 actions.Children.Add(ui.Button("前往环境变量迁移", () => JumpToDevCacheMigration(target.EnvToolId), available: NativeIdle));
             body.Children.Add(actions);
@@ -240,7 +281,7 @@ namespace DiskDesk
 
         private void StartDiagnosticsIfNeeded()
         {
-            if (page == AnalysisPage && tab == "空间大户" && diagnosticsReport == null)
+            if (page == AnalysisPage && IsDiagnosticsTab && diagnosticsReport == null)
                 StartDiagnostics();
         }
 
@@ -251,6 +292,8 @@ namespace DiskDesk
             var operation = new CancellationTokenSource();
             diagnosticsOperation = operation;
             diagnosticsNotice = "";
+            if (diagnosticsReport != null)
+                foreach (var item in diagnosticsReport.Items) { item.ReviewSelected = false; item.Review = null; }
             diagnosticsStatus = "正在只读检测常见空间大户…";
             Render();
             var progress = new Progress<string>(item =>
@@ -282,7 +325,7 @@ namespace DiskDesk
                 bool current = diagnosticsOperation == operation;
                 if (current) diagnosticsOperation = null;
                 operation.Dispose();
-                if (current && !closed && page == AnalysisPage && tab == "空间大户") Render();
+                if (current && !closed && page == AnalysisPage && IsDiagnosticsTab) Render();
             }
         }
 
@@ -291,6 +334,9 @@ namespace DiskDesk
             if (item == null || String.IsNullOrWhiteSpace(item.Path)) return;
             try
             {
+                if (item.Category == SpaceHogCategory.VirtualDisk && !item.DiskStillMatches())
+                    throw new IOException("虚拟磁盘已变化或无法复核，请重新诊断。");
+                if (item.Cache != null && !FileIdentity.IsPlainDirectory(item.Path)) throw new IOException("缓存目录无法核实。");
                 if (item.IsDirectory)
                 {
                     OpenFolderPath(item.Path);
@@ -322,7 +368,7 @@ namespace DiskDesk
             {
                 diagnosticsNotice = "剪贴板正被其他程序占用，请稍后重试复制：" + command;
             }
-            if (!closed && page == AnalysisPage && tab == "空间大户") Render();
+            if (!closed && page == AnalysisPage && IsDiagnosticsTab) Render();
         }
     }
 }

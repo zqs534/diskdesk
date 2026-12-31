@@ -47,6 +47,18 @@ internal static class CleanupChecks
         Require(FileIdentity.VerifyArtifactUnchanged(adsFile, observed).Contains("数据流") &&
             FileIdentity.DeleteArtifactVerified(adsFile, observed, out removedBytes, () => null).Contains("数据流") &&
             removedBytes == 0 && File.Exists(adsFile), "Dry-run and handle deletion must independently reject ADS.");
+        using (var denied = FileIdentity.OpenVerifiedReadStream(adsFile, observed))
+            Require(denied == null, "Duplicate content must not be opened when a named stream exists.");
+        using (var exclusive = new FileStream(adsFile, FileMode.Open, FileAccess.Read, FileShare.None))
+            Require(exclusive.Length == observed.Bytes, "Rejected duplicate stream leaked a handle.");
+        var noDigest = OldFile(root, "unverified-digest.bin");
+        FileIdentity ordinary;
+        Require(FileIdentity.Read(noDigest, out ordinary) &&
+            FileIdentity.VerifyUnchanged(noDigest, ordinary, null, CancellationToken.None) != null &&
+            FileIdentity.DeleteVerified(noDigest, ordinary, null, CancellationToken.None, () => null) != null &&
+            FileIdentity.DeleteVerified(noDigest, ordinary, new byte[31], CancellationToken.None, () => null) != null &&
+            File.Exists(noDigest), "Duplicate actions need a complete digest.");
+        Console.WriteLine("PASS: HARDEN duplicate stream handle check, release and mandatory digest.");
         Console.WriteLine("PASS: 01 artifact named stream protection.");
         Console.WriteLine("PASS: duplicate scan excludes files with independent named streams.");
         var guardedEngine = new CleanupEngine(new DiskScanner(), Path.GetPathRoot(root),
@@ -2309,6 +2321,61 @@ internal static class CleanupChecks
             own.ContainsExternal(Path.Combine(n1Valid, "f_000001")) &&
             own.ContainsExternal(Path.Combine(n1Valid, "f_000002")),
             "NEW-01: Valid EntryStore chain must resolve ownership.");
+        Require(!own.ContainsExternal(Path.Combine(n1Valid + "-other", "f_000001")) &&
+            !own.ContainsExternal(Path.Combine(n1Valid, "nested", "f_000001")) &&
+            !own.ContainsExternal("f_000001") && !own.ContainsExternal(null) &&
+            ChromiumCache.Format(null) == CacheFormat.None && ChromiumCache.Format("bad\0path") == CacheFormat.None &&
+            !ChromiumCache.Verify(CacheFormat.BlockIndex, Path.Combine(n1Valid, "other"), 432, File.ReadAllBytes(Path.Combine(n1Valid, "index"))),
+            "A valid Chromium header or external basename must not prove ownership in an unrelated directory.");
+        Console.WriteLine("PASS: HARDEN Chromium external ownership requires an exact parent and valid file name.");
+        var bounds = Directory.CreateDirectory(Path.Combine(root, "cache-counts")).FullName;
+        foreach (var bad in new[] { "low", "high", "missing", "reserved", "overlap", "short", "capacity", "negative" })
+        {
+            WriteChromiumBlockCache(bounds, 1, 2);
+            string index = Path.Combine(bounds, "index");
+            string data = Path.Combine(bounds, "data_1");
+            var idx = File.ReadAllBytes(index);
+            var block = File.ReadAllBytes(data);
+            switch (bad)
+            {
+                case "low": idx[8] = 1; break;
+                case "high": idx[8] = 3; break;
+                case "missing": Array.Clear(block, 8192 + 4, 4); break;
+                case "reserved": idx[371] = 0xA4; break;
+                case "overlap": idx[371] = 0xA1; break;
+                case "short": block[8192 + 7] = 0xA3; Array.Resize(ref block, 8192 + 2 * 256); break;
+                case "capacity": Array.Copy(BitConverter.GetBytes(Int32.MaxValue), 0, block, 20, 4); break;
+                case "negative": Array.Copy(BitConverter.GetBytes(-1), 0, block, 16, 4); break;
+            }
+            File.WriteAllBytes(index, idx);
+            File.WriteAllBytes(data, block);
+            Require(!ChromiumCache.HasVerifiedBlockIndex(bounds), "Invalid EntryStore accepted: " + bad);
+        }
+        WriteChromiumBlockCache(bounds, 1);
+        var goodIndex = Path.Combine(bounds, "index");
+        var wide = File.ReadAllBytes(goodIndex);
+        wide[371] = 0xA3;
+        File.WriteAllBytes(goodIndex, wide);
+        Require(ChromiumCache.HasVerifiedBlockIndex(bounds), "Valid four-block EntryStore was rejected.");
+        Console.WriteLine("PASS: HARDEN Chromium chain counts, capacity, reserved bits and multi-block coverage.");
+        var later = WriteCacheBlock(n1Valid, 2);
+        Require(!own.VerifyUnchanged(), "A newly created optional data block invalidates ownership.");
+        File.Delete(later);
+        Directory.CreateDirectory(later);
+        Require(!ChromiumCache.HasVerifiedBlockIndex(n1Valid), "A directory cannot count as an absent data block.");
+        Directory.Delete(later);
+        string cacheAlias = Path.Combine(n1Base, "Alias");
+        MigrationJunction.Create(cacheAlias, n1Valid);
+        try
+        {
+            Require(!ChromiumCache.HasVerifiedBlockIndex(cacheAlias) && own.VerifyUnchanged(),
+                "A linked cache directory is unsafe, original must stay valid.");
+        }
+        finally { Directory.Delete(cacheAlias); }
+        Require(!ChromiumCache.HasVerifiedBlockIndex("bad\0dir") &&
+            !ChromiumCache.BlockCacheOwnership.ConfirmPathAbsent(Path.Combine(n1Base, "missing", "data_3")),
+            "Invalid path or absent parent must not prove block absence.");
+        Console.WriteLine("PASS: HARDEN cache directory chain, optional block creation and exact absence check.");
         Require(!ChromiumCache.TryReadBlockOwnership(n1Trunc, out own) &&
             !ChromiumCache.TryReadBlockOwnership(n1Type, out own) &&
             !ChromiumCache.TryReadBlockOwnership(n1Oob, out own) &&
@@ -2376,6 +2443,26 @@ internal static class CleanupChecks
             "NEW-02: Recreated data_1 after in-batch deletion must fail ownership check, keep data_2/index, and still clean independent dir.");
 
         // NEW-03: Excluded associated file during Prepare must preserve dir index in both DryRun and Execute.
+        foreach (bool existing in new[] { false, true })
+        {
+            var local = Path.Combine(root, "rankings-" + existing);
+            var dir = Directory.CreateDirectory(Path.Combine(local, @"Google\Chrome\User Data\Default\Cache\Cache_Data")).FullName;
+            WriteChromiumBlockCache(dir);
+            if (existing) WriteCacheBlock(dir, 0);
+            var engine = new CleanupEngine(scanner, drive, new CleanupSource[0], false, local, name => false);
+            var plan = engine.Prepare(new[] { ChromiumCache.Category }, CancellationToken.None);
+            Require(plan.Files.Count == (existing ? 3 : 2), "Ranking block selection mismatch.");
+            if (!existing) WriteCacheBlock(dir, 0);
+            var result = engine.Execute(plan, CancellationToken.None, (done, total) =>
+            {
+                if (existing && done == 1) WriteCacheBlock(dir, 0);
+            }, plan.Files);
+            Require(result.Deleted == (existing ? 1 : 0) && result.Skipped == 2 &&
+                File.Exists(Path.Combine(dir, "index")) && File.Exists(Path.Combine(dir, "data_1")) &&
+                File.Exists(Path.Combine(dir, "data_0")), "New or recreated data_0 did not stop cache deletion.");
+        }
+        Console.WriteLine("PASS: HARDEN Chromium new or recreated ranking blocks preserve index and entry data.");
+
         var n3Base = Directory.CreateDirectory(Path.Combine(root, "New03Excluded")).FullName;
         var n3RoDir = Directory.CreateDirectory(Path.Combine(n3Base, @"Google\Chrome\User Data\Default\Cache\Cache_Data")).FullName;
         var n3BadHdrDir = Directory.CreateDirectory(Path.Combine(n3Base, @"Google\Chrome\User Data\Profile 1\Cache\Cache_Data")).FullName;
@@ -2847,8 +2934,9 @@ internal static class CleanupChecks
         singleScan.Protection = () =>
         {
             singleProtCalls++;
-            // Allow Execute initial + item checks + first file's BeforeDelete, then cancel before second file.
-            if (singleProtCalls >= 4) singleCts.Cancel();
+            // Wait until the first deletion is observable, then cancel before the second one.
+            if (Directory.GetFiles(b18SingleNm, "*.js", SearchOption.AllDirectories).Length == 2)
+                singleCts.Cancel();
             return new DirectoryProtection();
         };
         var singlePlan = BuildArtifactCleaner.Prepare(singleScan, singleScan.Items, false);
@@ -2857,11 +2945,45 @@ internal static class CleanupChecks
         var singleOut = BuildArtifactCleaner.Execute(singlePlan, singleCts.Token, null, singleAudit);
         string auditWarn;
         var singleEntry = singleAudit.TryRead(out auditWarn).Single();
-        Require(singleOut.Cancelled && singleOut.DeletedFiles == 1 &&
+        Require(singleProtCalls >= 5 && singleOut.Cancelled && singleOut.DeletedFiles == 1 &&
             singleOut.NotProcessedFiles == 2 && singleOut.NotProcessedDirectories == 2 &&
             singleEntry.NotProcessedCount == 2 && singleEntry.NotProcessedDirectoryCount == 2,
             "BUG-18A: Single-dir mid-cancel must audit 2 unprocessed files and 2 unprocessed dirs (got files=" +
             singleOut.NotProcessedFiles + ", dirs=" + singleOut.NotProcessedDirectories + ", deleted=" + singleOut.DeletedFiles + ").");
+
+        using (var stop = new CancellationTokenSource())
+        {
+            int calls = 0;
+            singleScan = BuildArtifactCleaner.Scan(b18SingleRoot, CancellationToken.None, null, env);
+            var first = BuildArtifactCleaner.Prepare(singleScan, singleScan.Items, false);
+            singleScan.Protection = () =>
+            {
+                if (++calls == 4) stop.Cancel();
+                return new DirectoryProtection();
+            };
+            var none = BuildArtifactCleaner.Execute(first, stop.Token);
+            Require(calls == 4 && none.Cancelled && none.DeletedFiles == 0 && none.NotProcessedFiles == 2 &&
+                Directory.GetFiles(b18SingleNm, "*.js", SearchOption.AllDirectories).Length == 2,
+                "Cancellation during first final artifact check must prevent the first deletion.");
+        }
+        using (var stop = new CancellationTokenSource())
+        {
+            int calls = 0;
+            string temp = Directory.CreateDirectory(Path.Combine(root, "cancel-last-check")).FullName;
+            string pending = OldFile(temp, "pending.tmp");
+            var engine = new CleanupEngine(new DiskScanner(), Path.GetPathRoot(root),
+                new[] { new CleanupSource("temp", "Mock", temp) }, false, protection: () =>
+                {
+                    if (++calls == 3) stop.Cancel();
+                    return new DirectoryProtection();
+                });
+            var pendingPlan = engine.Prepare(new[] { "temp" }, CancellationToken.None);
+            calls = 0;
+            var none = engine.Execute(pendingPlan, stop.Token, null, pendingPlan.Files);
+            Require(calls == 3 && none.Cancelled && none.Deleted == 0 && none.NotProcessed == 1 &&
+                File.Exists(pending), "Cancellation in the last protection callback deleted a file.");
+        }
+        Console.WriteLine("PASS: HARDEN cancellation inside final protection checks stops the pending deletion.");
 
         // Case B: Multi-dir cancelled before second item
         var b18MultiRoot = Directory.CreateDirectory(Path.Combine(root, "bug18-multi")).FullName;
@@ -3052,7 +3174,7 @@ internal static class CleanupChecks
         Console.WriteLine("PASS: BUG-04 unverified Cargo.toml (System/Offline) and marker enumeration failure preserve release outputs.");
     }
 
-    private static void WriteGitIndexV2(string indexPath, params string[] trackedRelPaths)
+    internal static void WriteGitIndexV2(string indexPath, params string[] trackedRelPaths)
     {
         WriteGitIndexV2WithExtension(indexPath, trackedRelPaths, null, null);
     }

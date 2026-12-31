@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Text;
@@ -47,11 +48,11 @@ namespace DiskDesk
 
         public static StoreMovePlan Create(StoreApp app, StoreVolume target)
         {
-            if (app == null || target == null || String.IsNullOrWhiteSpace(app.FullName) ||
+            if (app == null || target == null || String.IsNullOrWhiteSpace(app.Name) || String.IsNullOrWhiteSpace(app.FullName) ||
                 String.IsNullOrWhiteSpace(app.Location) || String.IsNullOrWhiteSpace(target.Id) || String.IsNullOrWhiteSpace(target.Store))
                 throw new InvalidOperationException("请选择应用和 Windows 已注册的目标卷。");
             StoreMigration.Validate(app.FullName, app.Location, target.Id, target.Store);
-            if (String.Equals(Path.GetPathRoot(app.Location), Path.GetPathRoot(target.Store), StringComparison.OrdinalIgnoreCase))
+            if (Char.ToUpperInvariant(app.Location[0]) == Char.ToUpperInvariant(target.Store[0]))
                 throw new InvalidOperationException("请选择不同于当前安装位置的目标卷。");
             return new StoreMovePlan(app, target);
         }
@@ -68,19 +69,17 @@ namespace DiskDesk
 
         internal static void Validate(string package, string source, string volume, string store)
         {
-            if (!PackageName.IsMatch(package) || !VolumeId.IsMatch(volume) || !LocalDirectoryPath(source) || !LocalDirectoryPath(store))
+            if (String.IsNullOrEmpty(package) || String.IsNullOrEmpty(volume) || !PackageName.IsMatch(package) ||
+                !VolumeId.IsMatch(volume) || !LocalDirectoryPath(source) || !LocalDirectoryPath(store))
                 throw new InvalidOperationException("应用标识、目标卷标识或安装路径不符合 Windows 应用管理要求。");
         }
 
         private static bool LocalDirectoryPath(string path)
         {
-            if (path.Length < 4 || path.Length > 1024 || DiskLayout.DriveRoot(path.Substring(0, 3)) == null ||
-                path[2] != '\\' || path.Substring(3).IndexOfAny(new[] { ':', '<', '>', '"', '|', '?', '*', '/' }) >= 0) return false;
-            foreach (char character in path) if (Char.IsControl(character)) return false;
-            try { return Path.GetFullPath(path).TrimEnd('\\').Equals(path.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase); }
-            catch (ArgumentException) { return false; }
-            catch (NotSupportedException) { return false; }
-            catch (PathTooLongException) { return false; }
+            if (String.IsNullOrEmpty(path) || path.Length > 1024 || path.IndexOf('/') >= 0 || path.Any(Char.IsControl))
+                return false;
+            var normalized = DiskScanner.LocalScanPath(path);
+            return normalized != null && normalized.Length > 3 && (path == normalized || path == normalized + "\\");
         }
 
         private const string Setup = @"
@@ -105,12 +104,28 @@ $result = @{
 }
 $result | ConvertTo-Json -Depth 4 -Compress
 ", 30000);
+            return ParseInventory(json);
+        }
+
+        internal static StoreInventory ParseInventory(string json)
+        {
+            if (String.IsNullOrWhiteSpace(json)) throw new InvalidDataException("Windows 未返回应用清单。");
             using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(json)))
-                return (StoreInventory)new DataContractJsonSerializer(typeof(StoreInventory)).ReadObject(stream);
+            {
+                var result = (StoreInventory)new DataContractJsonSerializer(typeof(StoreInventory)).ReadObject(stream);
+                if (result == null || result.Apps == null || result.Volumes == null ||
+                    result.Apps.Any(app => app == null || String.IsNullOrWhiteSpace(app.Name) ||
+                        String.IsNullOrWhiteSpace(app.FullName) || String.IsNullOrWhiteSpace(app.Location)) ||
+                    result.Volumes.Any(volume => volume == null || String.IsNullOrWhiteSpace(volume.Id) ||
+                        String.IsNullOrWhiteSpace(volume.Store)))
+                    throw new InvalidDataException("Windows 返回的商店应用或卷清单不完整，请重新读取。");
+                return result;
+            }
         }
 
         public static string Move(StoreMovePlan plan)
         {
+            if (plan == null) throw new ArgumentNullException("plan");
             Validate(plan.FullName, plan.OriginalLocation, plan.TargetId, plan.TargetStore);
             return WindowsPowerShell.Run(Setup + @"
 $full = $env:DISKDESK_PACKAGE

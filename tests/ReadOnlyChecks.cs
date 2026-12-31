@@ -6,7 +6,7 @@ using System.Security.Principal;
 using System.Threading;
 using DiskDesk;
 
-internal static class ReadOnlyChecks
+internal static partial class ReadOnlyChecks
 {
     private static void Require(bool condition, string message)
     {
@@ -15,7 +15,12 @@ internal static class ReadOnlyChecks
 
     public static int Main(string[] args)
     {
-        try { Run(args[0]); return 0; }
+        try
+        {
+            Run(args[0]);
+            if (args.Length == 2 && args[1] == "--large-tree") LargeTreeChecks(Path.GetDirectoryName(args[0]));
+            return 0;
+        }
         catch (Exception error)
         {
             Console.Error.WriteLine(error.GetType().Name + ": " + error.Message);
@@ -84,9 +89,15 @@ internal static class ReadOnlyChecks
         SnapshotSizeChecks();
         PartitionLetterChecks();
         SpaceDiagnosticsChecks(Path.GetDirectoryName(root));
+        VhdxChecks(Path.GetDirectoryName(root));
+        PackageChecks(Path.GetDirectoryName(root));
         ExplorerArgumentChecks();
         DirectoryTreeChecks(Path.GetDirectoryName(root));
+        SpaceMapChecks(Path.GetDirectoryName(root));
+        DirectoryQueryChecks();
+        RunHardening(Path.GetDirectoryName(root));
         SnapshotDirectoryDiffChecks(Path.GetDirectoryName(root));
+        HistoryChecks(Path.GetDirectoryName(root));
         DiagnosticReportExporterChecks(Path.GetDirectoryName(root));
         LargeFileClassifierChecks();
         DiskHealthMonitorChecks();
@@ -139,6 +150,270 @@ internal static class ReadOnlyChecks
             changes.Any(s => s.Contains("盘符 · G: → F:")),
             "A letter swap on unchanged partitions must not look like moves or resizes.");
         Console.WriteLine("PASS: partition letter swaps preserve physical layout.");
+    }
+
+    private static void DirectoryQueryChecks()
+    {
+        var root = new DirectoryNode { Path = @"D:\model" };
+        const int count = 100003;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        for (int i = 0; i < count; i++)
+        {
+            string name = "item-" + i.ToString("D6", System.Globalization.CultureInfo.InvariantCulture);
+            var item = new DirectoryNode { Name = name, Path = root.Path + "\\" + name, Parent = root,
+                TotalBytes = i * 19L % count, TotalFileCount = count - i };
+            root.AddChild(item);
+            root.TotalBytes += item.TotalBytes;
+        }
+        root.SortChildren();
+        var token = CancellationToken.None;
+        Require(Object.ReferenceEquals(DirectoryQuery.Run(root, "", 0, DirectoryOrder.Largest, true, token), root.Children),
+            "Default order should not clone the child list.");
+        var byName = DirectoryQuery.Run(root, null, 0, DirectoryOrder.Name, false, token);
+        Require(byName[0].Name == "item-000000" && byName.Last().Name == "item-100002" &&
+            root.Children[0].TotalBytes == count - 1, "100k sort or source mutated.");
+        var filtered = DirectoryQuery.Run(root, "ITEM-100", 0, DirectoryOrder.Files, false, token);
+        Require(filtered.Count == 3 && filtered[0].TotalFileCount == 3, "File count order or case insensitive search.");
+        var small = DirectoryQuery.Run(root, "", 99999, DirectoryOrder.Smallest, false, token);
+        Require(small.Count == 4 && small.First().TotalBytes == 99999, "Size filtering or ascending order.");
+        var parent = root.Children[0];
+        var nested = new DirectoryNode { Name = "x", Path = parent.Path + @"\x", Parent = parent, TotalBytes = 1 };
+        parent.AddChild(nested);
+        Require(DirectoryQuery.Run(root, parent.Name + "/X", 0, DirectoryOrder.Largest, true, token).Single() == nested &&
+            DirectoryQuery.Run(root, "x", 0, DirectoryOrder.Largest, false, token).Count == 0, "Recursive path search escaped depth.");
+        var map = SpaceMap.Layout(root, 1200, 800);
+        Require(map.Count <= 241 && map.Sum(t => t.Bytes) == root.TotalBytes, "Large tree map allocation or area.");
+        try { DirectoryQuery.Run(root, "item", 0, DirectoryOrder.Files, true, new CancellationToken(true)); throw new Exception("Query ignored cancellation."); }
+        catch (OperationCanceledException) { }
+        Console.WriteLine("PASS: PERF 100003 model nodes, sorted views, bounded map, depth, filtering, cancel ({0} ms).", watch.ElapsedMilliseconds);
+    }
+
+    private static void LargeTreeChecks(string testRoot)
+    {
+        string folder = Directory.CreateDirectory(Path.Combine(testRoot, "scale")).FullName;
+        const int count = 100100;
+        for (int dir = 0; dir < 100; dir++)
+        {
+            string sub = Directory.CreateDirectory(Path.Combine(folder, "group-" + dir)).FullName;
+            for (int i = 0; i < 1001; i++)
+                File.WriteAllBytes(Path.Combine(sub, i + (i % 2 == 0 ? ".log" : ".mkv")), new byte[i % 101 + 1]);
+        }
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        var result = new DiskScanner().Scan(folder, null, CancellationToken.None, null);
+        timer.Stop();
+        Require(result.FileCount == count && result.ErrorCount == 0 && result.Tree.TotalFileCount == count &&
+            result.Tree.Children.Count == 100 && result.Tree.TotalBytes == 100L * Enumerable.Range(0, 1001).Sum(i => i % 101 + 1) &&
+            result.LargeFiles.Count == 100 && result.LargeFiles.All(r => r.Bytes == 101 && File.Exists(r.Path)),
+            "Large tree full scan totals or bounded Top 100 are wrong.");
+        Console.WriteLine("PASS: PERF 100100 actual isolated files scanned ({0} ms), Top 100 paths verified.", timer.ElapsedMilliseconds);
+    }
+
+    private static void SpaceMapChecks(string baseDir)
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(baseDir, "map")).FullName;
+        var folder = Directory.CreateDirectory(Path.Combine(dir, "nested")).FullName;
+        File.WriteAllBytes(Path.Combine(dir, "movie.mp4"), new byte[70]);
+        File.WriteAllBytes(Path.Combine(folder, "copy.iso"), new byte[55]);
+        File.WriteAllBytes(Path.Combine(folder, "more.ZIP"), new byte[50]);
+        File.WriteAllBytes(Path.Combine(folder, "file.log"), new byte[5]);
+        var root = new DiskScanner().Scan(dir, null, CancellationToken.None, null).Tree;
+        var map = SpaceMap.Layout(root, 800, 600);
+        Require(map.Count == 2 && map[0].Directory == root.Children[0] && map[0].Bytes == 110 &&
+            map[1].Bytes == 70 && map[1].Directory == null && map[1].Category == LargeFileClassifier.VideoAndMedia &&
+            root.DominantCategory == LargeFileClassifier.ArchivesAndImages && map[0].Category == root.DominantCategory &&
+            SpaceMap.Layout(root.Children[0], 500, 500).Count == 2, "Treemap must aggregate recursive types and conserve direct files.");
+        Require(FileIdentity.IsPlainDirectory(dir) && !FileIdentity.IsPlainDirectory(Path.Combine(baseDir, "tree", "Link")),
+            "Explorer target must be a plain directory.");
+        Console.WriteLine("PASS: TREEMAP recursive dominant categories, direct files and safe target.");
+
+        var random = new Random(1729);
+        for (int trial = 0; trial < 50; trial++)
+        {
+            var parent = new DirectoryNode();
+            for (int i = 0; i <= trial * 3; i++)
+            {
+                long bytes = random.Next(1, 1000000);
+                parent.AddChild(new DirectoryNode { Name = i.ToString(), TotalBytes = bytes });
+                parent.TotalBytes += bytes;
+            }
+            parent.SortChildren();
+            double w = random.Next(120, 1600), h = random.Next(80, 900);
+            var tiles = SpaceMap.Layout(parent, w, h);
+            Require(Math.Abs(tiles.Sum(t => t.Area) - w * h) < 0.001, "Treemap area lost.");
+            for (int i = 0; i < tiles.Count; i++)
+            {
+                var a = tiles[i];
+                Require(a.Width > 0 && a.Height > 0 && a.X >= 0 && a.Y >= 0 && a.X + a.Width <= w + 0.001 &&
+                    a.Y + a.Height <= h + 0.001 && Math.Abs(a.Area - a.Share * w * h) < 0.001, "Tile bounds or area.");
+                for (int j = 0; j < i; j++)
+                {
+                    var b = tiles[j];
+                    Require(a.X + a.Width <= b.X + 0.001 || b.X + b.Width <= a.X + 0.001 ||
+                        a.Y + a.Height <= b.Y + 0.001 || b.Y + b.Height <= a.Y + 0.001, "Treemap overlap.");
+                }
+            }
+        }
+        Console.WriteLine("PASS: TREEMAP 50 deterministic area, overlap and aspect-ratio layouts.");
+        var equal = new DirectoryNode { TotalBytes = 4 };
+        for (int i = 0; i < 4; i++) equal.AddChild(new DirectoryNode { TotalBytes = 1 });
+        Require(SpaceMap.Layout(equal, 200, 200).All(t => t.Width == 100 && t.Height == 100), "Four equal squares.");
+        equal.AddChild(new DirectoryNode { TotalBytes = 1000000 });
+        equal.TotalBytes += 1000000;
+        equal.SortChildren();
+        var reduced = SpaceMap.Layout(equal, 400, 320);
+        Require(reduced.Count == 2 && reduced[1].Directory == null && reduced[1].Bytes == 4 &&
+            SpaceMap.Layout(equal, Double.NaN, 100).Count == 0 && SpaceMap.Layout(equal, 0, 100).Count == 0 &&
+            SpaceMap.Layout(new DirectoryNode(), 10, 10).Count == 0, "Tiny items, invalid dimensions or empty input.");
+        Console.WriteLine("PASS: TREEMAP squares, tiny item grouping and empty layouts.");
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle handle, uint code,
+        IntPtr input, uint inputSize, IntPtr output, uint outputSize, out uint returned, IntPtr overlapped);
+
+    private static void HistoryChecks(string testRoot)
+    {
+        var store = new SnapshotStore(Path.Combine(testRoot, "history"));
+        DateTime start = new DateTime(2026, 1, 1, 1, 0, 0, DateTimeKind.Utc);
+        for (int i = 0; i < 4; i++)
+        {
+            var snap = new Snapshot
+            {
+                CapturedAt = start.AddDays(i), DirectoryRoot = @"C:\", DirectoryScanMode = i == 1 ? "quick" : "full",
+                Directories = new System.Collections.Generic.List<DirectorySummary>(),
+                Volumes = { new VolumeInfo { Root = "c:", Total = 1200, Free = 700 - 100 * i } }
+            };
+            for (int j = 1; j <= 7; j++)
+            {
+                snap.Directories.Add(new DirectorySummary { Path = @"C:\Users\trendUser\Large&" + j, Bytes = 100 + i * j });
+                snap.Directories.Add(new DirectorySummary { Path = @"C:\Small" + j, Bytes = 100 - i * j });
+            }
+            snap.Directories.Add(new DirectorySummary { Path = @"C:\OneSide" + i, Bytes = Int64.MaxValue });
+            string file = store.Save(snap);
+            File.Move(file, Path.Combine(store.Folder, "snapshot-" + (9 - i) + ".json"));
+        }
+        File.WriteAllText(Path.Combine(store.Folder, "snapshot-z.json"), "{bad");
+        File.Copy(Path.Combine(store.Folder, "snapshot-8.json"), Path.Combine(store.Folder, "snapshot-tie.json"));
+        store.Save(new Snapshot { CapturedAt = start.AddDays(5), Volumes = { new VolumeInfo { Root = "C:", Total = 1, Free = 5 } } });
+        var result = SnapshotHistory.Read(store, @"C:\", CancellationToken.None);
+        Require(result.Samples.Count == 4 && result.Samples[0].Used == 500 && result.Samples[3].Used == 800 &&
+            result.Skipped == 3 && result.Previous.CapturedAt == start.AddDays(2) && result.Latest.CapturedAt == start.AddDays(3),
+            "History must sort by capture time, skip invalid records and de-duplicate times.");
+        Require(result.Scope.Contains("3 期") && result.Growth.Count == 5 && result.Released.Count == 5 &&
+            result.Growth[0].DeltaBytes == 21 && result.Released[0].DeltaBytes == -21 &&
+            result.Growth.Last().DeltaBytes == 9 && !result.Growth.Any(d => d.Path.Contains("OneSide")), "History rank or scope mismatch.");
+        Console.WriteLine("PASS: TREND capture time order, damaged files, mixed modes, duplicates, Top 5 and missing paths.");
+        var opts = new DiagnosticExportOptions { RedactUserPaths = true, UserNameOverride = "trendUser" };
+        var data = new DiagnosticReportData { History = result, SnapshotBefore = result.Previous, SnapshotAfter = result.Latest,
+            SnapshotLoadWarning = result.Warning };
+        var md = DiagnosticReportExporter.ToMarkdown(data, opts);
+        var html = DiagnosticReportExporter.ToHtml(data, opts);
+        foreach (string report in new[] { md, html })
+            Require(report.Contains(SnapshotHistory.GrowthTitle) && report.Contains(SnapshotHistory.ReleasedTitle) &&
+                report.Contains(result.Warning) && report.Contains("800 B") && !report.Contains("trendUser"), "Missing trend data or private path leaked.");
+        Require(html.Contains("Large&amp;7") && html.Contains("<polyline") && !html.Contains("Large&7"), "History HTML escaping or vector chart.");
+        var another = SnapshotHistory.Read(store, "D:", CancellationToken.None);
+        Require(another.Samples.Count == 0 && another.Growth.Count == 0, "Different drive mixed into history.");
+        try { SnapshotHistory.Read(store, "C:", new CancellationToken(true)); throw new Exception("No history cancellation."); }
+        catch (OperationCanceledException) { }
+        Console.WriteLine("PASS: TREND report redaction, escaping, vector export, wrong drive and cancellation.");
+        for (int i = 10; i < 41; i++)
+            store.Save(new Snapshot { CapturedAt = start.AddDays(i), Volumes = { new VolumeInfo { Root = "C:", Total = 100, Free = 1 } } });
+        result = SnapshotHistory.Read(store, "C:", CancellationToken.None);
+        Require(result.Samples.Count == SnapshotHistory.Limit && result.Samples.First().At == start.AddDays(11) &&
+            result.Released.Count == 0, "Trend window or legacy snapshots.");
+        Console.WriteLine("PASS: TREND bounded 30-snapshot window, legacy records with no directory summary.");
+    }
+
+    private static void PackageChecks(string testRoot)
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(testRoot, "packages")).FullName;
+        var home = Path.Combine(dir, "profile");
+        var local = Path.Combine(home, "Local");
+        var paths = new SpaceDiagnosticPaths { UserProfile = home, LocalAppData = local };
+        foreach (var suffix in new[] { @"Local\pip\Cache", @"Local\uv\cache", @"Local\npm-cache", @"Local\pnpm\store",
+            @"Local\Yarn\Cache", @".nuget\packages", @".cargo\registry", @".m2\repository", @".gradle\caches",
+            @".yarn\berry\cache", @".cargo\bin", @".m2\settings", @"work\.yarn\cache", @"work\node_modules", "secret" })
+        {
+            var folder = Directory.CreateDirectory(Path.Combine(home, suffix)).FullName;
+            File.WriteAllBytes(Path.Combine(folder, "data.bin"), new byte[71]);
+        }
+        var report = SpaceDiagnostics.Inspect(dir, paths, CancellationToken.None);
+        var items = report.Items.Where(i => i.Cache != null).ToList();
+        Require(items.Count == 10 && items.Select(i => i.Cache.Manager).Distinct().Count() == 9 &&
+            items.All(i => i.Bytes == 71 && i.FileCount == 1 && !i.ReviewSelected && i.Review == null) &&
+            report.TotalBytes == 710 && items.Count(i => i.Cache.Manager == "yarn") == 2, "Package path allowlist or defaults.");
+        Require(items.Single(i => i.Cache.Manager == "nuget").SuggestedCommand.Contains("global-packages") &&
+            items.Single(i => i.Cache.Manager == "maven").SuggestedCommand.Contains("purge-local-repository") &&
+            items.Where(i => i.Cache.Manager == "cargo" || i.Cache.Manager == "gradle").All(i => i.Cache.Command == null),
+            "Only tool-appropriate commands may be suggested.");
+        paths.PipCache = paths.NpmCache = paths.YarnCache = Path.Combine(home, "secret");
+        paths.GradleHome = paths.CargoHome = home;
+        var overridden = SpaceDiagnostics.Inspect(dir, paths, CancellationToken.None);
+        Require(overridden.Items.Count == 10 && !overridden.Items.Any(i => i.Path.Contains("secret")) &&
+            overridden.Items.Where(i => i.Cache.Manager == "pip" || i.Cache.Manager == "yarn" || i.Cache.Manager == "npm")
+                .All(i => i.Cache.Command == null), "Arbitrary environment roots must not expand the allowlist.");
+        Console.WriteLine("PASS: DEV-CACHE nine managers, two Yarn layouts, narrow commands, default off, override rejection.");
+        var pip = items.Single(i => i.Cache.Manager == "pip");
+        var result = SpaceDiagnostics.PreviewPackage(pip, new DirectoryProtection(), CancellationToken.None);
+        Require(result.Consistent && result.Files == 1 && result.Bytes == 71 && File.Exists(Path.Combine(pip.Path, "data.bin")),
+            "Preview changed data or missed a verified file.");
+        Require(!SpaceDiagnostics.PreviewPackage(pip, new DirectoryProtection(new[] { pip.Path }), CancellationToken.None).Consistent,
+            "Protected directory appeared in preview.");
+        try { SpaceDiagnostics.PreviewPackage(pip, new DirectoryProtection(), new CancellationToken(true)); throw new Exception("Missing preview cancellation."); }
+        catch (OperationCanceledException) { }
+        var link = Path.Combine(pip.Path, "external");
+        MigrationJunction.Create(link, Path.Combine(home, "secret"));
+        try
+        {
+            var guarded = SpaceDiagnostics.PreviewPackage(pip, new DirectoryProtection(), CancellationToken.None);
+            Require(!guarded.Consistent && guarded.Bytes == 71 && guarded.Skipped == 1, "Linked cache must block command.");
+        }
+        finally { Directory.Delete(link); }
+        File.WriteAllBytes(Path.Combine(pip.Path, "new.bin"), new byte[17]);
+        Require(!SpaceDiagnostics.PreviewPackage(pip, new DirectoryProtection(), CancellationToken.None).Consistent,
+            "Changed cache must require fresh review.");
+        pip.Path = Path.Combine(home, "secret");
+        try { SpaceDiagnostics.PreviewPackage(pip, new DirectoryProtection(), CancellationToken.None); throw new Exception("Forged root accepted."); }
+        catch (InvalidDataException) { }
+        Console.WriteLine("PASS: DEV-CACHE handle preview, protected, stale, linked, canceled and forged paths.");
+    }
+
+    private static void VhdxChecks(string testRoot)
+    {
+        var dir = Path.Combine(testRoot, "vd-fixture");
+        var folder = Path.Combine(dir, "wsl", "distro");
+        var disk = Path.Combine(folder, "Dev's disk.VHDX");
+        const long length = (5L << 30) + 1024;
+        using (var stream = File.Create(disk))
+        {
+            uint returned;
+            Require(DeviceIoControl(stream.SafeFileHandle, 0x900C4, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero),
+                "Expected NTFS sparse support in isolated fixture.");
+            stream.SetLength(length);
+            var block = Enumerable.Repeat((byte)42, 65536).ToArray();
+            stream.Write(block, 0, block.Length);
+            stream.Flush(true);
+        }
+        var offline = Path.Combine(folder, "placeholder.vhdx");
+        File.WriteAllBytes(offline, new byte[8192]);
+        File.SetAttributes(offline, FileAttributes.Offline);
+        File.WriteAllBytes(Path.Combine(dir, "not-discovered.vhdx"), new byte[8192]);
+        var paths = new SpaceDiagnosticPaths { LocalAppData = dir };
+        var report = SpaceDiagnostics.Inspect(dir, paths, CancellationToken.None);
+        var item = report.Items.Single(x => x.Category == SpaceHogCategory.VirtualDisk);
+        Require(item.Path == disk && item.Bytes == length && item.AllocatedBytes > 0 && item.AllocatedBytes < 1024 * 1024 &&
+            report.SkippedErrors > 0 && report.SkippedLinks > 0 && item.DiskStillMatches(), "Sparse allocation, ADS or offline handling: " + item.Bytes + "/" + item.AllocatedBytes + " errors=" + report.SkippedErrors + " links=" + report.SkippedLinks + " stale=" + !item.DiskStillMatches());
+        Console.WriteLine("PASS: VHDX >4 GiB sparse allocation vs length, offline, ADS and scope.");
+        Require(item.SuggestedCommand == "Optimize-VHD -Path '" + disk.Replace("'", "''") + "' -Mode Prezeroed -Confirm" &&
+            !item.SuggestedCommand.Contains("shutdown") && !item.SuggestedCommand.Contains("docker") &&
+            item.Advice.Contains("备份"), "Unescaped or unsafe command.");
+        foreach (string unsafePath in new[] { @"C:\x[0].vhdx", "C:\\x\n.vhdx", @"C:\x’;.vhdx", @"\\bad\vm.vhdx",
+            @"C:\..\vm.vhdx", @"C:\vm.vhdx:other.vhdx", @"C:\vm.iso", @"C:\vm.\a.vhdx" })
+            Require(SpaceDiagnostics.CompactCommand(unsafePath) == null, "Unsafe command path.");
+        File.WriteAllBytes(disk, new byte[42]);
+        Require(!item.DiskStillMatches(), "Changed disk must invalidate command.");
+        Console.WriteLine("PASS: VHDX PowerShell quoting, no shutdown, stale disk rejection.");
     }
 
     private static void SpaceDiagnosticsChecks(string testRoot)
@@ -237,7 +512,9 @@ internal static class ReadOnlyChecks
             Require(pageItem.Bytes == 96 && pageItem.CategoryLabel == "系统文件" && pageItem.SuggestedCommand == null,
                 "Pagefile diagnostic must report exact size without destructive CLI command.");
 
-            Require(report.Items.Any(item => item.Path.Equals(dockerVhdx, StringComparison.OrdinalIgnoreCase) && item.Bytes == 200 && item.SuggestedCommand == "wsl --shutdown"),
+            Require(report.Items.Any(item => item.Path.Equals(dockerVhdx, StringComparison.OrdinalIgnoreCase) && item.Bytes == 200 &&
+                item.Advice.Contains("wsl --shutdown") && item.SuggestedCommand == SpaceDiagnostics.CompactCommand(dockerVhdx) &&
+                item.AllocatedBytes.HasValue && item.DiskStillMatches()),
                 "Docker VHDX must be detected with wsl --shutdown guidance.");
             Require(report.Items.Any(item => item.Path.Equals(ubuntuVhdx, StringComparison.OrdinalIgnoreCase) && item.Bytes == 120),
                 "WSL2 Packages LocalState VHDX must be detected.");
@@ -292,13 +569,13 @@ internal static class ReadOnlyChecks
             File.WriteAllBytes(Path.Combine(nestedCache, "cache.bin"), new byte[19]);
             paths.PipCache = nestedCache;
             var nestedReport = SpaceDiagnostics.Inspect(diagRoot, paths, CancellationToken.None);
-            long nestedDelta = nestedReport.TotalBytes - report.TotalBytes;
+            decimal nestedDelta = nestedReport.TotalBytes - report.TotalBytes;
             paths.PipCache = null;
 
             for (int i = 0; i < 12; i++)
                 File.WriteAllBytes(Path.Combine(dockerDiskDir, "extra-" + i + ".vhdx"), new byte[7]);
             var manyDisks = SpaceDiagnostics.Inspect(diagRoot, paths, CancellationToken.None);
-            long diskDelta = manyDisks.TotalBytes - report.TotalBytes - 19;
+            decimal diskDelta = manyDisks.TotalBytes - report.TotalBytes - 19;
 
             var originalDirectory = Environment.CurrentDirectory;
             int relativeMatches;

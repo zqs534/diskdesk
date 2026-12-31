@@ -476,69 +476,60 @@ namespace DiskDesk
             int maxCount = DefaultMaxDirectoryCount)
         {
             if (root == null) return null;
-            var collected = new List<DirectorySummary>();
-            if (maxDepth <= 0 || maxCount <= 0) return collected;
-
-            var pending = new Stack<Tuple<DirectoryNode, int>>();
-            var rootChildren = root.Children;
-            for (int i = rootChildren.Count - 1; i >= 0; i--)
-                pending.Push(Tuple.Create(rootChildren[i], 1));
-
-            while (pending.Count != 0)
+            return DirectoryQuery.Top(root, minBytes, maxDepth, maxCount).Select(item => new DirectorySummary
             {
-                var item = pending.Pop();
-                var node = item.Item1;
-                int depth = item.Item2;
-                if (node.TotalBytes >= minBytes)
-                {
-                    collected.Add(new DirectorySummary
-                    {
-                        Path = node.Path,
-                        Bytes = node.TotalBytes,
-                        FileCount = node.TotalFileCount,
-                        Depth = depth
-                    });
-                }
-                if (depth < maxDepth)
-                {
-                    var sub = node.Children;
-                    for (int i = sub.Count - 1; i >= 0; i--)
-                        pending.Push(Tuple.Create(sub[i], depth + 1));
-                }
-            }
-
-            return collected
-                .OrderByDescending(entry => entry.Bytes)
-                .ThenBy(entry => entry.Path, StringComparer.OrdinalIgnoreCase)
-                .Take(maxCount)
-                .ToList();
+                Path = item.Node.Path, Bytes = item.Node.TotalBytes, FileCount = item.Node.TotalFileCount, Depth = item.Depth
+            }).ToList();
         }
 
         public string[] Files()
         {
-            return Directory.Exists(Folder) ? Directory.GetFiles(Folder, "snapshot-*.json").OrderByDescending(path => path).ToArray() : new string[0];
+            var folder = Path.GetFullPath(Folder);
+            using (var guard = LocalDataGuard.TryPinDirectory(folder))
+            {
+                if (guard == null) return new string[0];
+                return Directory.GetFiles(folder, "snapshot-*.json")
+                    .Where(file => file.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(path => path, StringComparer.Ordinal).ToArray();
+            }
         }
+
+        private const int MaxSnapshotBytes = 32 * 1024 * 1024;
 
         public string Save(Snapshot snapshot)
         {
-            Directory.CreateDirectory(Folder);
+            if (snapshot == null) throw new ArgumentNullException("snapshot");
+            var folder = Path.GetFullPath(Folder);
             var stem = "snapshot-" + snapshot.CapturedAt.ToUniversalTime().ToString("yyyyMMdd-HHmmss-fff", System.Globalization.CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N").Substring(0, 8);
-            var draft = Path.Combine(Folder, stem + ".pending");
-            var final = Path.Combine(Folder, stem + ".json");
-            using (var stream = new FileStream(draft, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            var draft = Path.Combine(folder, stem + ".pending");
+            var final = Path.Combine(folder, stem + ".json");
+            using (LocalDataGuard.PinParents(final, true))
+            using (var stream = new FileStream(draft, FileMode.CreateNew, System.Security.AccessControl.FileSystemRights.Modify,
+                FileShare.None, 4096, FileOptions.None))
             {
-                new DataContractJsonSerializer(typeof(Snapshot)).WriteObject(stream, snapshot);
-                stream.Flush(true);
+                try
+                {
+                    new DataContractJsonSerializer(typeof(Snapshot)).WriteObject(stream, snapshot);
+                    if (stream.Length > MaxSnapshotBytes) throw new InvalidDataException("快照文件过大，未保存。");
+                    stream.Flush(true);
+                    CopyObject.PublishReceipt(stream, draft, final);
+                }
+                catch
+                {
+                    CopyObject.DiscardStagedReceipt(stream, draft);
+                    throw;
+                }
             }
-            File.Move(draft, final);
             return final;
         }
 
         public Snapshot Load(string file)
         {
-            using (var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+            var full = Path.GetFullPath(file);
+            using (LocalDataGuard.PinParents(full, false))
+            using (var stream = FileIdentity.OpenLocalDataRead(full))
             {
-                if (stream.Length > 32 * 1024 * 1024) throw new InvalidDataException("这个快照文件过大。");
+                if (stream.Length > MaxSnapshotBytes) throw new InvalidDataException("这个快照文件过大。");
                 var snapshot = (Snapshot)new DataContractJsonSerializer(typeof(Snapshot)).ReadObject(stream);
                 if (snapshot == null || snapshot.Apps == null || snapshot.Volumes == null || snapshot.Disks == null || snapshot.Notes == null)
                     throw new InvalidDataException("快照格式无效。");
@@ -712,7 +703,7 @@ namespace DiskDesk
                 String.Equals(idA, idB, StringComparison.OrdinalIgnoreCase);
         }
 
-        private static void CompareDirectories(SnapshotDiff diff, Snapshot before, Snapshot after)
+        internal static void CompareDirectories(SnapshotDiff diff, Snapshot before, Snapshot after)
         {
             if (before.Directories == null || after.Directories == null)
             {
@@ -830,7 +821,7 @@ namespace DiskDesk
             return map;
         }
 
-        private static string NormalizeDirectoryPath(string path)
+        internal static string NormalizeDirectoryPath(string path)
         {
             if (String.IsNullOrWhiteSpace(path)) return "";
             var normalized = path.Trim().Replace('/', '\\');

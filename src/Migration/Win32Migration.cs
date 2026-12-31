@@ -56,7 +56,7 @@ namespace DiskDesk
             var source = PortableCopy.LocalPath(registered ?? manualSource);
             CheckSourceScope(apps, app.Key, source);
             var layout = PortableCopy.Prepare(source, target, token);
-            CheckConflicts(apps, key, layout.Destination);
+            CheckConflicts(apps, app.Key, layout.Destination);
             return new Win32MigrationPlan(app, layout, token);
         }
 
@@ -123,11 +123,11 @@ namespace DiskDesk
                 {
                     view = candidateView;
                     id = rest.Substring(second + 1);
-                    return true;
+                    return !String.IsNullOrWhiteSpace(id);
                 }
             }
             id = rest;
-            return true;
+            return !String.IsNullOrWhiteSpace(id);
         }
 
         internal static bool MatchesAppKey(string appKey, string expectedKey)
@@ -146,10 +146,13 @@ namespace DiskDesk
                 String.Equals(appId, expId, StringComparison.OrdinalIgnoreCase);
         }
 
-        private static InstalledApp FindApp(IReadOnlyList<InstalledApp> apps, string key)
+        internal static InstalledApp FindApp(IReadOnlyList<InstalledApp> apps, string key)
         {
+            if (apps == null || String.IsNullOrWhiteSpace(key) ||
+                apps.Any(item => item == null || String.IsNullOrWhiteSpace(item.Key)))
+                throw new IOException("软件安装登记不完整，请重新读取软件列表。");
             var matching = apps.Where(app => MatchesAppKey(app.Key, key)).Take(2).ToArray();
-            if (matching.Length != 1 || String.IsNullOrEmpty(key)) throw new IOException("无法唯一确认软件安装登记，请重新读取软件列表。");
+            if (matching.Length != 1) throw new IOException("无法唯一确认软件安装登记，请重新读取软件列表。");
             return matching[0];
         }
 
