@@ -1,3 +1,5 @@
+param([switch]$LargeTree)
+
 $ErrorActionPreference = 'Stop'
 $base = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $env:TEMP).Path)
 $testRoot = Join-Path $base ('DiskDeskFixture-' + [Guid]::NewGuid().ToString('N'))
@@ -15,6 +17,11 @@ try {
     (Get-Item -LiteralPath (Join-Path $nested 'old.bin')).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-10)
     New-Item -ItemType Junction -Path (Join-Path $fixture 'Link') -Target $target | Out-Null
 
+    $vhdFixture = New-Item -ItemType Directory -Path (Join-Path $testRoot 'vd-fixture/wsl/distro')
+    $vhdAds = Join-Path $vhdFixture.FullName 'extra.vhdx'
+    [IO.File]::WriteAllBytes($vhdAds, [byte[]]::new(1024))
+    Set-Content -LiteralPath $vhdAds -Stream Metadata -Value 'unchanged'
+
     $workspace = Split-Path -Parent $PSScriptRoot
     $srcRoot = Join-Path $workspace 'src'
     $uiRoot = (Join-Path $srcRoot 'Ui') + [IO.Path]::DirectorySeparatorChar
@@ -29,7 +36,7 @@ try {
         } |
         Sort-Object FullName |
         Select-Object -ExpandProperty FullName
-    $testSources = @('tests/ReadOnlyChecks.cs', 'tests/ExpansionChecks.cs', 'tests/CleanupChecks.cs') |
+    $testSources = @('tests/ReadOnlyChecks.cs', 'tests/HardeningChecks.cs', 'tests/ExpansionChecks.cs', 'tests/CleanupChecks.cs') |
         ForEach-Object { Join-Path $workspace $_ }
     $sources = @($appSources) + @($testSources)
     $runtime = if ([Environment]::Is64BitOperatingSystem) { 'Framework64' } else { 'Framework' }
@@ -38,7 +45,10 @@ try {
         $checkExe = Join-Path $testRoot "$entry.exe"
         & $compiler /nologo /utf8output /codepage:65001 /target:exe /r:System.Management.dll /r:System.Runtime.Serialization.dll "/main:$entry" "/out:$checkExe" $sources
         if ($LASTEXITCODE) { throw "Test compilation failed (exit $LASTEXITCODE)." }
-        if ($entry -eq 'ReadOnlyChecks') { & $checkExe $fixture }
+        if ($entry -eq 'ReadOnlyChecks') {
+            if ($LargeTree) { & $checkExe $fixture --large-tree } else { & $checkExe $fixture }
+            if ((Get-Content -LiteralPath $vhdAds -Stream Metadata) -ne 'unchanged') { throw 'Lost VHDX stream' }
+        }
         elseif ($entry -eq 'ExpansionChecks') { & $checkExe $testRoot (Join-Path $fixture 'Link') }
         else {
             $streams = New-Item -ItemType Directory -Path (Join-Path $testRoot 'stream-check')

@@ -115,18 +115,7 @@ namespace DiskDesk
 
         private static bool DirectoryExistsOnDrive(string drive, string path)
         {
-            try
-            {
-                var full = Path.GetFullPath(path);
-                if (!String.Equals(Path.GetPathRoot(full), drive, StringComparison.OrdinalIgnoreCase)) return false;
-                var attrs = (uint)File.GetAttributes(full);
-                const uint excluded = (uint)(FileAttributes.ReparsePoint | FileAttributes.Offline) | 0x40000U | 0x400000U;
-                return (attrs & (uint)FileAttributes.Directory) != 0 && (attrs & excluded) == 0;
-            }
-            catch (IOException) { return false; }
-            catch (UnauthorizedAccessException) { return false; }
-            catch (ArgumentException) { return false; }
-            catch (NotSupportedException) { return false; }
+            return DiskScanner.IsWithin(drive, path) && DiskScanner.LocalDirectoryChain(path);
         }
 
         private static IEnumerable<CleanupSource> BrowserSources(DiskScanner scanner, string drive, string userData, string title,
@@ -148,6 +137,7 @@ namespace DiskDesk
 
         public static CacheFormat Format(string path)
         {
+            if (String.IsNullOrWhiteSpace(path) || path.IndexOfAny(Path.GetInvalidPathChars()) >= 0) return CacheFormat.None;
             string name = Path.GetFileName(path);
             if (String.Equals(name, "index", StringComparison.OrdinalIgnoreCase)) return CacheFormat.BlockIndex;
             if (name.Length == 6 && name.StartsWith("data_", StringComparison.OrdinalIgnoreCase) &&
@@ -166,20 +156,26 @@ namespace DiskDesk
             public readonly FileIdentity IndexIdentity;
             public readonly Dictionary<string, FileIdentity> BlockIdentities;
             public readonly HashSet<string> ReferencedExternals;
+            public readonly bool ExcludedRankings;
 
             public BlockCacheOwnership(string directory, FileIdentity indexIdentity,
-                Dictionary<string, FileIdentity> blockIdentities, HashSet<string> referencedExternals)
+                Dictionary<string, FileIdentity> blockIdentities, HashSet<string> referencedExternals, bool excludedRankings)
             {
                 Directory = directory;
                 IndexIdentity = indexIdentity;
                 BlockIdentities = blockIdentities;
                 ReferencedExternals = referencedExternals;
+                ExcludedRankings = excludedRankings;
             }
 
             public bool ContainsExternal(string filePath)
             {
-                if (String.IsNullOrWhiteSpace(filePath)) return false;
-                return ReferencedExternals.Contains(Path.GetFileName(filePath));
+                if (String.IsNullOrWhiteSpace(filePath) || String.IsNullOrEmpty(Directory) ||
+                    ReferencedExternals == null || Format(filePath) != CacheFormat.BlockExternal) return false;
+                int split = filePath.LastIndexOf('\\');
+                if (split < 3 || !String.Equals(filePath.Substring(0, split), Directory.TrimEnd('\\'),
+                    StringComparison.OrdinalIgnoreCase)) return false;
+                return ReferencedExternals.Contains(filePath.Substring(split + 1));
             }
 
             public bool VerifyUnchanged()
@@ -189,6 +185,13 @@ namespace DiskDesk
 
             public bool VerifyUnchanged(HashSet<string> expectedDeletedBlocks)
             {
+                if (!DiskScanner.LocalDirectoryChain(Directory)) return false;
+                for (int number = 0; number <= 3; number++)
+                {
+                    if (number == 0 && ExcludedRankings) continue;
+                    string optional = Path.Combine(Directory, "data_" + number);
+                    if (!BlockIdentities.ContainsKey(optional) && !ConfirmPathAbsent(optional)) return false;
+                }
                 FileIdentity currentIndex;
                 if (!FileIdentity.Read(Path.Combine(Directory, "index"), out currentIndex, CacheFormat.BlockIndex) ||
                     !currentIndex.Matches(IndexIdentity))
@@ -208,14 +211,14 @@ namespace DiskDesk
                 return true;
             }
 
-            private static bool ConfirmPathAbsent(string path)
+            internal static bool ConfirmPathAbsent(string path)
             {
-                if (String.IsNullOrWhiteSpace(path)) return false;
-                string full = path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path : @"\\?\" + Path.GetFullPath(path);
+                if (String.IsNullOrEmpty(path) || DiskScanner.LocalScanPath(path) != path) return false;
+                string full = @"\\?\" + path;
                 uint attrs = GetFileAttributesNative(full);
                 if (attrs != 0xFFFFFFFFU) return false;
                 int err = Marshal.GetLastWin32Error();
-                return err == 2 || err == 3;
+                return err == 2; // ERROR_FILE_NOT_FOUND only. Losing the parent cannot establish ownership.
             }
 
             [DllImport("kernel32.dll", EntryPoint = "GetFileAttributesW", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -231,7 +234,7 @@ namespace DiskDesk
         public static bool TryReadBlockOwnership(string directory, out BlockCacheOwnership ownership)
         {
             ownership = null;
-            if (String.IsNullOrWhiteSpace(directory)) return false;
+            if (!DiskScanner.LocalDirectoryChain(directory)) return false;
             var indexPath = Path.Combine(directory, "index");
             byte[] idxBytes;
             FileIdentity idxId;
@@ -246,15 +249,22 @@ namespace DiskDesk
             if (368L + (long)tableLen * 4L > idxBytes.Length) return false;
 
             var blockIdentities = new Dictionary<string, FileIdentity>(StringComparer.OrdinalIgnoreCase);
+            // data_0 stores rankings, not EntryStore chains. Preserve an unverified rankings file and its index.
+            var rankings = Path.Combine(directory, "data_0");
+            bool excludedRankings = false;
+            if (!BlockCacheOwnership.ConfirmPathAbsent(rankings))
+            {
+                FileIdentity rankingId;
+                if (FileIdentity.Read(rankings, out rankingId, CacheFormat.BlockData))
+                    blockIdentities.Add(rankings, rankingId);
+                else excludedRankings = true;
+            }
             var blockBuffers = new Dictionary<int, byte[]>();
+            int entryCapacity = 0;
             for (int n = 1; n <= 3; n++)
             {
                 var blockPath = Path.Combine(directory, "data_" + n);
-                bool exists;
-                try { exists = File.Exists(blockPath); }
-                catch (IOException) { return false; }
-                catch (UnauthorizedAccessException) { return false; }
-                if (!exists)
+                if (BlockCacheOwnership.ConfirmPathAbsent(blockPath))
                 {
                     if (n == 1) return false;
                     continue;
@@ -268,7 +278,11 @@ namespace DiskDesk
                 int blockEntries = BitConverter.ToInt32(hdr, 16);
                 int maxEntries = BitConverter.ToInt32(hdr, 20);
                 if (thisFile != n || entrySize <= 0 || blockEntries < 0 || maxEntries <= 0) return false;
-                if (n == 1 && entrySize != 256) return false;
+                if (n == 1)
+                {
+                    if (entrySize != 256 || numEntries > blockEntries) return false;
+                    entryCapacity = maxEntries;
+                }
                 blockIdentities[blockPath] = blockId;
                 if (entrySize == 256)
                 {
@@ -283,22 +297,28 @@ namespace DiskDesk
             if (!blockBuffers.ContainsKey(1)) return false;
 
             var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var visited = new HashSet<uint>();
+            // EntryStore may occupy one to four adjacent blocks. No two chains can own the same block.
+            var visited = new bool[entryCapacity];
             int steps = 0;
             for (int i = 0; i < tableLen; i++)
             {
                 uint addr = BitConverter.ToUInt32(idxBytes, 368 + i * 4);
                 while (addr != 0)
                 {
-                    if (!visited.Add(addr)) return false;
-                    if (++steps > 500000) return false;
-                    if ((addr & 0xF0000000U) != 0xA0000000U) return false;
+                    if (++steps > numEntries || (addr & 0xFC000000U) != 0xA0000000U) return false;
                     int fileNum = (int)((addr >> 16) & 0xFF);
                     byte[] buf;
                     if (!blockBuffers.TryGetValue(fileNum, out buf)) return false;
                     int block = (int)(addr & 0xFFFF);
+                    int span = 1 + (int)((addr >> 24) & 3);
+                    if (block + span > entryCapacity) return false;
+                    for (int part = block; part < block + span; part++)
+                    {
+                        if (visited[part]) return false;
+                        visited[part] = true;
+                    }
                     long off = 8192L + (long)block * 256L;
-                    if (off + 256L > buf.Length) return false;
+                    if (off + span * 256L > buf.Length) return false;
 
                     CollectExternalFileName(BitConverter.ToUInt32(buf, (int)off + 0x24), lastFile, referenced);
                     CollectExternalFileName(BitConverter.ToUInt32(buf, (int)off + 0x38), lastFile, referenced);
@@ -309,7 +329,8 @@ namespace DiskDesk
                     addr = BitConverter.ToUInt32(buf, (int)off + 4);
                 }
             }
-            ownership = new BlockCacheOwnership(directory, idxId, blockIdentities, referenced);
+            if (steps != numEntries) return false;
+            ownership = new BlockCacheOwnership(directory, idxId, blockIdentities, referenced, excludedRankings);
             return true;
         }
 
@@ -318,7 +339,7 @@ namespace DiskDesk
             if ((addr & 0xFF000000U) != 0x80000000U) return;
             uint fileNumber = addr & 0x00FFFFFFU;
             if (fileNumber == 0) return;
-            if (lastFile > 0 && fileNumber > (uint)lastFile) return;
+            if (fileNumber > (uint)lastFile) return;
             referenced.Add("f_" + fileNumber.ToString("x6"));
         }
 
@@ -336,7 +357,7 @@ namespace DiskDesk
 
         public static bool Verify(CacheFormat format, string path, long length, byte[] header)
         {
-            if (header == null) return false;
+            if (header == null || Format(path) != format) return false;
             if (format == CacheFormat.SimpleEntry)
                 return header.Length >= 24 && length >= 24 && BitConverter.ToUInt64(header, 0) == 0xfcfb6d1ba7725c30UL;
             if (header.Length < 32) return false;
@@ -365,7 +386,10 @@ namespace DiskDesk
                 int entrySize = BitConverter.ToInt32(header, 12);
                 int blockEntries = BitConverter.ToInt32(header, 16);
                 int maxEntries = BitConverter.ToInt32(header, 20);
-                return thisFile == expectedNum && entrySize == expectedEntrySize && blockEntries >= 0 && maxEntries > 0;
+                // The header has an 80-byte fixed part and a one-bit-per-block allocation map.
+                return thisFile == expectedNum && entrySize == expectedEntrySize && blockEntries >= 0 &&
+                    maxEntries > 0 && maxEntries <= (8192 - 80) * 8 && blockEntries <= maxEntries &&
+                    8192L + (long)blockEntries * entrySize <= length;
             }
             return false;
         }

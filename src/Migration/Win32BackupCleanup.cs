@@ -68,14 +68,16 @@ namespace DiskDesk
             if (!usableConfirmed) throw new InvalidOperationException("请先确认软件能在迁移后正常使用。");
             token.ThrowIfCancellationRequested();
             using (LockJournal())
+            using (PinConfirmed(receipt))
             {
-                var saved = Read(receipt.Id);
+                var saved = receipt;
                 var folder = CheckCleanupScope(saved, apps(token));
                 using (CopyObject.PinDirectory(saved.Source, saved.LinkKey, saved.Destination))
                 using (CopyObject.PinDirectory(saved.Destination, saved.DestinationKey))
                 {
                     var entries = ReadBackup(folder, saved.SourceKey, token);
                     VerifyCopies(saved, folder, token);
+                    token.ThrowIfCancellationRequested();
                     return new Win32BackupCleanupPlan(this, saved, folder, entries);
                 }
             }
@@ -88,12 +90,9 @@ namespace DiskDesk
                 throw new InvalidOperationException("请核对本次回滚副本预览并确认永久删除。");
             token.ThrowIfCancellationRequested();
             using (LockJournal())
+            using (PinConfirmed(plan.Receipt))
             {
-                var saved = Read(plan.Receipt.Id);
-                if (!SamePath(saved.Source, plan.Receipt.Source) || !SamePath(saved.Destination, plan.Receipt.Destination) ||
-                    saved.SourceKey != plan.Receipt.SourceKey || saved.DestinationKey != plan.Receipt.DestinationKey ||
-                    saved.LinkKey != plan.Receipt.LinkKey)
-                    throw new IOException("迁移记录已变化，请重新预览。");
+                var saved = plan.Receipt;
                 var folder = CheckCleanupScope(saved, apps(token));
                 if (!SamePath(folder, plan.Folder)) throw new IOException("回滚副本的清理状态已变化，请重新预览。");
                 using (CopyObject.PinDirectory(saved.Source, saved.LinkKey, saved.Destination))
@@ -119,6 +118,7 @@ namespace DiskDesk
         private string CheckCleanupScope(Win32MigrationReceipt receipt, IReadOnlyList<InstalledApp> installed)
         {
             CheckRegistration(receipt, installed);
+            RequirePending(receipt);
             RequirePrivateDirectory(Path.GetDirectoryName(receipt.Source));
             var backup = Exists(receipt.Backup);
             var cleaning = Exists(receipt.CleaningBackup);
@@ -145,20 +145,15 @@ namespace DiskDesk
                 {
                     token.ThrowIfCancellationRequested();
                     var parent = pending.Pop();
-                    using (CopyObject.PinDirectory(parent))
+                    DiskScanner.VisitCompleteDirectory(parent, token, (path, directory) =>
                     {
-                        foreach (var path in Directory.EnumerateFileSystemEntries(parent))
-                        {
-                            token.ThrowIfCancellationRequested();
-                            if (!PortableCopy.Within(folder, path) || SamePath(folder, path))
-                                throw new IOException("目录清单超出回滚副本范围。");
-                            bool directory = (File.GetAttributes(path) & FileAttributes.Directory) != 0;
-                            long allocated;
-                            var stamp = CopyObject.ReadBackupEntry(path, directory, out allocated);
-                            entries.Add(new Win32BackupEntry(path.Substring(folder.Length + 1), directory, stamp, allocated));
-                            if (directory) pending.Push(path);
-                        }
-                    }
+                        if (!DiskScanner.IsWithin(folder, path) || DiskScanner.LocalScanPath(path) != path)
+                            throw new IOException("目录清单超出回滚副本范围。");
+                        long allocated;
+                        var stamp = CopyObject.ReadBackupEntry(path, directory, out allocated);
+                        entries.Add(new Win32BackupEntry(path.Substring(folder.Length + 1), directory, stamp, allocated));
+                        if (directory) pending.Push(path);
+                    });
                 }
             }
             return entries.OrderBy(entry => entry.Relative, StringComparer.OrdinalIgnoreCase).ToList();
@@ -183,6 +178,7 @@ namespace DiskDesk
             var moved = false;
             try
             {
+                token.ThrowIfCancellationRequested();
                 if (SamePath(folder, saved.Backup))
                 {
                     // Retire this backup before deleting any approved entry so rollback cannot restore a partial tree.
@@ -200,12 +196,18 @@ namespace DiskDesk
                         token.ThrowIfCancellationRequested();
                         var path = Path.Combine(folder, entry.Relative);
                         var counterpart = Path.Combine(saved.Destination, entry.Relative);
-                        using (var locked = entry.Directory ? null : File.Open(counterpart, FileMode.Open, FileAccess.Read, FileShare.Read))
+                        PortableCopy.ReadStamp expected;
+                        if (!live.TryGetValue(entry.Relative, out expected) || expected.IsFile == entry.Directory ||
+                            !DiskScanner.LocalDirectoryChain(DiskScanner.LocalParent(counterpart)))
+                            throw new IOException("无法核实当前使用的副本，已停止清理：" + counterpart);
+                        using (var file = entry.Directory ? null : FileIdentity.OpenLocalDataRead(counterpart))
+                        using (var directory = entry.Directory ? CopyObject.PinDirectory(counterpart, expected.Identity.Key) : null)
                         {
-                            PortableCopy.ReadStamp expected;
-                            if (!live.TryGetValue(entry.Relative, out expected) ||
-                                (locked != null && !expected.IsRevision(CopyObject.ReadStream(locked, counterpart))) ||
-                                !CopyObject.RemoveBackupEntry(path, entry.Directory, entry.Stamp))
+                            CopyObject current;
+                            if (file != null) current = CopyObject.ReadStream(file, counterpart);
+                            else if (!CopyObject.ReadHandle(directory, true, out current) || !FileIdentity.DirectoryStreamsSafe(directory))
+                                throw new IOException("现用目录已变化，已停止清理：" + counterpart);
+                            if (!expected.IsRevision(current) || !CopyObject.RemoveBackupEntry(path, entry.Directory, entry.Stamp, token))
                                 throw new IOException("文件被占用、身份已变化或目录仍有内容，已停止清理：" + path);
                         }
                         if (entry.Directory) result.DeletedDirectories++;
@@ -213,7 +215,7 @@ namespace DiskDesk
                     }
                 }
                 token.ThrowIfCancellationRequested();
-                if (!CopyObject.RemoveBackupEntry(folder, true, root))
+                if (!CopyObject.RemoveBackupEntry(folder, true, root, token))
                     throw new IOException("仍有内容或无法核对回滚副本根目录。剩余内容已保留。");
                 result.RemainingFolder = null;
                 MarkOutcome(saved, ".cleaned");

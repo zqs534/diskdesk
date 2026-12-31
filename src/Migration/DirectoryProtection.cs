@@ -25,7 +25,16 @@ namespace DiskDesk
             UnverifiableReason = unverifiableReason;
             if (paths == null) return;
             foreach (var path in paths)
-                if (!String.IsNullOrWhiteSpace(path)) roots.Add(Path.GetFullPath(path).TrimEnd('\\'));
+            {
+                if (String.IsNullOrWhiteSpace(path)) continue;
+                var normalized = DiskScanner.LocalScanPath(path);
+                if (normalized == null)
+                {
+                    UnverifiableReason = "迁移保护记录包含无法确认的本地路径，已暂停删除操作。";
+                    return;
+                }
+                roots.Add(normalized.TrimEnd('\\'));
+            }
         }
 
         internal static DirectoryProtection Unverifiable(string reason = null)
@@ -82,9 +91,12 @@ namespace DiskDesk
         }
 
         // Run after progress callbacks and expensive identity/hash checks, while the delete handle is held.
-        internal static string BeforeDelete(Func<DirectoryProtection> read, string path)
+        internal static string BeforeDelete(Func<DirectoryProtection> read, string path, CancellationToken token)
         {
-            return ReadVerified(read).Contains(path) ? "迁移或回滚目录受保护" : null;
+            token.ThrowIfCancellationRequested();
+            var protectedPath = ReadVerified(read).Contains(path);
+            token.ThrowIfCancellationRequested();
+            return protectedPath ? "迁移或回滚目录受保护" : null;
         }
 
         internal static string DriveLetterChangeBlock(string driveLetter, Win32Migration win32, DevCacheMigration caches)
@@ -113,11 +125,15 @@ namespace DiskDesk
         internal bool Contains(string path)
         {
             if (IsUnverifiable) return true;
+            string normalized = DiskScanner.LocalScanPath(path);
+            if (normalized == null) return true;
             // Also cover unfinished copies and backups without a readable receipt.
-            if (path.IndexOf(@"\.DiskDesk-", StringComparison.OrdinalIgnoreCase) >= 0) return true;
-            if (roots.Count == 0) return false;
-            for (var p = path; !String.IsNullOrEmpty(p); p = Path.GetDirectoryName(p))
-                if (roots.Contains(p)) return true;
+            if (normalized.IndexOf(@"\.DiskDesk-", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            // Compare a whole path component, including drive roots, without MAX_PATH-limited parent walks.
+            foreach (var root in roots)
+                if (normalized.Length >= root.Length &&
+                    (normalized.Length == root.Length || normalized[root.Length] == '\\') &&
+                    normalized.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return true;
             return false;
         }
 

@@ -16,6 +16,13 @@ namespace DiskDesk
         public readonly bool IsFolder;
         public readonly long Bytes;
         public readonly DateTime Changed;
+        internal readonly CopyObject Revision;
+
+        internal CopyEntry(string relative, bool folder, CopyObject stamp)
+            : this(relative, folder, folder ? 0L : stamp.ByteLength, stamp.LastWriteUtc)
+        {
+            Revision = stamp;
+        }
 
         public CopyEntry(string relative, bool folder, long bytes, DateTime changed)
         {
@@ -35,31 +42,38 @@ namespace DiskDesk
         public readonly int FileCount;
         public readonly long Available;
         public readonly string Block;
-        internal readonly List<CopyEntry> Entries;
+        internal readonly IReadOnlyList<CopyEntry> Entries;
+        internal readonly string SourceKey;
+        internal readonly string ParentKey;
 
         public CopyPlan(string source, string parent, string destination, List<CopyEntry> entries, DriveInfo drive)
+            : this(source, parent, destination, entries, drive.AvailableFreeSpace, null)
         {
-            Source = source;
-            Parent = parent;
-            Destination = destination;
-            Entries = entries;
-            Bytes = entries.Sum(entry => entry.Bytes);
-            FileCount = entries.Count(entry => !entry.IsFolder);
-            Available = drive.AvailableFreeSpace;
+            SourceKey = CopyObject.ReadPlainDirectoryNoAds(source).Key;
+            ParentKey = CopyObject.ReadPlainDirectoryNoAds(parent).Key;
             if (FileCount == 0) Block = "源目录中没有文件。";
             else if (Available < Bytes) Block = "目标卷的可用空间小于待复制文件大小。";
-            else if (drive.DriveFormat.Equals("FAT32", StringComparison.OrdinalIgnoreCase) && entries.Any(entry => entry.Bytes > UInt32.MaxValue))
+            else if (drive.DriveFormat.Equals("FAT32", StringComparison.OrdinalIgnoreCase) && Entries.Any(entry => entry.Bytes > UInt32.MaxValue))
                 Block = "目标卷为 FAT32，源目录中有超过单文件大小上限的文件。";
         }
 
         internal CopyPlan(string source, string parent, string destination, List<CopyEntry> entries, long available, string block)
         {
+            PortableCopy.RequireDestinationScope(source, parent, destination);
             Source = source;
             Parent = parent;
             Destination = destination;
-            Entries = entries ?? new List<CopyEntry>();
-            Bytes = Entries.Sum(entry => entry.Bytes);
-            FileCount = Entries.Count(entry => !entry.IsFolder);
+            Entries = (entries == null ? new List<CopyEntry>() : new List<CopyEntry>(entries)).AsReadOnly();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in Entries)
+            {
+                if (entry == null || String.IsNullOrEmpty(entry.Relative) || !seen.Add(entry.Relative) ||
+                    (entry.IsFolder && entry.Bytes != 0)) throw new IOException("复制清单包含无效或重复条目。");
+                var path = destination + "\\" + entry.Relative;
+                if (DiskScanner.LocalScanPath(path) != path) throw new IOException("无效的复制相对路径：" + entry.Relative);
+                Bytes = DiskScanner.AddBytes(Bytes, entry.Bytes);
+                if (!entry.IsFolder) FileCount++;
+            }
             Available = available;
             Block = block;
         }
@@ -104,20 +118,32 @@ namespace DiskDesk
             source = LocalPath(source);
             targetParent = LocalPath(targetParent);
             if (source.Length <= 3) throw new IOException("请选择软件文件夹。");
-            if (String.IsNullOrWhiteSpace(destinationName)) throw new IOException("目标目录名称无效。");
+            if (String.IsNullOrWhiteSpace(destinationName) || destinationName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                throw new IOException("目标目录名称必须是单个本地文件夹名称。");
             var destination = Path.Combine(targetParent, destinationName);
             if (Within(source, targetParent) || Within(source, destination) || Within(destination, source))
                 throw new IOException("源目录与目标位置不能重叠或互为父子目录。");
             return PrepareTo(source, destination, targetParent, token);
         }
 
+        internal static void RequireDestinationScope(string source, string parent, string destination)
+        {
+            if (String.IsNullOrEmpty(source) || source.Length <= 3 || DiskScanner.LocalScanPath(source) != source ||
+                String.IsNullOrEmpty(parent) || DiskScanner.LocalScanPath(parent) != parent ||
+                String.IsNullOrEmpty(destination) || DiskScanner.LocalScanPath(destination) != destination ||
+                !String.Equals(DiskScanner.LocalParent(destination), parent, StringComparison.OrdinalIgnoreCase) ||
+                Within(source, parent) || Within(source, destination) || Within(destination, source))
+                throw new IOException("复制目标必须是选定父目录的直接子目录，且不得与源目录重叠。");
+        }
+
         private static CopyPlan PrepareTo(string source, string destination, string targetParent, CancellationToken token)
         {
+            RequireDestinationScope(source, targetParent, destination);
             RequireDirectory(source);
             RequireDirectory(targetParent);
             RequireAbsent(destination);
             var entries = ReadTree(source, token);
-            return new CopyPlan(source, targetParent, destination, entries, new DriveInfo(Path.GetPathRoot(targetParent)));
+            return new CopyPlan(source, targetParent, destination, entries, new DriveInfo(targetParent.Substring(0, 3)));
         }
 
         internal sealed class ReadStamp
@@ -189,7 +215,7 @@ namespace DiskDesk
             return ReadStamps(folder, ReadTree(folder, token, true), token, true, out hasInternalHardLinks);
         }
 
-        private static Dictionary<string, ReadStamp> ReadStamps(string root, List<CopyEntry> entries, CancellationToken token,
+        private static Dictionary<string, ReadStamp> ReadStamps(string root, IReadOnlyList<CopyEntry> entries, CancellationToken token,
             bool allowInternalHardLinks, out bool hasInternalHardLinks)
         {
             hasInternalHardLinks = false;
@@ -205,7 +231,7 @@ namespace DiskDesk
                     stamps.Add(entry.Relative, new ReadStamp(CopyObject.ReadPlainDirectoryNoAds(path), null));
                     continue;
                 }
-                RequireDirectory(Path.GetDirectoryName(path));
+                RequireDirectory(DiskScanner.LocalParent(path));
                 PlainAttributes(path);
                 using (var stream = Stream(path))
                 {
@@ -216,7 +242,7 @@ namespace DiskDesk
                         throw new IOException("文件存在多处硬链接，无法安全迁移或核验：" + path);
                     if (!FileIdentity.SingleStream(stream.SafeFileHandle))
                         throw new IOException("文件存在附加数据流或无法核实：" + path);
-                    if (stream.Length != entry.Bytes || File.GetLastWriteTimeUtc(path) != entry.Changed)
+                    if (stream.Length != entry.Bytes || !before.SameRevision(entry.Revision))
                         throw new IOException("读取时文件已变化：" + entry.Relative);
                     var digest = Hash(stream, token, bytes);
                     if (!before.SameRevision(CopyObject.ReadStream(stream, path)))
@@ -267,6 +293,15 @@ namespace DiskDesk
             var drive = ConfirmDestination(plan);
             ConfirmSource(plan, token);
 
+            using (LocalDataGuard.PinParents(plan.Destination, false))
+                return ExecutePinned(plan, drive, token, report, beforePublish);
+        }
+
+        private static Action<string> ExecutePinned(CopyPlan plan, DriveInfo drive, CancellationToken token,
+            Action<string> report, Action beforePublish)
+        {
+            if (CopyObject.ReadPlainDirectoryNoAds(plan.Parent).Key != plan.ParentKey)
+                throw new IOException("目标父目录已发生变化，请重新检查。");
             var stage = Path.Combine(plan.Parent, ".DiskDesk-" + Guid.NewGuid().ToString("N"));
             var root = CreateStageDirectory(stage, "");
             bool stableIds = drive.DriveFormat.Equals("NTFS", StringComparison.OrdinalIgnoreCase) ||
@@ -281,30 +316,40 @@ namespace DiskDesk
                 {
                     token.ThrowIfCancellationRequested();
                     var destination = Path.Combine(stage, entry.Relative);
-                    var parent = Path.GetDirectoryName(entry.Relative);
+                    int separator = entry.Relative.LastIndexOf('\\');
+                    var parent = separator < 0 ? "" : entry.Relative.Substring(0, separator);
                     var parentEntry = String.IsNullOrEmpty(parent) ? root : staged[parent];
-                    if (!CopyObject.ReadPath(Path.GetDirectoryName(destination), true).SameObject(parentEntry.Created.Value))
-                        throw new IOException("临时目录在复制期间已被替换：" + Path.GetDirectoryName(destination));
-                    if (entry.IsFolder)
-                    {
-                        staged.Add(entry.Relative, CreateStageDirectory(destination, entry.Relative));
-                        continue;
-                    }
-                    if (report != null && (copied % 32 == 0 || copied + 1 == plan.FileCount))
+                    if (!entry.IsFolder && report != null && (copied % 32 == 0 || copied + 1 == plan.FileCount))
                         report("正在复制和校验 " + (copied + 1) + " / " + plan.FileCount + " · " + entry.Relative);
                     token.ThrowIfCancellationRequested();
-                    RequireAbsent(destination);
-                    var pending = new StagedEntry(entry.Relative, false);
-                    staged.Add(entry.Relative, pending);
-                    CopyAndVerify(Path.Combine(plan.Source, entry.Relative), destination, entry, pending, token, bytes);
+                    // A progress callback may have replaced the staging directory. Pin its expected identity for the write.
+                    using (var pin = CopyObject.PinDirectory(DiskScanner.LocalParent(destination), parentEntry.Created.Value.Key))
+                    {
+                        if (!FileIdentity.DirectoryStreamsSafe(pin)) throw new IOException("临时目录的数据流发生变化。");
+                        RequireAbsent(destination);
+                        if (entry.IsFolder)
+                        {
+                            staged.Add(entry.Relative, CreateStageDirectory(destination, entry.Relative));
+                            continue;
+                        }
+                        var pending = new StagedEntry(entry.Relative, false);
+                        staged.Add(entry.Relative, pending);
+                        CopyAndVerify(Path.Combine(plan.Source, entry.Relative), destination, entry, pending, token, bytes);
+                    }
                     copied++;
                 }
                 ConfirmSource(plan, token);
                 VerifyStage(stage, root, staged, true, true, token);
                 token.ThrowIfCancellationRequested();
-                if (beforePublish != null) beforePublish();
+                if (beforePublish != null)
+                {
+                    beforePublish();
+                    token.ThrowIfCancellationRequested();
+                    ConfirmSource(plan, token);
+                    VerifyStage(stage, root, staged, true, false, token);
+                }
                 token.ThrowIfCancellationRequested();
-                Directory.Move(stage, plan.Destination);
+                CopyObject.RenameOwnedDirectory(stage, plan.Destination, root.Created.Value.Key);
                 published = true;
                 // Re-check the published tree before reporting success. A late outside change is
                 // reported without attempting to delete or replace anything in the published directory.
@@ -312,9 +357,12 @@ namespace DiskDesk
                 if (!stableIds) return null;
                 return recoveryPath =>
                 {
-                    VerifyStage(plan.Destination, root, staged, true, false, CancellationToken.None);
-                    if (beforePublish != null) beforePublish();
-                    CopyObject.RenameOwnedDirectory(plan.Destination, recoveryPath, root.Created.Value.Key);
+                    using (LocalDataGuard.PinParents(plan.Destination, false))
+                    {
+                        if (beforePublish != null) beforePublish();
+                        VerifyStage(plan.Destination, root, staged, true, false, CancellationToken.None);
+                        CopyObject.RenameOwnedDirectory(plan.Destination, recoveryPath, root.Created.Value.Key);
+                    }
                 };
             }
             catch (Exception error)
@@ -329,10 +377,12 @@ namespace DiskDesk
 
         private static void ConfirmSource(CopyPlan plan, CancellationToken token)
         {
+            if (CopyObject.ReadPlainDirectoryNoAds(plan.Source).Key != plan.SourceKey)
+                throw new IOException("源目录身份已发生变化，请重新检查。");
             ConfirmSource(plan.Source, plan.Entries, token);
         }
 
-        private static void ConfirmSource(string root, List<CopyEntry> entries, CancellationToken token, bool allowHardLinks = false)
+        private static void ConfirmSource(string root, IReadOnlyList<CopyEntry> entries, CancellationToken token, bool allowHardLinks = false)
         {
             var latest = ReadTree(root, token, allowHardLinks).ToDictionary(entry => entry.Relative, StringComparer.Ordinal);
             if (latest.Count != entries.Count) throw new IOException("源目录已发生变化，请重新检查。");
@@ -341,7 +391,7 @@ namespace DiskDesk
                 token.ThrowIfCancellationRequested();
                 CopyEntry actual;
                 if (!latest.TryGetValue(entry.Relative, out actual) || actual.IsFolder != entry.IsFolder ||
-                    actual.Bytes != entry.Bytes || actual.Changed != entry.Changed)
+                    actual.Bytes != entry.Bytes || actual.Changed != entry.Changed || !actual.Revision.SameRevision(entry.Revision))
                     throw new IOException("源目录已发生变化，请重新检查：" + entry.Relative);
             }
         }
@@ -349,8 +399,10 @@ namespace DiskDesk
         internal static DriveInfo ConfirmDestination(CopyPlan plan)
         {
             RequireDirectory(plan.Parent);
+            if (CopyObject.ReadPlainDirectoryNoAds(plan.Parent).Key != plan.ParentKey)
+                throw new IOException("目标父目录已发生变化，请重新检查。");
             RequireAbsent(plan.Destination);
-            var drive = new DriveInfo(Path.GetPathRoot(plan.Parent));
+            var drive = new DriveInfo(plan.Parent.Substring(0, 3));
             if (drive.AvailableFreeSpace < plan.Bytes) throw new IOException("目标卷可用空间已不足。请重新检查。");
             return drive;
         }
@@ -369,42 +421,41 @@ namespace DiskDesk
             {
                 token.ThrowIfCancellationRequested();
                 var current = pending.Pop();
-                RequireDirectory(current);
-                foreach (var item in Directory.EnumerateFileSystemEntries(current))
+                DiskScanner.VisitCompleteDirectory(current, token, (item, isDirectory) =>
                 {
-                    token.ThrowIfCancellationRequested();
                     var attributes = PlainAttributes(item);
+                    if (((attributes & FileAttributes.Directory) != 0) != isDirectory)
+                        throw new IOException("枚举期间对象类型已变化：" + item);
                     var relative = item.Substring(root.Length + 1);
-                    if ((attributes & FileAttributes.Directory) != 0)
+                    if (isDirectory)
                     {
-                        entries.Add(new CopyEntry(relative, true, 0, Directory.GetLastWriteTimeUtc(item)));
+                        entries.Add(new CopyEntry(relative, true, CopyObject.ReadPlainDirectoryNoAds(item)));
                         pending.Push(item);
                     }
                     else
                     {
-                        var stamp = CopyObject.ReadPath(item, false);
+                        var stamp = CopyObject.ReadPath(item, false, true);
                         if (stamp.Links == 0)
                             throw new IOException("文件硬链接计数无效：" + item);
                         if (!allowHardLinks && stamp.Links != 1)
                             throw new IOException("目录包含多处硬链接文件，无法安全迁移：" + item);
-                        var info = new FileInfo(item);
-                        entries.Add(new CopyEntry(relative, false, info.Length, info.LastWriteTimeUtc));
+                        entries.Add(new CopyEntry(relative, false, stamp));
                     }
-                }
+                });
             }
             return entries;
         }
 
         private static void CopyAndVerify(string source, string destination, CopyEntry entry, StagedEntry stage, CancellationToken token, byte[] bytes)
         {
-            RequireDirectory(Path.GetDirectoryName(source));
+            RequireDirectory(DiskScanner.LocalParent(source));
             PlainAttributes(source);
             using (var input = Stream(source))
             {
                 var sourceStamp = CopyObject.ReadStream(input, source);
                 if (sourceStamp.Links != 1)
                     throw new IOException("源文件存在多处硬链接，无法安全迁移：" + entry.Relative);
-                if (input.Length != entry.Bytes || File.GetLastWriteTimeUtc(source) != entry.Changed)
+                if (input.Length != entry.Bytes || !sourceStamp.SameRevision(entry.Revision))
                     throw new IOException("源文件已发生变化，请重新检查：" + entry.Relative);
                 CopyProgress onCopy = (total, transferred, streamSize, streamTransferred, stream, reason, from, to, state) =>
                 {
@@ -511,7 +562,7 @@ namespace DiskDesk
                 try
                 {
                     var path = Path.Combine(folder, entry.Relative);
-                    RequireDirectory(Path.GetDirectoryName(path));
+                    RequireDirectory(DiskScanner.LocalParent(path));
                     if (!entry.Created.HasValue || !CopyObject.RemoveOwned(path, entry.Directory, entry.Created.Value, entry.Verified))
                         allRemoved = false;
                 }
@@ -523,14 +574,9 @@ namespace DiskDesk
 
         internal static string LocalPath(string value)
         {
-            if (String.IsNullOrWhiteSpace(value)) throw new IOException("请选择一个本地路径。");
-            value = value.Trim().Replace('/', '\\');
-            bool asciiLetter = value.Length >= 1 &&
-                ((value[0] >= 'A' && value[0] <= 'Z') || (value[0] >= 'a' && value[0] <= 'z'));
-            if (value.Length < 3 || !asciiLetter || value[1] != ':' || value[2] != '\\')
-                throw new IOException("请选择带盘符的本地绝对路径。");
-            var path = Path.GetFullPath(value);
-            var drive = new DriveInfo(Path.GetPathRoot(path));
+            var path = DiskScanner.LocalScanPath(value);
+            if (path == null) throw new IOException("请选择规范的带盘符本地绝对路径。");
+            var drive = new DriveInfo(path.Substring(0, 3));
             if (drive.DriveType != DriveType.Fixed && drive.DriveType != DriveType.Removable)
                 throw new IOException("请选择可访问的本机磁盘或可移动卷。");
             return path.Length > 3 ? path.TrimEnd('\\') : path;
@@ -547,7 +593,8 @@ namespace DiskDesk
 
         private static void RequireDirectory(string path)
         {
-            var part = Path.GetPathRoot(path);
+            if (String.IsNullOrEmpty(path) || DiskScanner.LocalScanPath(path) != path) throw new IOException("无法核实本地目录。");
+            var part = path.Substring(0, 3);
             if ((PlainAttributes(part) & FileAttributes.Directory) == 0) throw new IOException("无法读取卷：" + part);
             foreach (var name in path.Substring(part.Length).Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries))
             {
@@ -565,9 +612,8 @@ namespace DiskDesk
 
         private static void RequireAbsent(string path)
         {
-            try { File.GetAttributes(path); }
+            try { CopyObject.GetRawAttributes(path); }
             catch (FileNotFoundException) { return; }
-            catch (DirectoryNotFoundException) { return; }
             throw new IOException("目标已存在，请选择其他位置：" + path);
         }
 

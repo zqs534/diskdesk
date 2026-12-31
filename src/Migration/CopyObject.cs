@@ -3,6 +3,7 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace DiskDesk
 {
@@ -13,6 +14,7 @@ namespace DiskDesk
         private const uint DeleteAccess = 0x10000;
         private const uint OpenExisting = 3;
         private const uint OpenReparsePoint = 0x00200000;
+        private const uint OpenNoRecall = 0x00100000;
         private const uint BackupSemantics = 0x02000000;
         private const uint SequentialScan = 0x08000000;
         private const uint ReadOnly = (uint)FileAttributes.ReadOnly;
@@ -35,6 +37,15 @@ namespace DiskDesk
 
         public string Key { get { return identity.Volume.ToString("X16") + identity.High.ToString("X16") + identity.Low.ToString("X16"); } }
         internal uint Links { get { return links; } }
+        internal long ByteLength { get { return bytes; } }
+        internal DateTime LastWriteUtc
+        {
+            get
+            {
+                try { return DateTime.FromFileTimeUtc(written); }
+                catch (ArgumentOutOfRangeException error) { throw new IOException("文件时间超出可验证范围。", error); }
+            }
+        }
 
         public bool SameObject(CopyObject other)
         {
@@ -56,7 +67,7 @@ namespace DiskDesk
         {
             result = default(CopyObject);
             ByHandle info;
-            if (handle.IsInvalid || !GetFileInformationByHandle(handle, out info)) return false;
+            if (handle == null || handle.IsClosed || handle.IsInvalid || !GetFileInformationByHandle(handle, out info)) return false;
             uint attrs = info.Attributes;
             var attrHook = TestAttributeOverride;
             if (path != null && attrHook != null)
@@ -68,7 +79,7 @@ namespace DiskDesk
                 id = new Identity { Volume = info.Volume, Low = ((ulong)info.IndexHigh << 32) | info.IndexLow };
             if ((id.Low | id.High) == 0) return false;
             Basic basic;
-            GetBasic(handle, 0, out basic, Marshal.SizeOf(typeof(Basic)));
+            if (!GetBasic(handle, 0, out basic, Marshal.SizeOf(typeof(Basic)))) return false;
             result = new CopyObject
             {
                 identity = id, created = ((long)info.CreationHigh << 32) | info.CreationLow,
@@ -78,12 +89,17 @@ namespace DiskDesk
             return true;
         }
 
-        public static CopyObject ReadPath(string path, bool directory)
+        public static CopyObject ReadPath(string path, bool directory, bool verifyStreams = false)
         {
             using (var handle = Open(path, ReadAttributes, 7))
             {
                 CopyObject stamp;
-                if (ReadHandle(handle, directory, false, out stamp, path) && HasPath(handle, path)) return stamp;
+                if (ReadHandle(handle, directory, false, out stamp, path) && HasPath(handle, path))
+                {
+                    if (verifyStreams && !(directory ? FileIdentity.DirectoryStreamsSafe(handle) : FileIdentity.SingleStream(handle)))
+                        throw new IOException("复制对象含附加数据流或无法核实：" + path);
+                    return stamp;
+                }
             }
             throw new IOException("无法核对临时复制对象：" + path);
         }
@@ -98,7 +114,7 @@ namespace DiskDesk
         internal static FileStream OpenVerifiedReadStream(string path, int bufferSize)
         {
             var handle = CreateFile(@"\\?\" + path, GenericRead | ReadAttributes, 1, IntPtr.Zero,
-                OpenExisting, OpenReparsePoint | SequentialScan, IntPtr.Zero);
+                OpenExisting, OpenReparsePoint | OpenNoRecall | SequentialScan, IntPtr.Zero);
             if (handle.IsInvalid)
             {
                 int code = Marshal.GetLastWin32Error();
@@ -110,6 +126,8 @@ namespace DiskDesk
                 CopyObject stamp;
                 if (!ReadHandle(handle, false, false, out stamp, path) || !HasPath(handle, path))
                     throw new IOException("遇到目录链接、云占位符或非常规文件，无法完整复制：" + path);
+                if (!FileIdentity.SingleStream(handle))
+                    throw new IOException("读取前检测到附加数据流或无法核实：" + path);
                 NotifyTestContentRead();
                 return new FileStream(handle, FileAccess.Read, bufferSize, false);
             }
@@ -122,7 +140,7 @@ namespace DiskDesk
 
         internal static uint GetRawAttributes(string path)
         {
-            uint raw = (uint)File.GetAttributes(path);
+            uint raw = DiskScanner.LocalAttributes(path);
             var attrHook = TestAttributeOverride;
             if (attrHook != null)
                 raw |= attrHook(path) ?? 0U;
@@ -188,34 +206,40 @@ namespace DiskDesk
             }
         }
 
-        internal static bool RemoveBackupEntry(string path, bool directory, CopyObject approved)
+        internal static bool RemoveBackupEntry(string path, bool directory, CopyObject approved,
+            CancellationToken token = default(CancellationToken))
         {
+            token.ThrowIfCancellationRequested();
             using (var handle = Open(path, ReadAttributes | DeleteAccess, 0))
             {
                 CopyObject now;
-                return ReadHandle(handle, directory, false, out now, path) && HasPath(handle, path) &&
-                    (directory ? FileIdentity.DirectoryStreamsSafe(handle) : FileIdentity.SingleStream(handle)) &&
-                    (directory ? now.SameObject(approved) : now.links == 1 && now.SameRevision(approved)) &&
-                    DeleteOnClose(handle, now.attributes);
+                if (!ReadHandle(handle, directory, false, out now, path) || !HasPath(handle, path) ||
+                    !(directory ? FileIdentity.DirectoryStreamsSafe(handle) : FileIdentity.SingleStream(handle)) ||
+                    !(directory ? now.SameObject(approved) : now.links == 1 && now.SameRevision(approved)))
+                    return false;
+                token.ThrowIfCancellationRequested();
+                return DeleteOnClose(handle, now.attributes);
             }
         }
 
         internal static bool IsPlainDirectoryAt(SafeFileHandle handle, string path)
         {
             CopyObject identity;
-            return ReadHandle(handle, true, out identity) && HasPath(handle, path);
+            return ReadHandle(handle, true, false, out identity, path) && HasPath(handle, path) && FileIdentity.DirectoryStreamsSafe(handle);
         }
 
         public static void RenameOwnedDirectory(string source, string destination, string key, string junctionTarget = null)
         {
-            var parent = Path.GetDirectoryName(source);
-            if (!String.Equals(parent, Path.GetDirectoryName(destination), StringComparison.OrdinalIgnoreCase))
+            var parent = DiskScanner.LocalParent(source);
+            if (parent == null || DiskScanner.LocalScanPath(source) != source || DiskScanner.LocalScanPath(destination) != destination ||
+                !String.Equals(parent, DiskScanner.LocalParent(destination), StringComparison.OrdinalIgnoreCase))
                 throw new IOException("只能在同一父目录内切换迁移对象。");
             using (var parentHandle = Open(parent, ReadAttributes, 3))
             using (var handle = Open(source, ReadAttributes | DeleteAccess, 3))
             {
                 ReadOwnedDirectory(parentHandle, parent, null);
-                if (ReadOwnedDirectory(handle, source, junctionTarget).Key != key)
+                if (ReadOwnedDirectory(handle, source, junctionTarget).Key != key ||
+                    (junctionTarget == null && !FileIdentity.DirectoryStreamsSafe(handle)))
                     throw new IOException("待切换的目录身份已改变：" + source);
                 RenameHandle(handle, source, destination);
             }
@@ -225,16 +249,50 @@ namespace DiskDesk
         {
             CopyObject current;
             var handle = stream.SafeFileHandle;
-            if (ReadHandle(handle, false, out current) && HasPath(handle, path) && current.links == 1)
+            if (ReadHandle(handle, false, out current) && HasPath(handle, path) &&
+                current.links == 1 && FileIdentity.SingleStream(handle))
                 DeleteOnClose(handle, current.attributes);
+        }
+
+        internal static void DiscardOwnedDraft(string path, CopyObject created)
+        {
+            using (var handle = Open(path, ReadAttributes | DeleteAccess, 0))
+            {
+                CopyObject current;
+                if (ReadHandle(handle, false, false, out current, path) && HasPath(handle, path) &&
+                    current.SameObject(created) && current.links == 1 && FileIdentity.SingleStream(handle))
+                    DeleteOnClose(handle, current.attributes);
+            }
         }
 
         internal static void PublishReceipt(FileStream stream, string source, string destination)
         {
-            ReadStream(stream, source);
-            if (!String.Equals(Path.GetDirectoryName(source), Path.GetDirectoryName(destination), StringComparison.OrdinalIgnoreCase))
-                throw new IOException("迁移记录目录发生变化。");
+            var created = ReadStream(stream, source);
+            if (created.Links != 1 || !FileIdentity.SingleStream(stream.SafeFileHandle))
+                throw new IOException("迁移记录包含多个链接、附加数据流或无法核实。");
+            RequireSiblings(source, destination);
             RenameHandle(stream.SafeFileHandle, source, destination);
+        }
+
+        internal static void PublishDraft(string source, string destination, CopyObject expected)
+        {
+            RequireSiblings(source, destination);
+            using (var handle = Open(source, ReadAttributes | DeleteAccess, 0))
+            {
+                CopyObject current;
+                if (!ReadHandle(handle, false, false, out current, source) || !HasPath(handle, source) ||
+                    current.links != 1 || !FileIdentity.SingleStream(handle) || !current.SameRevision(expected))
+                    throw new IOException("临时记录已被替换或修改，未发布：" + source);
+                RenameHandle(handle, source, destination);
+            }
+        }
+
+        private static void RequireSiblings(string source, string destination)
+        {
+            var parent = DiskScanner.LocalParent(source);
+            if (parent == null || DiskScanner.LocalScanPath(source) != source || DiskScanner.LocalScanPath(destination) != destination ||
+                !String.Equals(parent, DiskScanner.LocalParent(destination), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("迁移记录目录发生变化。");
         }
 
         private static void RenameHandle(SafeFileHandle handle, string source, string destination)
@@ -253,7 +311,7 @@ namespace DiskDesk
         {
             CopyObject info;
             if (!ReadHandle(handle, true, junctionTarget != null, out info, path) || !HasPath(handle, path) ||
-                (junctionTarget != null && !MigrationJunction.PointsTo(handle, junctionTarget)))
+                (junctionTarget != null && (!FileIdentity.DirectoryStreamsSafe(handle) || !MigrationJunction.PointsTo(handle, junctionTarget))))
                 throw new IOException("无法核对迁移目录：" + path);
             return info;
         }
@@ -287,6 +345,8 @@ namespace DiskDesk
                 CopyObject now;
                 if (!ReadHandle(handle, directory, false, out now, path) || !HasPath(handle, path) ||
                     !now.SameObject(createdObject) || (revision.HasValue && !now.SameRevision(revision.Value))) return false;
+                if (directory ? !FileIdentity.DirectoryStreamsSafe(handle) :
+                    now.links != 1 || !FileIdentity.SingleStream(handle)) return false;
                 return DeleteOnClose(handle, now.attributes);
             }
         }
@@ -304,7 +364,7 @@ namespace DiskDesk
 
         private static SafeFileHandle Open(string path, uint access, uint share)
         {
-            return CreateFile(@"\\?\" + path, access, share, IntPtr.Zero, OpenExisting, OpenReparsePoint | BackupSemantics, IntPtr.Zero);
+            return CreateFile(@"\\?\" + path, access, share, IntPtr.Zero, OpenExisting, OpenReparsePoint | OpenNoRecall | BackupSemantics, IntPtr.Zero);
         }
 
         private static bool HasPath(SafeFileHandle handle, string path)

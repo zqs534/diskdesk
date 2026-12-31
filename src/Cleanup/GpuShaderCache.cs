@@ -12,6 +12,7 @@ namespace DiskDesk
 
         internal static bool Allowed(string path)
         {
+            if (String.IsNullOrWhiteSpace(path) || path.IndexOfAny(Path.GetInvalidPathChars()) >= 0) return false;
             var extension = Path.GetExtension(path);
             return extension.Equals(".bin", StringComparison.OrdinalIgnoreCase) ||
                 extension.Equals(".nv", StringComparison.OrdinalIgnoreCase) ||
@@ -22,9 +23,10 @@ namespace DiskDesk
 
         internal static bool AllowedInSource(string sourceRoot, string filePath)
         {
-            if (String.IsNullOrWhiteSpace(sourceRoot) || String.IsNullOrWhiteSpace(filePath) || !Allowed(filePath)) return false;
-            var root = Path.GetFullPath(sourceRoot).TrimEnd('\\');
-            var parent = Path.GetDirectoryName(Path.GetFullPath(filePath));
+            if (!DiskScanner.IsWithin(sourceRoot, filePath) || DiskScanner.LocalScanPath(filePath) != filePath ||
+                !Allowed(filePath)) return false;
+            var root = DiskScanner.LocalScanPath(sourceRoot).TrimEnd('\\');
+            var parent = DiskScanner.LocalParent(filePath);
             if (String.IsNullOrEmpty(parent)) return false;
             parent = parent.TrimEnd('\\');
             var ext = Path.GetExtension(filePath);
@@ -105,8 +107,8 @@ namespace DiskDesk
         public static IEnumerable<CleanupSource> Sources(string drive, string local)
         {
             if (String.IsNullOrWhiteSpace(local)) yield break;
-            var root = Path.GetFullPath(local);
-            if (!String.Equals(Path.GetPathRoot(root), drive, StringComparison.OrdinalIgnoreCase)) yield break;
+            var root = DiskScanner.LocalScanPath(local);
+            if (!DiskScanner.IsWithin(drive, root)) yield break;
             foreach (var spec in Specs)
             {
                 yield return new CleanupSource(Category, spec.Title, Path.Combine(root, spec.RelativePath),

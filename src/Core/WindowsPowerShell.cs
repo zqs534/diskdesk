@@ -12,13 +12,19 @@ namespace DiskDesk
     {
         public static string Run(string script, int? timeoutMilliseconds = null, IReadOnlyDictionary<string, string> parameters = null)
         {
+            if (timeoutMilliseconds.HasValue && timeoutMilliseconds.Value <= 0)
+                throw new ArgumentOutOfRangeException("timeoutMilliseconds");
             using (var process = Process.Start(Prepare(script, parameters)))
             {
                 Task<string> output = process.StandardOutput.ReadToEndAsync();
                 Task<string> error = process.StandardError.ReadToEndAsync();
                 if (timeoutMilliseconds.HasValue && !process.WaitForExit(timeoutMilliseconds.Value))
                 {
-                    if (!process.HasExited) process.Kill();
+                    // The query can finish between the timed wait and Kill.
+                    try { process.Kill(); }
+                    catch (InvalidOperationException) { if (!process.HasExited) throw; }
+                    catch (System.ComponentModel.Win32Exception) { if (!process.HasExited) throw; }
+                    process.WaitForExit();
                     throw new TimeoutException("Windows 查询超时。");
                 }
                 process.WaitForExit();

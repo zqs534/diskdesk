@@ -21,7 +21,7 @@ namespace DiskDesk
 
         internal static void Read(int number, DiskHealthInfo disk)
         {
-            if (number < 0) return;
+            if (number < 0 || disk == null) return;
             // No data access, only IOCTL_STORAGE_QUERY_PROPERTY. Try device then adapter scope.
             using (var handle = CreateFile(@"\\.\PhysicalDrive" + number.ToString(CultureInfo.InvariantCulture),
                 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero))
@@ -52,7 +52,7 @@ namespace DiskDesk
 
         internal static bool Parse(byte[] data, int count, DiskHealthInfo disk)
         {
-            if (data == null || count < Header + Page || count > data.Length ||
+            if (disk == null || data == null || count < Header + Page || count > data.Length ||
                 BitConverter.ToInt32(data, 0) != Header || BitConverter.ToInt32(data, 4) != Header ||
                 BitConverter.ToInt32(data, 8) != 3 || BitConverter.ToInt32(data, 12) != 2 ||
                 BitConverter.ToInt32(data, 16) != 2) return false;

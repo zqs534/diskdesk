@@ -55,6 +55,14 @@ namespace DiskDesk
             return Path.Combine(Path.GetDirectoryName(source), ".DiskDesk-" + id.ToString("N") + suffix);
         }
 
+        internal bool SameRecord(Win32MigrationReceipt other)
+        {
+            return other != null && Id == other.Id && AppKey == other.AppKey && Fingerprint == other.Fingerprint &&
+                Version == other.Version && Publisher == other.Publisher && Name == other.Name &&
+                Source == other.Source && Destination == other.Destination && SourceKey == other.SourceKey &&
+                DestinationKey == other.DestinationKey && LinkKey == other.LinkKey;
+        }
+
         public override string ToString() { return Name + " · " + Source; }
     }
 
@@ -151,21 +159,24 @@ namespace DiskDesk
                 }
                 try
                 {
-                    token.ThrowIfCancellationRequested();
-                    if (progress != null) progress("正在切换安装路径…");
-                    token.ThrowIfCancellationRequested();
-                    CheckDestination(receipt);
-                    CopyObject.RenameOwnedDirectory(receipt.Source, receipt.Backup, receipt.SourceKey);
-                    if (beforeLink != null) beforeLink();
-                    plan.VerifyTree(receipt.Backup, true, token);
-                    plan.VerifyTree(receipt.Destination, false, token);
-                    token.ThrowIfCancellationRequested();
-                    CheckDestination(receipt);
-                    CopyObject.RenameOwnedDirectory(receipt.ParkedLink, receipt.Source, receipt.LinkKey, receipt.Destination);
-                    if (CopyObject.ReadJunctionKey(receipt.Source, receipt.Destination) != receipt.LinkKey)
-                        throw new IOException("切换后的安装路径无法复核。");
-                    CheckDestination(receipt);
-                    return receipt;
+                    using (PinConfirmed(receipt))
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (progress != null) progress("正在切换安装路径…");
+                        token.ThrowIfCancellationRequested();
+                        CheckDestination(receipt);
+                        CopyObject.RenameOwnedDirectory(receipt.Source, receipt.Backup, receipt.SourceKey);
+                        if (beforeLink != null) beforeLink();
+                        plan.VerifyTree(receipt.Backup, true, token);
+                        plan.VerifyTree(receipt.Destination, false, token);
+                        token.ThrowIfCancellationRequested();
+                        CheckDestination(receipt);
+                        CopyObject.RenameOwnedDirectory(receipt.ParkedLink, receipt.Source, receipt.LinkKey, receipt.Destination);
+                        if (CopyObject.ReadJunctionKey(receipt.Source, receipt.Destination) != receipt.LinkKey)
+                            throw new IOException("切换后的安装路径无法复核。");
+                        CheckDestination(receipt);
+                        return receipt;
+                    }
                 }
                 catch (Exception error)
                 {
@@ -206,9 +217,9 @@ namespace DiskDesk
             var hits = new List<string>();
             foreach (var item in ReadProtectedReceipts())
             {
-                var path = RecordPath(item.Id);
-                bool hasRestored = Exists(path + ".restored");
-                bool hasCleaned = Exists(path + ".cleaned");
+                var outcome = ReadOutcome(item);
+                bool hasRestored = outcome == Outcome.Restored || outcome == Outcome.Conflict;
+                bool hasCleaned = outcome == Outcome.Cleaned || outcome == Outcome.Conflict;
                 bool hasBackup = Exists(item.Backup);
                 bool hasCleaning = Exists(item.CleaningBackup);
                 bool hasParked = Exists(item.ParkedLink);
@@ -257,15 +268,15 @@ namespace DiskDesk
 
         private IReadOnlyList<Win32MigrationReceipt> ReadReceiptsCore(bool backupsOnly, bool strict)
         {
-            if (strict)
+            using (var guard = LocalDataGuard.TryPinDirectory(journal))
             {
-                if (!ProbeDirectoryExists(journal)) return new Win32MigrationReceipt[0];
+                if (guard == null) return new Win32MigrationReceipt[0];
+                return ReadPinnedReceipts(backupsOnly, strict);
             }
-            else if (!Directory.Exists(journal))
-            {
-                return new Win32MigrationReceipt[0];
-            }
-            CopyObject.ReadPath(journal, true);
+        }
+
+        private IReadOnlyList<Win32MigrationReceipt> ReadPinnedReceipts(bool backupsOnly, bool strict)
+        {
             var results = new List<Win32MigrationReceipt>();
             foreach (var file in new DirectoryInfo(journal).EnumerateFiles("*.json").OrderByDescending(entry => entry.LastWriteTimeUtc))
             {
@@ -280,6 +291,7 @@ namespace DiskDesk
                     var receipt = Read(id);
                     if (backupsOnly)
                     {
+                        if (ReadOutcome(receipt) != Outcome.Unmarked) continue;
                         receipt.CleanupStarted = Exists(receipt.CleaningBackup);
                         if (!receipt.CleanupStarted && !Exists(receipt.Backup)) continue;
                     }
@@ -303,21 +315,6 @@ namespace DiskDesk
                 }
             }
             return results;
-        }
-
-        private static bool ProbeDirectoryExists(string dir)
-        {
-            try
-            {
-                var attrs = File.GetAttributes(dir);
-                if ((attrs & FileAttributes.ReparsePoint) != 0)
-                    throw new IOException("迁移记录目录包含重解析点：" + dir);
-                if ((attrs & FileAttributes.Directory) == 0)
-                    throw new IOException("迁移记录路径不是有效目录：" + dir);
-                return true;
-            }
-            catch (FileNotFoundException) { return false; }
-            catch (DirectoryNotFoundException) { return false; }
         }
 
         public IReadOnlyList<Win32MigrationReceipt> History(Func<CancellationToken, IReadOnlyList<InstalledApp>> apps, CancellationToken token)
@@ -367,10 +364,13 @@ namespace DiskDesk
 
         private string InspectHistory(Win32MigrationReceipt item, IReadOnlyList<InstalledApp> installed, CancellationToken token)
         {
-            var path = RecordPath(item.Id);
-            if (Exists(path + ".restored"))
-                return Exists(path + ".cleaned") ? "状态冲突，无法核实" : "已回滚";
-            if (Exists(path + ".cleaned")) return "副本已清理";
+            var outcome = ReadOutcome(item);
+            if (outcome != Outcome.Unmarked)
+            {
+                if (outcome == Outcome.Conflict || Exists(item.Backup) || Exists(item.CleaningBackup))
+                    return "状态冲突，无法核实";
+                return outcome == Outcome.Restored ? "已回滚" : "副本已清理";
+            }
             var backup = Exists(item.Backup);
             item.CleanupStarted = Exists(item.CleaningBackup);
             if (!backup && !item.CleanupStarted)
@@ -426,6 +426,31 @@ namespace DiskDesk
             return backup ? "已迁移" : "清理未完成";
         }
 
+        private enum Outcome { Unmarked, Restored, Cleaned, Conflict }
+
+        private Outcome ReadOutcome(Win32MigrationReceipt item)
+        {
+            string path = RecordPath(item.Id);
+            using (LocalDataGuard.PinParents(path, false))
+            using (var restored = LocalDataGuard.OpenOptionalRead(path + ".restored"))
+            using (var cleaned = LocalDataGuard.OpenOptionalRead(path + ".cleaned"))
+            {
+                if ((restored != null && restored.Length != 0) || (cleaned != null && cleaned.Length != 0))
+                    throw new IOException("迁移结果标记内容异常，请核实迁移记录。");
+                if (restored != null) return cleaned == null ? Outcome.Restored : Outcome.Conflict;
+                return cleaned == null ? Outcome.Unmarked : Outcome.Cleaned;
+            }
+        }
+
+        private void RequirePending(Win32MigrationReceipt item, bool allowRollbackRetry = false)
+        {
+            var outcome = ReadOutcome(item);
+            if (allowRollbackRetry && outcome == Outcome.Restored && !Exists(item.Backup) && !Exists(item.CleaningBackup) &&
+                CopyObject.ReadPath(item.Source, true).Key == item.SourceKey) return;
+            if (outcome != Outcome.Unmarked)
+                throw new IOException("迁移已完成回滚、清理或状态有冲突，请刷新迁移历史。");
+        }
+
         // Keep the original receipt immutable. A history write failure must not undo a completed operation.
         private void MarkOutcome(Win32MigrationReceipt item, string suffix)
         {
@@ -441,9 +466,11 @@ namespace DiskDesk
         {
             token.ThrowIfCancellationRequested();
             using (LockJournal())
+            using (PinConfirmed(receipt))
             {
-                var saved = Read(receipt.Id);
+                var saved = receipt;
                 CheckRegistration(saved, apps(token));
+                RequirePending(saved, true);
                 if (Exists(saved.CleaningBackup))
                     throw new IOException("回滚副本已进入永久清理，不能再用于恢复软件。");
                 RequirePrivateDirectory(Path.GetDirectoryName(saved.Source));
@@ -461,14 +488,12 @@ namespace DiskDesk
 
         private static void CheckRegistration(Win32MigrationReceipt receipt, IReadOnlyList<InstalledApp> installed)
         {
-            var matches = installed.Where(app => Win32MigrationPlan.MatchesAppKey(app.Key, receipt.AppKey)).Take(2).ToArray();
-            string matchKey = matches.Length == 1 ? matches[0].Key : receipt.AppKey;
-            Win32MigrationPlan.CheckSourceScope(installed, matchKey, receipt.Source);
-            Win32MigrationPlan.CheckConflicts(installed, matchKey, receipt.Destination,
+            var app = Win32MigrationPlan.FindApp(installed, receipt.AppKey);
+            Win32MigrationPlan.CheckSourceScope(installed, app.Key, receipt.Source);
+            Win32MigrationPlan.CheckConflicts(installed, app.Key, receipt.Destination,
                 receipt.Backup, receipt.CleaningBackup, receipt.ParkedLink);
-            if (matches.Length != 1 || String.IsNullOrEmpty(receipt.Fingerprint) ||
-                matches[0].Name != receipt.Name || matches[0].Version != receipt.Version ||
-                matches[0].Publisher != receipt.Publisher || !SamePath(Win32MigrationPlan.Normalize(matches[0].Location), receipt.Source))
+            if (String.IsNullOrEmpty(receipt.Fingerprint) || app.Name != receipt.Name || app.Version != receipt.Version ||
+                app.Publisher != receipt.Publisher || !SamePath(Win32MigrationPlan.Normalize(app.Location), receipt.Source))
                 throw new IOException("当前安装登记与迁移记录不一致。");
         }
 
@@ -509,14 +534,9 @@ namespace DiskDesk
                 throw new IOException("迁移目标身份已改变。");
         }
 
-        private FileStream LockJournal()
+        private LocalDataGuard LockJournal()
         {
-            Directory.CreateDirectory(journal);
-            CopyObject.ReadPath(journal, true);
-            var path = Path.Combine(journal, "migration.lock");
-            if (Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-                throw new IOException("迁移记录锁路径不安全。");
-            return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            return LocalDataGuard.AcquireLock(Path.Combine(journal, "migration.lock"));
         }
 
         private void Save(Win32MigrationReceipt receipt)
@@ -532,10 +552,7 @@ namespace DiskDesk
                     file.Flush(true);
                     file.Position = 0;
                     var check = ReadReceipt(receipt.Id, file);
-                    if (check.AppKey != receipt.AppKey || check.Fingerprint != receipt.Fingerprint ||
-                        check.Source != receipt.Source || check.Destination != receipt.Destination ||
-                        check.SourceKey != receipt.SourceKey || check.DestinationKey != receipt.DestinationKey ||
-                        check.LinkKey != receipt.LinkKey)
+                    if (!check.SameRecord(receipt))
                         throw new IOException("迁移记录回读不一致。");
                     CopyObject.PublishReceipt(file, temp, final);
                 }
@@ -547,12 +564,27 @@ namespace DiskDesk
             }
         }
 
+        private FileStream PinConfirmed(Win32MigrationReceipt receipt)
+        {
+            if (receipt == null) throw new ArgumentNullException("receipt");
+            var file = FileIdentity.OpenLocalDataRead(RecordPath(receipt.Id));
+            try
+            {
+                var saved = ReadReceipt(receipt.Id, file);
+                if (!saved.SameRecord(receipt)) throw new IOException("迁移记录已变化，请刷新后重新确认。");
+                return file;
+            }
+            catch
+            {
+                file.Dispose();
+                throw;
+            }
+        }
+
         private Win32MigrationReceipt Read(Guid id)
         {
             var record = RecordPath(id);
-            if ((File.GetAttributes(record) & FileAttributes.ReparsePoint) != 0)
-                throw new IOException("迁移记录路径不安全。");
-            using (var file = File.OpenRead(record)) return ReadReceipt(id, file);
+            using (var file = FileIdentity.OpenLocalDataRead(record)) return ReadReceipt(id, file);
         }
 
         internal Win32MigrationReceipt ReadReceipt(Guid id, Stream file)
@@ -575,7 +607,12 @@ namespace DiskDesk
                 !PortableCopy.Within(journal, source) && !PortableCopy.Within(source, journal);
         }
 
-        private static bool IsCurrentUser(string key) { return key != null && key.StartsWith("CurrentUser|", StringComparison.OrdinalIgnoreCase); }
+        private static bool IsCurrentUser(string key)
+        {
+            string hive, view, id;
+            return Win32MigrationPlan.TrySplitAppKey(key, out hive, out view, out id) &&
+                String.Equals(hive, "CurrentUser", StringComparison.OrdinalIgnoreCase);
+        }
         private static bool ValidKey(string key) { return key != null && key.Length == 48 && key.All(Uri.IsHexDigit); }
         private static bool SamePath(string left, string right) { return String.Equals(left, right, StringComparison.OrdinalIgnoreCase); }
 

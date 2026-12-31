@@ -164,9 +164,12 @@ namespace DiskDesk
             token.ThrowIfCancellationRequested();
             var report = new DiskHealthReport { CheckedAt = DateTime.Now };
             var pnpByIndex = ReadDiskPnpIds(token);
+            token.ThrowIfCancellationRequested();
             string wmiSmartNote;
             var predictMap = ReadWmiPredictFailures(token, out wmiSmartNote);
+            token.ThrowIfCancellationRequested();
             var numbers = ReadDiskNumbers(token);
+            token.ThrowIfCancellationRequested();
 
             try
             {
@@ -181,7 +184,7 @@ namespace DiskDesk
                         using (row)
                         {
                             token.ThrowIfCancellationRequested();
-                            var disk = BuildDiskInfo(row, numbers, pnpByIndex, predictMap, wmiSmartNote);
+                            var disk = BuildDiskInfo(row, numbers, pnpByIndex, predictMap, wmiSmartNote, token);
                             report.Disks.Add(disk);
                         }
                     }
@@ -206,15 +209,20 @@ namespace DiskDesk
                 report.Disks.Any(d => !d.HasReliabilityCounter))
                 report.Notice = wmiSmartNote;
 
-            report.Disks.Sort((a, b) =>
-            {
-                int na, nb;
-                bool okA = Int32.TryParse(a.DeviceId, out na);
-                bool okB = Int32.TryParse(b.DeviceId, out nb);
-                if (okA && okB) return na.CompareTo(nb);
-                return String.Compare(a.DeviceId ?? "", b.DeviceId ?? "", StringComparison.OrdinalIgnoreCase);
-            });
+            token.ThrowIfCancellationRequested();
+            report.Disks.Sort((a, b) => CompareDeviceIds(a.DeviceId, b.DeviceId));
             return report;
+        }
+
+        internal static int CompareDeviceIds(string a, string b)
+        {
+            // Mixing numeric and lexical comparisons pairwise makes "2", "10", "1X" cyclic.
+            ulong n, m;
+            bool left = UInt64.TryParse(a, NumberStyles.None, CultureInfo.InvariantCulture, out n);
+            bool right = UInt64.TryParse(b, NumberStyles.None, CultureInfo.InvariantCulture, out m);
+            if (left != right) return left ? -1 : 1;
+            if (left && n != m) return n.CompareTo(m);
+            return String.Compare(a, b, StringComparison.OrdinalIgnoreCase);
         }
 
         private static Dictionary<string, int> ReadDiskNumbers(CancellationToken token)
@@ -253,7 +261,7 @@ namespace DiskDesk
         }
 
         private static DiskHealthInfo BuildDiskInfo(ManagementBaseObject row, Dictionary<string, int> numbers,
-            Dictionary<string, string> pnpByIndex, Dictionary<string, bool> predictMap, string wmiSmartNote)
+            Dictionary<string, string> pnpByIndex, Dictionary<string, bool> predictMap, string wmiSmartNote, CancellationToken token)
         {
             var deviceId = SafeText(row, "DeviceId");
             var friendly = SafeText(row, "FriendlyName");
@@ -331,6 +339,7 @@ namespace DiskDesk
                 }
             }
 
+            token.ThrowIfCancellationRequested();
             if (mapped && info.BusType == "NVMe") NvmeHealth.Read(number, info);
             if (!info.HasReliabilityCounter && !info.PredictFailure.HasValue)
             {
@@ -562,12 +571,16 @@ namespace DiskDesk
         {
             token.ThrowIfCancellationRequested();
             var activeProvider = provider ?? new WmiDiskHealthProvider();
-            var report = activeProvider.Read(token) ?? new DiskHealthReport();
+            var report = activeProvider.Read(token) ?? new DiskHealthReport { Notice = "检测未返回磁盘健康数据。" };
+            token.ThrowIfCancellationRequested();
+            if (report.Disks.RemoveAll(d => d == null) != 0)
+                report.Notice = (String.IsNullOrWhiteSpace(report.Notice) ? "" : report.Notice + " ") + "已跳过无效的磁盘健康记录。";
             foreach (var disk in report.Disks)
             {
                 token.ThrowIfCancellationRequested();
                 Evaluate(disk);
             }
+            token.ThrowIfCancellationRequested();
             return report;
         }
 

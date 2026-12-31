@@ -9,9 +9,9 @@ namespace DiskDesk
     {
         public string Category { get; set; }
         public int Count { get; set; }
-        public long Bytes { get; set; }
+        public decimal Bytes { get; set; }
         public double SharePercent { get; set; }
-        public string Size { get { return Units.Size(Bytes); } }
+        public string Size { get { return Units.TotalSize(Bytes); } }
         public string ExactSize { get { return Bytes.ToString("N0") + " 字节"; } }
         public string ShareText { get { return SharePercent.ToString("F1", CultureInfo.InvariantCulture) + "%"; } }
     }
@@ -26,6 +26,9 @@ namespace DiskDesk
         public const string LogsAndTemp = "日志与临时/备份";
         public const string DatabasesAndModels = "数据库与模型";
         public const string Other = "其他文件";
+
+        internal static readonly string[] Categories = { VideoAndMedia, ArchivesAndImages, VirtualDisks,
+            InstallersAndApps, LogsAndTemp, DatabasesAndModels, Other };
 
         private static readonly Dictionary<string, string> ExtensionMap = BuildExtensionMap();
 
@@ -51,12 +54,10 @@ namespace DiskDesk
         {
             if (String.IsNullOrWhiteSpace(pathOrName)) return Other;
             var trimmed = pathOrName.Trim();
-            int slash = trimmed.LastIndexOfAny(new[] { '\\', '/' });
-            var fileName = slash >= 0 ? trimmed.Substring(slash + 1) : trimmed;
-            if (String.IsNullOrEmpty(fileName)) return Other;
-            int dot = fileName.LastIndexOf('.');
-            if (dot <= 0 || dot >= fileName.Length - 1) return Other;
-            var ext = fileName.Substring(dot);
+            int dot = trimmed.LastIndexOf('.');
+            if (dot <= 0 || dot >= trimmed.Length - 1 ||
+                dot <= Math.Max(trimmed.LastIndexOf('\\'), trimmed.LastIndexOf('/')) + 1) return Other;
+            var ext = trimmed.Substring(dot);
             string category;
             return ExtensionMap.TryGetValue(ext, out category) ? category : Other;
         }
@@ -67,7 +68,7 @@ namespace DiskDesk
             if (files == null) return result;
 
             var totals = new Dictionary<string, LargeFileCategorySummary>(StringComparer.Ordinal);
-            long totalBytes = 0;
+            decimal totalBytes = 0;
             foreach (var row in files)
             {
                 if (row == null) continue;
@@ -86,7 +87,7 @@ namespace DiskDesk
 
             foreach (var entry in totals.Values)
             {
-                entry.SharePercent = totalBytes > 0 ? entry.Bytes * 100.0 / totalBytes : 0.0;
+                entry.SharePercent = totalBytes > 0 ? (double)(entry.Bytes * 100m / totalBytes) : 0.0;
                 result.Add(entry);
             }
 

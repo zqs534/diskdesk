@@ -114,6 +114,7 @@ namespace DiskDesk
     internal sealed class CleanupAuditLog
     {
         public const int MaxEntries = 200;
+        internal const int MaxDocumentBytes = 16 * 1024 * 1024;
         private const int MaxDetailsPerEntry = 50;
         private const int LockRetryCount = 15;
         private const int LockRetryDelayMs = 40;
@@ -131,10 +132,10 @@ namespace DiskDesk
             if (entry == null) return null;
             try
             {
-                EnsureSafeTargetPath();
-                EnsureParentDirectory();
+                using (LocalDataGuard.PinParents(FilePath, true))
                 using (AcquireLock())
                 {
+                    FileIdentity? before = ReadTargetIdentity();
                     var normalized = NormalizeEntry(entry);
                     string archive = null;
                     List<CleanupAuditEntry> list;
@@ -143,17 +144,18 @@ namespace DiskDesk
                     {
                         if (!(error is SerializationException || error is System.Xml.XmlException ||
                             error is InvalidDataContractException)) throw;
-                        EnsureSafeTargetPath();
+                        VerifyTargetUnchanged(before);
                         archive = FilePath + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture)
                             + "-" + Guid.NewGuid().ToString("N") + ".bak";
                         File.Move(FilePath, archive);
+                        before = null;
                         list = new List<CleanupAuditEntry>();
                     }
                     list.Insert(0, normalized);
                     list.Sort((a, b) => String.Compare(b.TimestampUtc ?? "", a.TimestampUtc ?? "", StringComparison.Ordinal));
                     if (list.Count > MaxEntries)
                         list.RemoveRange(MaxEntries, list.Count - MaxEntries);
-                    WriteAtomicCore(list);
+                    WriteAtomicCore(list, before);
                     if (archive != null) return "原清理日志损坏，已归档至 " + archive;
                 }
                 return null;
@@ -169,40 +171,11 @@ namespace DiskDesk
             warning = null;
             try
             {
-                if (Directory.Exists(FilePath))
-                {
-                    warning = "清理审计日志路径被目录占用：" + FilePath;
-                    return new CleanupAuditEntry[0];
-                }
-                if (!File.Exists(FilePath))
-                    return new CleanupAuditEntry[0];
-                EnsureSafeTargetPath();
-                List<CleanupAuditEntry> list;
-                FileStream lockStream = null;
-                try
-                {
-                    lockStream = AcquireLock();
-                }
-                catch (UnauthorizedAccessException)
-                {
-                    lockStream = null;
-                }
-                if (lockStream != null)
-                {
-                    using (lockStream)
-                    {
-                        list = ReadCore(FileShare.Read);
-                    }
-                }
-                else
-                {
-                    list = ReadCore(FileShare.ReadWrite);
-                }
-                list.Sort((a, b) => String.Compare(b.TimestampUtc ?? "", a.TimestampUtc ?? "", StringComparison.Ordinal));
-                if (list.Count > MaxEntries)
-                    list.RemoveRange(MaxEntries, list.Count - MaxEntries);
-                return list.AsReadOnly();
+                using (LocalDataGuard.PinParents(FilePath, false))
+                    return ReadPinned();
             }
+            catch (FileNotFoundException) { return new CleanupAuditEntry[0]; }
+            catch (DirectoryNotFoundException) { return new CleanupAuditEntry[0]; }
             catch (Exception error)
             {
                 warning = "读取清理审计日志失败：" + error.Message;
@@ -210,15 +183,47 @@ namespace DiskDesk
             }
         }
 
+        private IReadOnlyList<CleanupAuditEntry> ReadPinned()
+        {
+            if (!ReadTargetIdentity().HasValue) return new CleanupAuditEntry[0];
+            List<CleanupAuditEntry> list;
+            IDisposable lockStream = null;
+            try
+            {
+                lockStream = AcquireLock();
+            }
+            catch (UnauthorizedAccessException)
+            {
+                lockStream = null;
+            }
+            if (lockStream != null)
+            {
+                using (lockStream)
+                {
+                    list = ReadCore(FileShare.Read);
+                }
+            }
+            else
+            {
+                list = ReadCore(FileShare.ReadWrite);
+            }
+            list.Sort((a, b) => String.Compare(b.TimestampUtc ?? "", a.TimestampUtc ?? "", StringComparison.Ordinal));
+            if (list.Count > MaxEntries)
+                list.RemoveRange(MaxEntries, list.Count - MaxEntries);
+            return list.AsReadOnly();
+        }
+
         public string TryClear()
         {
             try
             {
-                EnsureSafeTargetPath();
-                EnsureParentDirectory();
+                using (LocalDataGuard.PinParents(FilePath, true))
                 using (AcquireLock())
                 {
-                    WriteAtomicCore(new List<CleanupAuditEntry>());
+                    // Validate the format before explicitly clearing an existing document.
+                    FileIdentity? before = ReadTargetIdentity();
+                    ReadCore(FileShare.Read);
+                    WriteAtomicCore(new List<CleanupAuditEntry>(), before);
                 }
                 return null;
             }
@@ -228,56 +233,54 @@ namespace DiskDesk
             }
         }
 
-        private void EnsureSafeTargetPath()
+        private void VerifyTargetUnchanged(FileIdentity? before)
         {
-            if (Directory.Exists(FilePath))
-                throw new IOException("审计日志路径为已存在的目录：" + FilePath);
-            if (File.Exists(FilePath) && (File.GetAttributes(FilePath) & FileAttributes.ReparsePoint) != 0)
-                throw new IOException("审计日志路径不能为重解析点：" + FilePath);
-            var parent = Path.GetDirectoryName(FilePath);
-            if (!String.IsNullOrEmpty(parent) && Directory.Exists(parent) &&
-                (File.GetAttributes(parent) & FileAttributes.ReparsePoint) != 0)
-                throw new IOException("审计日志父目录不能为重解析点：" + parent);
+            var current = ReadTargetIdentity();
+            if (before.HasValue != current.HasValue || (before.HasValue && !before.Value.Matches(current.Value)))
+                throw new IOException("清理日志在写入期间发生变化，已保留当前文件。");
         }
 
-        private void EnsureParentDirectory()
+        private FileIdentity? ReadTargetIdentity()
         {
-            var parent = Path.GetDirectoryName(FilePath);
-            if (String.IsNullOrEmpty(parent)) return;
-            if (File.Exists(parent))
-                throw new IOException("审计日志父路径为文件：" + parent);
-            if (!Directory.Exists(parent))
-                Directory.CreateDirectory(parent);
-            if ((File.GetAttributes(parent) & FileAttributes.ReparsePoint) != 0)
-                throw new IOException("审计日志父目录不能为重解析点：" + parent);
+            uint attrs;
+            try { attrs = CopyObject.GetRawAttributes(FilePath); }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+            if (!CleanupAttributes.ArtifactFile(attrs)) throw new IOException("审计日志不是普通本地文件。");
+            FileIdentity id;
+            long allocated;
+            if (!FileIdentity.ReadLocalAllocation(FilePath, out id, out allocated))
+                throw new IOException("无法核实审计日志的路径、链接或数据流。");
+            return id;
         }
 
-        private FileStream AcquireLock()
+        private IDisposable AcquireLock()
         {
-            var lockPath = FilePath + ".lock";
-            for (int attempt = 0; attempt < LockRetryCount; attempt++)
+            for (int attempt = 0; ; attempt++)
             {
-                try
+                try { return FileIdentity.OpenLocalLock(FilePath + ".lock"); }
+                catch (IOException error)
                 {
-                    return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-                }
-                catch (IOException)
-                {
-                    if (attempt == LockRetryCount - 1) throw;
+                    var native = error.InnerException as System.ComponentModel.Win32Exception;
+                    if (native == null || (native.NativeErrorCode != 32 && native.NativeErrorCode != 33) ||
+                        attempt >= LockRetryCount - 1) throw;
                     Thread.Sleep(LockRetryDelayMs);
                 }
             }
-            return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         }
 
         private List<CleanupAuditEntry> ReadCore(FileShare share)
         {
-            if (!File.Exists(FilePath)) return new List<CleanupAuditEntry>();
-            using (var stream = new FileStream(FilePath, FileMode.Open, FileAccess.Read, share))
+            if (!ReadTargetIdentity().HasValue) return new List<CleanupAuditEntry>();
+            using (var stream = FileIdentity.OpenLocalDataRead(FilePath, share))
             {
                 if (stream.Length == 0) throw new SerializationException("清理日志为空。");
+                if (stream.Length > MaxDocumentBytes)
+                    throw new InvalidDataException("清理日志超过 16 MiB，已保留原文件。");
                 var serializer = new DataContractJsonSerializer(typeof(CleanupAuditDocument));
                 var doc = (CleanupAuditDocument)serializer.ReadObject(stream);
+                if (doc != null && doc.SchemaVersion != 1)
+                    throw new InvalidDataException("无法识别清理日志版本，已保留原文件。");
                 if (doc == null || doc.Entries == null) throw new SerializationException("清理日志缺少记录。");
                 var clean = new List<CleanupAuditEntry>(doc.Entries.Count);
                 foreach (var item in doc.Entries)
@@ -290,7 +293,7 @@ namespace DiskDesk
             }
         }
 
-        private void WriteAtomicCore(List<CleanupAuditEntry> entries)
+        private void WriteAtomicCore(List<CleanupAuditEntry> entries, FileIdentity? before)
         {
             var doc = new CleanupAuditDocument
             {
@@ -301,36 +304,46 @@ namespace DiskDesk
             using (var memory = new MemoryStream())
             {
                 new DataContractJsonSerializer(typeof(CleanupAuditDocument)).WriteObject(memory, doc);
+                if (memory.Length > MaxDocumentBytes)
+                    throw new InvalidDataException("写入后清理日志将超过 16 MiB，已保留原文件。");
                 payload = memory.ToArray();
             }
 
             var tempPath = FilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            bool moved = false;
-            try
+            CopyObject created;
+            using (var stream = new FileStream(tempPath, FileMode.CreateNew,
+                System.Security.AccessControl.FileSystemRights.Modify, FileShare.None, 4096, FileOptions.None))
             {
-                using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                try
                 {
+                    created = CopyObject.ReadStream(stream, tempPath);
+                    if (created.Links != 1 || !FileIdentity.SingleStream(stream.SafeFileHandle))
+                        throw new IOException("无法核实审计日志临时文件。");
                     stream.Write(payload, 0, payload.Length);
                     stream.Flush(true);
                 }
-                if (File.Exists(FilePath))
+                catch
                 {
-                    File.Replace(tempPath, FilePath, null, true);
+                    CopyObject.DiscardStagedReceipt(stream, tempPath);
+                    throw;
                 }
-                else
-                {
-                    File.Move(tempPath, FilePath);
-                }
-                moved = true;
             }
-            finally
+            try
             {
-                if (!moved && File.Exists(tempPath))
-                {
-                    try { File.Delete(tempPath); }
-                    catch (IOException) { }
-                    catch (UnauthorizedAccessException) { }
-                }
+                VerifyTargetUnchanged(before);
+                var staged = CopyObject.ReadPath(tempPath, false);
+                FileIdentity id;
+                long allocated;
+                if (!staged.SameObject(created) || !FileIdentity.ReadLocalAllocation(tempPath, out id, out allocated) ||
+                    id.Bytes != payload.Length) throw new IOException("审计日志临时文件发生变化。");
+                // Keep ReplaceFile's destination permissions and atomic metadata handling.
+                if (before.HasValue) File.Replace(tempPath, FilePath, null, true);
+                else File.Move(tempPath, FilePath);
+            }
+            catch
+            {
+                CopyObject.DiscardOwnedDraft(tempPath, created);
+                throw;
             }
         }
 

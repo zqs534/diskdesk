@@ -64,14 +64,16 @@ namespace DiskDesk
 
         public bool Contains(string file)
         {
+            if (String.IsNullOrEmpty(file) || DiskScanner.LocalScanPath(file) != file ||
+                !DiskScanner.IsWithin(Path, file)) return false;
             if (Kind == CleanupSourceKind.GpuShaderCache)
                 return GpuShaderCache.AllowedInSource(Path, file);
             if (Kind == CleanupSourceKind.DevToolCache)
                 return DevToolCache.AllowedInSource(Path, file);
             if (Kind == CleanupSourceKind.UpdaterCache)
                 return UpdaterCache.AllowedInSource(Path, file);
-            return IsCache ? String.Equals(System.IO.Path.GetDirectoryName(file), Path, StringComparison.OrdinalIgnoreCase)
-                : file.StartsWith(Path.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
+            return !IsCache || String.Equals(DiskScanner.LocalParent(file), DiskScanner.LocalScanPath(Path),
+                StringComparison.OrdinalIgnoreCase);
         }
     }
 
@@ -79,7 +81,9 @@ namespace DiskDesk
     {
         public readonly CleanupSource Source;
         public readonly FileIdentity Identity;
-        public readonly byte[] RecycleId;
+        private readonly byte[] recycleId;
+        public bool IsRecycleItem { get { return recycleId != null; } }
+        internal byte[] RecycleId { get { return recycleId == null ? null : (byte[])recycleId.Clone(); } }
         public readonly bool IsDirectory;
         internal readonly string DirectoryKey;
         public string Name { get; private set; }
@@ -99,7 +103,7 @@ namespace DiskDesk
             Path = path;
             Location = location ?? path;
             Identity = identity;
-            RecycleId = recycleId;
+            this.recycleId = recycleId == null ? null : (byte[])recycleId.Clone();
             IsDirectory = isDirectory;
             DirectoryKey = directoryKey;
         }
@@ -130,7 +134,15 @@ namespace DiskDesk
             Files = new List<CleanupFile>(files).AsReadOnly();
             Notes = new List<string>(notes).AsReadOnly();
             Excluded = excluded;
-            Bytes = Files.Sum(file => file.Bytes);
+            // Validate the maximum possible selection before rehearsal or any destructive operation.
+            long bytes = 0;
+            foreach (var file in Files)
+            {
+                if (file == null || file.Source == null || String.IsNullOrEmpty(file.Path))
+                    throw new InvalidDataException("清理预览包含无效的候选项。");
+                bytes = DiskScanner.AddBytes(bytes, file.Bytes);
+            }
+            Bytes = bytes;
             TempAgeDays = tempAgeDays;
             TempSourcePath = tempSourcePath;
             TempCutoffFileTime = tempCutoffFileTime;
@@ -235,7 +247,7 @@ namespace DiskDesk
                 var summary = scanner.MeasureCandidate(drive, source.Path, sourceCutoff, token, constructCandidate: path =>
                 {
                     FileIdentity ignored;
-                    return !protectedPaths.Contains(path) && FileIdentity.Read(path, out ignored);
+                    return !protectedPaths.Contains(path) && source.Contains(path) && FileIdentity.Read(path, out ignored);
                 });
                 long emptyDirCount = 0;
                 if (isTemp)
@@ -250,6 +262,7 @@ namespace DiskDesk
                     }
                 }
                 if (summary.Note != null) preview.Notes.Add(source.Name + "：" + summary.Note);
+                if (summary.Count > Int64.MaxValue - emptyDirCount) throw new IOException("清理项数量超出统计范围。");
                 if (summary.Count + emptyDirCount != 0)
                     preview.Items.Add(new CleanupItem
                     {
@@ -281,8 +294,7 @@ namespace DiskDesk
                         FileIdentity ignored;
                         return !protectedPaths.Contains(path) && source.Contains(path) && FileIdentity.Read(path, out ignored, CacheFormat.None);
                     });
-                    gpu.Count += summary.Count;
-                    gpu.Bytes += summary.Bytes;
+                    AddMeasurement(gpu, summary);
                     if (summary.Note != null) preview.Notes.Add(source.Name + "：" + summary.Note);
                 }
                 if (gpu.Count != 0) preview.Items.Add(gpu);
@@ -299,8 +311,7 @@ namespace DiskDesk
                         FileIdentity ignored;
                         return !protectedPaths.Contains(path) && source.Contains(path) && FileIdentity.Read(path, out ignored, CacheFormat.None);
                     });
-                    devTools.Count += summary.Count;
-                    devTools.Bytes += summary.Bytes;
+                    AddMeasurement(devTools, summary);
                     if (summary.Note != null) preview.Notes.Add(source.Name + "：" + summary.Note);
                 }
                 if (devTools.Count != 0) preview.Items.Add(devTools);
@@ -317,8 +328,7 @@ namespace DiskDesk
                         FileIdentity ignored;
                         return !protectedPaths.Contains(path) && source.Contains(path) && FileIdentity.Read(path, out ignored, CacheFormat.None);
                     });
-                    updaters.Count += summary.Count;
-                    updaters.Bytes += summary.Bytes;
+                    AddMeasurement(updaters, summary);
                     if (summary.Note != null) preview.Notes.Add(source.Name + "：" + summary.Note);
                 }
                 if (updaters.Count != 0) preview.Items.Add(updaters);
@@ -348,6 +358,15 @@ namespace DiskDesk
             return preview;
         }
 
+        internal static void AddMeasurement(CleanupItem group, DiskScanner.CandidateMeasurement measurement)
+        {
+            if (measurement.Count < 0 || group.Count < 0 || measurement.Count > Int64.MaxValue - group.Count)
+                throw new IOException("缓存文件数量超出统计范围，已停止预览。");
+            var bytes = DiskScanner.AddBytes(group.Bytes, measurement.Bytes);
+            group.Count += measurement.Count;
+            group.Bytes = bytes;
+        }
+
         private void MeasureVerifiedCacheGroup(IEnumerable<CleanupSource> cacheSources, CleanupItem group, List<string> notes, CancellationToken token, DirectoryProtection protectedPaths)
         {
             foreach (var source in cacheSources)
@@ -367,8 +386,7 @@ namespace DiskDesk
                         FileIdentity ignored;
                         return !protectedPaths.Contains(path) && FileIdentity.Read(path, out ignored, format);
                     });
-                group.Count += summary.Count;
-                group.Bytes += summary.Bytes;
+                AddMeasurement(group, summary);
                 if (summary.Note != null) notes.Add(source.Name + "：" + summary.Note);
             }
         }
@@ -403,7 +421,11 @@ namespace DiskDesk
                 var deadlineFileTime = deadline.ToFileTimeUtc();
                 ChromiumCache.BlockCacheOwnership ownership = null;
                 bool hasOwnership = source.IsCache && ChromiumCache.TryReadBlockOwnership(source.Path, out ownership);
-                if (hasOwnership && ownership != null) blockOwnerships[source.Path] = ownership;
+                if (hasOwnership && ownership != null)
+                {
+                    blockOwnerships[source.Path] = ownership;
+                    if (ownership.ExcludedRankings) excludedCacheDirs.Add(source.Path);
+                }
                 var summary = scanner.MeasureCandidate(drive, source.Path, deadline, token, path =>
                 {
                     var format = source.IsCache ? ChromiumCache.Format(path) : CacheFormat.None;
@@ -491,6 +513,7 @@ namespace DiskDesk
             if (format == CacheFormat.None) return false;
             if (!ChromiumCache.IsBlockCacheFormat(format)) return true;
             if (!hasOwnership || ownership == null) return false;
+            if (format == CacheFormat.BlockData) return ownership.BlockIdentities.ContainsKey(path);
             return format != CacheFormat.BlockExternal || ownership.ContainsExternal(path);
         }
 
@@ -507,8 +530,8 @@ namespace DiskDesk
             Dictionary<string, string> ancestorKeys)
         {
             if (String.IsNullOrWhiteSpace(tempSourcePath) || String.IsNullOrWhiteSpace(filePath)) return;
-            var tempRootNorm = Path.GetFullPath(tempSourcePath).TrimEnd('\\');
-            var dir = Path.GetDirectoryName(filePath);
+            var tempRootNorm = DiskScanner.LocalScanPath(tempSourcePath).TrimEnd('\\');
+            var dir = DiskScanner.LocalParent(filePath);
             while (!String.IsNullOrEmpty(dir))
             {
                 dir = dir.TrimEnd('\\');
@@ -520,7 +543,7 @@ namespace DiskDesk
                     string key;
                     if (FileIdentity.TryReadSafeEmptyDirectoryKey(dir, out key)) ancestorKeys[dir] = key;
                 }
-                dir = Path.GetDirectoryName(dir);
+                dir = DiskScanner.LocalParent(dir);
             }
         }
 
@@ -592,7 +615,7 @@ namespace DiskDesk
                 if (file.IsDirectory)
                 {
                     if (protectedPaths.Contains(file.Path)) reason = "迁移或回滚目录受保护";
-                    else if (!String.Equals(Path.GetPathRoot(file.Path), drive, StringComparison.OrdinalIgnoreCase) || !file.Source.Contains(file.Path))
+                    else if (!DiskScanner.IsWithin(drive, file.Path) || !file.Source.Contains(file.Path))
                         reason = "目录已超出本次清理范围";
                     else reason = FileIdentity.VerifySafeEmptyDirectory(file.Path, file.DirectoryKey, plan.TempCutoffFileTime);
                 }
@@ -701,8 +724,8 @@ namespace DiskDesk
                         }
                         if (message == null)
                         {
-                            Func<string> check = () => DirectoryProtection.BeforeDelete(protection, file.Path);
-                            message = file.RecycleId != null ? (check() ?? RecycleItems.Delete(file)) : FileIdentity.Delete(file, format, check);
+                            Func<string> check = () => DirectoryProtection.BeforeDelete(protection, file.Path, token);
+                            message = file.IsRecycleItem ? RecycleItems.Delete(file, check, token) : FileIdentity.Delete(file, format, check);
                         }
                     }
                     catch (ProtectionFailureException) { throw; }
@@ -724,8 +747,8 @@ namespace DiskDesk
                         }
                         if (String.Equals(file.Source.Id, "temp", StringComparison.Ordinal) && !String.IsNullOrWhiteSpace(plan.TempSourcePath))
                         {
-                            var tempRootNorm = Path.GetFullPath(plan.TempSourcePath).TrimEnd('\\');
-                            var dir = Path.GetDirectoryName(file.Path);
+                            var tempRootNorm = DiskScanner.LocalScanPath(plan.TempSourcePath).TrimEnd('\\');
+                            var dir = DiskScanner.LocalParent(file.Path);
                             while (!String.IsNullOrEmpty(dir))
                             {
                                 dir = dir.TrimEnd('\\');
@@ -735,7 +758,7 @@ namespace DiskDesk
                                 string ancestorKey;
                                 if (plan.TempAncestorKeys.TryGetValue(dir, out ancestorKey) && !String.IsNullOrEmpty(ancestorKey))
                                     emptiedTempAncestors[dir] = ancestorKey;
-                                dir = Path.GetDirectoryName(dir);
+                                dir = DiskScanner.LocalParent(dir);
                             }
                         }
                     }
@@ -749,7 +772,7 @@ namespace DiskDesk
                             failedNonIndex[file.Source.Path] = prevFail + 1;
                         }
                         if (result.Details.Count < 250)
-                            result.Details.Add(message + " · " + (file.RecycleId == null ? file.Path : file.Group + " / " + file.Name));
+                            result.Details.Add(message + " · " + (!file.IsRecycleItem ? file.Path : file.Group + " / " + file.Name));
                     }
                     if (progress != null && (i == 0 || (i + 1) % 64 == 0 || i + 1 == approvedFiles.Count)) progress(i + 1, approvedFiles.Count);
                 }
@@ -769,13 +792,13 @@ namespace DiskDesk
                         bool deletedDir = false;
                         if (latestProtection.Contains(dirItem.Path))
                             reason = "迁移或回滚目录受保护";
-                        else if (!String.Equals(Path.GetPathRoot(dirItem.Path), drive, StringComparison.OrdinalIgnoreCase) ||
+                        else if (!DiskScanner.IsWithin(drive, dirItem.Path) ||
                             !dirItem.Source.Contains(dirItem.Path))
                             reason = "目录已超出本次清理范围";
                         else
                         {
                             deletedDir = FileIdentity.DeleteEmptyDirectoryByHandle(dirItem.Path, dirItem.DirectoryKey,
-                                plan.TempCutoffFileTime, () => DirectoryProtection.BeforeDelete(protection, dirItem.Path), out reason);
+                                plan.TempCutoffFileTime, () => DirectoryProtection.BeforeDelete(protection, dirItem.Path, token), out reason);
                         }
                         dirProcessed++;
                         if (deletedDir)
@@ -814,7 +837,7 @@ namespace DiskDesk
                         }
                         string reason;
                         if (FileIdentity.DeleteEmptyDirectoryByHandle(kv.Key, kv.Value, null,
-                            () => DirectoryProtection.BeforeDelete(protection, kv.Key), out reason))
+                            () => DirectoryProtection.BeforeDelete(protection, kv.Key, token), out reason))
                         {
                             result.DeletedDirectories++;
                             deletedDirPaths.Add(kv.Key);
@@ -897,10 +920,11 @@ namespace DiskDesk
         {
             format = CacheFormat.None;
             if (protectedPaths.Contains(file.Path)) return "迁移或回滚目录受保护";
-            if (!String.Equals(Path.GetPathRoot(file.Path), drive, StringComparison.OrdinalIgnoreCase) || !file.Source.Contains(file.Path))
+            if (!DiskScanner.IsWithin(drive, file.Path) || !file.Source.Contains(file.Path))
                 return "文件已超出本次清理范围";
-            if (file.RecycleId != null)
-                return file.Source == recycle ? null : "回收站项目不在本次清理范围";
+            if (file.IsRecycleItem)
+                return file.Source == recycle && RecycleItems.ValidIdentifier(file.RecycleId)
+                    ? null : "回收站标识无效或不在本次清理范围";
             if (file.Source.Kind == CleanupSourceKind.GpuShaderCache)
             {
                 return GpuSources().Any(gpu => String.Equals(gpu.Path, file.Source.Path, StringComparison.OrdinalIgnoreCase))
@@ -997,6 +1021,7 @@ namespace DiskDesk
         private const uint ReadData = 0x1;
         private const uint DeleteAccess = 0x10000;
         private const uint OpenReparsePoint = 0x00200000;
+        private const uint OpenNoRecall = 0x00100000;
         private const uint BackupSemantics = 0x02000000;
         private const uint ShareAll = 7;
         private const uint OpenExisting = 3;
@@ -1020,7 +1045,7 @@ namespace DiskDesk
         {
             bool needsHeader = format != CacheFormat.None && format != CacheFormat.BlockExternal;
             uint access = ReadAttributes | (needsHeader ? ReadData : 0);
-            using (var handle = CreateFile(NativePath(path), access, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            using (var handle = CreateFile(NativePath(path), access, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint | OpenNoRecall, IntPtr.Zero))
                 return Inspect(handle, path, out identity) && SingleStream(handle) && IsCacheFile(handle, format, path, identity.Bytes);
         }
 
@@ -1028,7 +1053,7 @@ namespace DiskDesk
         {
             physicalKey = null;
             links = 0;
-            using (var handle = CreateFile(NativePath(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            using (var handle = CreateFile(NativePath(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint | OpenNoRecall, IntPtr.Zero))
             {
                 if (!InspectWithLinks(handle, path, false, out identity, out links) || !SingleStream(handle)) return false;
                 physicalKey = identity.PhysicalKey;
@@ -1041,7 +1066,7 @@ namespace DiskDesk
             identity = default(FileIdentity);
             links = 0;
             reason = null;
-            using (var handle = CreateFile(NativePath(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            using (var handle = CreateFile(NativePath(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint | OpenNoRecall, IntPtr.Zero))
             {
                 if (handle.IsInvalid)
                 {
@@ -1069,7 +1094,7 @@ namespace DiskDesk
 
         public static string VerifyArtifactUnchanged(string path, FileIdentity expected)
         {
-            using (var handle = CreateFile(NativePath(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            using (var handle = CreateFile(NativePath(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint | OpenNoRecall, IntPtr.Zero))
             {
                 if (handle.IsInvalid) return Reason(Marshal.GetLastWin32Error());
                 FileIdentity current;
@@ -1084,7 +1109,7 @@ namespace DiskDesk
         public static string DeleteArtifactVerified(string path, FileIdentity expected, out long deletedBytes, Func<string> check)
         {
             deletedBytes = 0;
-            using (var handle = CreateFile(NativePath(path), ReadAttributes | DeleteAccess, 0, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            using (var handle = CreateFile(NativePath(path), ReadAttributes | DeleteAccess, 0, IntPtr.Zero, OpenExisting, OpenReparsePoint | OpenNoRecall, IntPtr.Zero))
             {
                 if (handle.IsInvalid) return Reason(Marshal.GetLastWin32Error());
                 FileIdentity current;
@@ -1111,20 +1136,23 @@ namespace DiskDesk
 
         public static FileStream OpenVerifiedReadStream(string path, FileIdentity expected)
         {
-            var handle = CreateFile(NativePath(path), ReadAttributes | ReadData, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero);
-            if (handle.IsInvalid)
+            var handle = CreateFile(NativePath(path), ReadAttributes | ReadData, ShareAll, IntPtr.Zero,
+                OpenExisting, OpenReparsePoint | OpenNoRecall, IntPtr.Zero);
+            bool transferred = false;
+            try
             {
-                handle.Dispose();
-                return null;
+                FileIdentity current;
+                uint links;
+                if (!InspectWithLinks(handle, path, false, out current, out links) ||
+                    !current.Matches(expected) || !SingleStream(handle)) return null;
+                var stream = new FileStream(handle, FileAccess.Read, 65536, false);
+                transferred = true;
+                return stream;
             }
-            FileIdentity current;
-            uint links;
-            if (!InspectWithLinks(handle, path, false, out current, out links) || !current.Matches(expected))
+            finally
             {
-                handle.Dispose();
-                return null;
+                if (!transferred) handle.Dispose();
             }
-            return new FileStream(handle, FileAccess.Read, 65536, false);
         }
 
         // Only readers may share this handle. Keep it open through the entire group's deletions.
@@ -1133,7 +1161,7 @@ namespace DiskDesk
             token.ThrowIfCancellationRequested();
             if (digest == null || digest.Length != 32) return null;
             var handle = CreateFile(NativePath(path), ReadAttributes | ReadData, (uint)FileShare.Read,
-                IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero);
+                IntPtr.Zero, OpenExisting, OpenReparsePoint | OpenNoRecall, IntPtr.Zero);
             bool pinned = false;
             try
             {
@@ -1153,14 +1181,15 @@ namespace DiskDesk
         public static string VerifyUnchanged(string path, FileIdentity expected, byte[] expectedSha256, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            uint access = ReadAttributes | (expectedSha256 != null ? ReadData : 0);
-            using (var handle = CreateFile(NativePath(path), access, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            if (expectedSha256 == null || expectedSha256.Length != 32) return "缺少有效的重复文件摘要";
+            uint access = ReadAttributes | ReadData;
+            using (var handle = CreateFile(NativePath(path), access, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint | OpenNoRecall, IntPtr.Zero))
             {
                 if (handle.IsInvalid) return Reason(Marshal.GetLastWin32Error());
                 FileIdentity current;
                 if (!Inspect(handle, path, out current) || !current.Matches(expected))
                     return "路径或文件自扫描后已变化";
-                if (expectedSha256 != null && !VerifyHandleSha256(handle, expectedSha256, token))
+                if (!VerifyHandleSha256(handle, expectedSha256, token))
                     return "文件内容自扫描后已变化";
             }
             return null;
@@ -1169,17 +1198,19 @@ namespace DiskDesk
         public static string DeleteVerified(string path, FileIdentity expected, byte[] expectedSha256, CancellationToken token, Func<string> check)
         {
             token.ThrowIfCancellationRequested();
-            uint access = ReadAttributes | DeleteAccess | (expectedSha256 != null ? ReadData : 0);
-            using (var handle = CreateFile(NativePath(path), access, 0, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            if (expectedSha256 == null || expectedSha256.Length != 32) return "缺少有效的重复文件摘要";
+            uint access = ReadAttributes | DeleteAccess | ReadData;
+            using (var handle = CreateFile(NativePath(path), access, 0, IntPtr.Zero, OpenExisting, OpenReparsePoint | OpenNoRecall, IntPtr.Zero))
             {
                 if (handle.IsInvalid) return Reason(Marshal.GetLastWin32Error());
                 FileIdentity current;
                 if (!Inspect(handle, path, out current) || !current.Matches(expected))
                     return "路径或文件自预览后已变化";
-                if (expectedSha256 != null && !VerifyHandleSha256(handle, expectedSha256, token))
+                if (!VerifyHandleSha256(handle, expectedSha256, token))
                     return "文件内容已变化或读取失败";
                 token.ThrowIfCancellationRequested();
                 var stop = check();
+                token.ThrowIfCancellationRequested();
                 if (stop != null) return stop;
                 byte delete = 1;
                 if (!SetFileInformationByHandle(handle, 4, ref delete, 1))
@@ -1192,7 +1223,7 @@ namespace DiskDesk
         {
             bool needsHeader = format != CacheFormat.None && format != CacheFormat.BlockExternal;
             uint access = ReadAttributes | DeleteAccess | (needsHeader ? ReadData : 0);
-            using (var handle = CreateFile(NativePath(file.Path), access, 0, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            using (var handle = CreateFile(NativePath(file.Path), access, 0, IntPtr.Zero, OpenExisting, OpenReparsePoint | OpenNoRecall, IntPtr.Zero))
             {
                 FileIdentity current;
                 if (handle.IsInvalid) return Reason(Marshal.GetLastWin32Error());
@@ -1214,7 +1245,7 @@ namespace DiskDesk
         {
             data = null;
             identity = default(FileIdentity);
-            using (var handle = CreateFile(NativePath(path), ReadAttributes | ReadData, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            using (var handle = CreateFile(NativePath(path), ReadAttributes | ReadData, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint | OpenNoRecall, IntPtr.Zero))
             {
                 if (!Inspect(handle, path, out identity) || !SingleStream(handle)) return false;
                 if (identity.Bytes <= 0 || identity.Bytes > maxBytes) return false;
@@ -1245,7 +1276,7 @@ namespace DiskDesk
         {
             header = null;
             identity = default(FileIdentity);
-            using (var handle = CreateFile(NativePath(path), ReadAttributes | ReadData, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero))
+            using (var handle = CreateFile(NativePath(path), ReadAttributes | ReadData, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint | OpenNoRecall, IntPtr.Zero))
             {
                 if (!Inspect(handle, path, out identity) || !SingleStream(handle)) return false;
                 if (identity.Bytes < headerBytes || headerBytes <= 0) return false;
@@ -1271,6 +1302,16 @@ namespace DiskDesk
             }
         }
 
+        internal static bool IsPlainDirectory(string path)
+        {
+            using (var handle = CreateFile(NativePath(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting,
+                OpenReparsePoint | BackupSemantics | OpenNoRecall, IntPtr.Zero))
+            {
+                CopyObject stamp;
+                return CopyObject.ReadHandle(handle, true, out stamp) && ExactFinalPath(handle, path) && DirectoryStreamsSafe(handle);
+            }
+        }
+
         internal static bool TryReadSafeEmptyDirectoryKey(string path, out string key)
         {
             long ignoredWrite;
@@ -1281,7 +1322,7 @@ namespace DiskDesk
         {
             key = null;
             lastWriteFileTime = 0;
-            using (var handle = CreateFile(NativePath(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint | BackupSemantics, IntPtr.Zero))
+            using (var handle = CreateFile(NativePath(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint | BackupSemantics | OpenNoRecall, IntPtr.Zero))
             {
                 ByHandle data;
                 if (handle.IsInvalid || !GetFileInformationByHandle(handle, out data)) return false;
@@ -1300,7 +1341,7 @@ namespace DiskDesk
         internal static string VerifySafeEmptyDirectory(string path, string expectedKey, long maxLastWriteFileTime)
         {
             if (String.IsNullOrEmpty(expectedKey)) return "缺少目录身份标识，已跳过";
-            using (var handle = CreateFile(NativePath(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint | BackupSemantics, IntPtr.Zero))
+            using (var handle = CreateFile(NativePath(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting, OpenReparsePoint | BackupSemantics | OpenNoRecall, IntPtr.Zero))
             {
                 ByHandle data;
                 if (handle.IsInvalid) return Reason(Marshal.GetLastWin32Error());
@@ -1316,13 +1357,8 @@ namespace DiskDesk
                 CopyObject current;
                 if (!CopyObject.ReadHandle(handle, true, out current) || current.Key != expectedKey)
                     return "目录身份已变化，已安全保留";
+                if (!DiskScanner.IsEmptyLocalDirectory(path)) return "目录内已存在内容或无法确认目录为空，已安全保留";
             }
-            try
-            {
-                if (Directory.EnumerateFileSystemEntries(path).Any()) return "目录内已存在内容，已安全保留";
-            }
-            catch (IOException) { return "无法核实目录是否为空，已安全保留"; }
-            catch (UnauthorizedAccessException) { return "无法核实目录是否为空，已安全保留"; }
             return null;
         }
 
@@ -1334,7 +1370,7 @@ namespace DiskDesk
                 reason = "缺少目录身份标识，已安全跳过";
                 return false;
             }
-            using (var handle = CreateFile(NativePath(path), ReadAttributes | DeleteAccess, 0, IntPtr.Zero, OpenExisting, OpenReparsePoint | BackupSemantics, IntPtr.Zero))
+            using (var handle = CreateFile(NativePath(path), ReadAttributes | DeleteAccess, 0, IntPtr.Zero, OpenExisting, OpenReparsePoint | BackupSemantics | OpenNoRecall, IntPtr.Zero))
             {
                 ByHandle data;
                 if (handle.IsInvalid)
@@ -1450,15 +1486,92 @@ namespace DiskDesk
 
         internal static bool SingleStream(SafeFileHandle handle)
         {
+            long ignored;
+            return SingleStream(handle, out ignored);
+        }
+
+        private static bool SingleStream(SafeFileHandle handle, out long allocated)
+        {
+            allocated = 0;
             var data = new byte[512];
-            return StreamInfo(handle, 7, data, data.Length) && BitConverter.ToInt32(data, 0) == 0 &&
-                BitConverter.ToInt32(data, 4) == 14 && Encoding.Unicode.GetString(data, 24, 14) == "::$DATA";
+            if (!StreamInfo(handle, 7, data, data.Length) || BitConverter.ToInt32(data, 0) != 0 ||
+                BitConverter.ToInt32(data, 4) != 14 || Encoding.Unicode.GetString(data, 24, 14) != "::$DATA") return false;
+            // FILE_STREAM_INFO.StreamAllocationSize, not EndOfFile. No second path-based query.
+            allocated = BitConverter.ToInt64(data, 16);
+            return allocated >= 0;
+        }
+
+        internal static SafeFileHandle OpenLocalLock(string path)
+        {
+            try
+            {
+                if (!CleanupAttributes.Ordinary(CopyObject.GetRawAttributes(path)))
+                    throw new IOException("日志锁不是普通可写本地文件。");
+            }
+            catch (FileNotFoundException) { }
+            var handle = CreateFile(NativePath(path), 0xC0000000U, 0, IntPtr.Zero, 4, OpenReparsePoint | OpenNoRecall, IntPtr.Zero);
+            try
+            {
+                if (handle.IsInvalid)
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error == 5) throw new UnauthorizedAccessException("没有写入日志锁的权限。");
+                    throw new IOException("无法取得日志锁。", new System.ComponentModel.Win32Exception(error));
+                }
+                FileIdentity identity;
+                if (!Inspect(handle, path, out identity) || !SingleStream(handle))
+                    throw new IOException("无法核实日志锁的路径、链接或数据流。");
+                return handle;
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
+        }
+
+        internal static FileStream OpenLocalDataRead(string path, FileShare sharing = FileShare.Read)
+        {
+            var handle = CreateFile(NativePath(path), ReadAttributes | ReadData, (uint)sharing, IntPtr.Zero, OpenExisting,
+                OpenReparsePoint | OpenNoRecall, IntPtr.Zero);
+            try
+            {
+                FileIdentity identity;
+                uint links;
+                if (!InspectWithLinks(handle, path, true, out identity, out links, true) || !SingleStream(handle))
+                    throw new IOException("无法核实本地数据文件的路径、链接或数据流。");
+                return new FileStream(handle, FileAccess.Read, 65536, false);
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
+        }
+
+        internal static bool ReadLocalAllocation(string path, out FileIdentity identity, out long allocated)
+        {
+            allocated = 0;
+            uint links;
+            using (var handle = CreateFile(NativePath(path), ReadAttributes, ShareAll, IntPtr.Zero, OpenExisting,
+                OpenReparsePoint | OpenNoRecall, IntPtr.Zero))
+            {
+                if (!InspectWithLinks(handle, path, true, out identity, out links, true) ||
+                    identity.Bytes < 0 || !SingleStream(handle, out allocated)) return false;
+                if ((identity.attributes & (uint)(FileAttributes.SparseFile | FileAttributes.Compressed)) != 0)
+                {
+                    // FILE_COMPRESSION_INFO reports the physical bytes of sparse/compressed streams.
+                    var compression = new byte[16];
+                    if (!StreamInfo(handle, 8, compression, compression.Length)) return false;
+                    allocated = BitConverter.ToInt64(compression, 0);
+                }
+                return allocated >= 0;
+            }
         }
 
         private static bool VerifyHandleSha256(SafeFileHandle handle, byte[] expectedSha256, CancellationToken token)
         {
-            if (expectedSha256 == null) return true;
-            if (!SingleStream(handle)) return false;
+            if (expectedSha256 == null || expectedSha256.Length != 32 || !SingleStream(handle)) return false;
             var buffer = new byte[65536];
             using (var sha = SHA256.Create())
             {

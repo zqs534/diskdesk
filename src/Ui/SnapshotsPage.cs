@@ -32,7 +32,7 @@ namespace DiskDesk
                 try { OpenExplorer(store.Folder); }
                 catch (Exception ex) { MessageBox.Show(window, ex.Message, "无法打开快照目录"); }
             }, available: Directory.Exists(store.Folder)));
-            Heading("环境快照", "记录系统、硬件、磁盘分区和已登记的桌面软件。快照保存在程序旁的 data 文件夹。", actions);
+            Heading("环境快照", "记录系统、硬件、磁盘分区和已登记的桌面软件。快照保存在本地数据目录。", actions);
             if (!String.IsNullOrEmpty(snapshotStatus)) AddNote(snapshotStatus);
 
             var captureOption = new StackPanel();
@@ -60,6 +60,7 @@ namespace DiskDesk
             }
             content.Children.Add(ui.Card(captureOption));
 
+            RenderHistory();
             var files = SnapshotFiles();
             if (files.Length == 0)
             {
@@ -262,7 +263,7 @@ namespace DiskDesk
                 activeSnapshot = captured.Item1;
                 activeSnapshotPath = captured.Item2;
                 ResetComparison();
-                baselinePath = SnapshotFiles().FirstOrDefault(file => file != activeSnapshotPath);
+                if (!closed) RefreshHistory();
                 snapshotStatus = "已保存本地快照 · " + activeSnapshot.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
             }
             catch (OperationCanceledException) { snapshotStatus = "记录已取消。"; }
@@ -280,14 +281,6 @@ namespace DiskDesk
             try { return store.Files(); }
             catch (IOException) { return new string[0]; }
             catch (UnauthorizedAccessException) { return new string[0]; }
-        }
-
-        private void LoadLatest()
-        {
-            var files = SnapshotFiles();
-            if (files.Length == 0) return;
-            LoadSnapshot(files[0]);
-            baselinePath = files.Skip(1).FirstOrDefault();
         }
 
         private void LoadSnapshot(string path)

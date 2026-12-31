@@ -77,7 +77,16 @@ namespace DiskDesk
         public VolumeInfo Volume(string drive)
         {
             var root = DiskLayout.DriveRoot(drive);
-            return Volumes.FirstOrDefault(volume => String.Equals(volume.Root, root, StringComparison.OrdinalIgnoreCase));
+            if (root == null) return null;
+            VolumeInfo match = null;
+            foreach (var volume in Volumes)
+            {
+                if (volume == null) return null;
+                if (!String.Equals(DiskLayout.DriveRoot(volume.Root), root, StringComparison.OrdinalIgnoreCase)) continue;
+                if (match != null) return null;
+                match = volume;
+            }
+            return match;
         }
     }
 
@@ -149,11 +158,27 @@ namespace DiskDesk
         public static bool FindPartition(IEnumerable<LayoutDisk> disks, string drive, out LayoutDisk disk, out LayoutPartition partition)
         {
             var root = DriveRoot(drive);
-            var matches = disks.SelectMany(item => item.Partitions.Where(part => part.HasDrive(root))
-                .Select(part => new { Disk = item, Partition = part })).Take(2).ToArray();
-            disk = matches.Length == 1 ? matches[0].Disk : null;
-            partition = matches.Length == 1 ? matches[0].Partition : null;
-            return partition != null;
+            disk = null;
+            partition = null;
+            if (root == null || disks == null) return false;
+            LayoutDisk candidate = null;
+            LayoutPartition match = null;
+            foreach (var item in disks)
+            {
+                if (item == null) return false;
+                foreach (var part in item.Partitions)
+                {
+                    if (part == null || part.AccessPaths == null) return false;
+                    if (!part.HasDrive(root)) continue;
+                    if (match != null) return false;
+                    candidate = item;
+                    match = part;
+                }
+            }
+            if (match == null || !ValidExtents(candidate)) return false;
+            disk = candidate;
+            partition = match;
+            return true;
         }
 
         public static List<LayoutDisk> ReadDisks(CancellationToken token)
@@ -247,7 +272,7 @@ namespace DiskDesk
                     var instance = (ManagementObject)row;
                     using (var size = instance.InvokeMethod("GetSupportedSize", null, new InvokeMethodOptions(null, TimeSpan.FromSeconds(8))))
                     {
-                        if (size == null || Int(size, "ReturnValue") != 0) return;
+                        if (size == null || PartitionInput.StatusCode(size["ReturnValue"]) != 0) return;
                         if (size["SizeMin"] != null) result.Minimum = Long(size, "SizeMin");
                         if (size["SizeMax"] != null) result.Maximum = Long(size, "SizeMax");
                     }
@@ -741,9 +766,24 @@ namespace DiskDesk
             return sawExplicitOther ? (bool?)false : null;
         }
 
+        internal static bool ValidExtents(LayoutDisk disk)
+        {
+            if (disk == null || disk.Bytes <= 0 || disk.LargestFree < 0 || disk.LargestFree > disk.Bytes ||
+                disk.Partitions.Any(p => p == null)) return false;
+            long end = 0;
+            foreach (var part in disk.Partitions.OrderBy(p => p.Offset))
+            {
+                // Validate by subtraction before adding offset and size, including on malformed provider data.
+                if (part.Offset < end || part.Bytes <= 0 || part.Bytes > disk.Bytes - part.Offset) return false;
+                end = part.Offset + part.Bytes;
+            }
+            return true;
+        }
+
         public static List<LayoutSegment> Segments(LayoutDisk disk)
         {
             var segments = new List<LayoutSegment>();
+            if (!ValidExtents(disk)) return segments;
             long end = 0;
             foreach (var part in disk.Partitions.OrderBy(partition => partition.Offset))
             {
@@ -763,6 +803,8 @@ namespace DiskDesk
         {
             if (disk == null || partition == null)
                 return Advice(ExtensionState.Unknown, "Windows 未返回所选卷与物理分区的对应关系。");
+            if (!ValidExtents(disk) || !disk.Partitions.Contains(partition))
+                return Advice(ExtensionState.Unknown, "分区范围缺失、重叠或超出磁盘，无法判断相邻空间。");
             var found = partition.Label + " 位于磁盘 " + disk.Number + "。";
             if (disk.Offline || disk.ReadOnly || partition.Offline || partition.ReadOnly)
                 return Advice(ExtensionState.Blocked, found + " 磁盘或分区处于脱机或只读状态。");
@@ -773,6 +815,8 @@ namespace DiskDesk
             var adjacent = Adjacent(disk, partition);
             if (maximum.HasValue && maximum.Value <= partition.Bytes)
                 return Advice(ExtensionState.Blocked, found + " Windows 返回的最大分区大小等于或小于当前大小。");
+            if (maximum.HasValue && maximum.Value - partition.Bytes > adjacent)
+                return Advice(ExtensionState.Unknown, found + " Windows 返回的上限超出右侧相邻空间，需重新核对布局。");
             if (maximum.HasValue && !String.IsNullOrWhiteSpace(format))
                 return Advice(ExtensionState.Supported, found + " Windows 查询显示可扩展约 " + Units.Size(maximum.Value - partition.Bytes) + "，请在磁盘管理复核。");
             if (adjacent < MinimumGap || (disk.LargestFree.HasValue && disk.LargestFree.Value < MinimumGap))

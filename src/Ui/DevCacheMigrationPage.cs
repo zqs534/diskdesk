@@ -319,18 +319,22 @@ namespace DiskDesk
             });
             try
             {
-                var receipt = await Task.Run(() => devCacheMigration.Execute(plan, operation.Token, ((IProgress<string>)progress).Report), operation.Token);
-                InvalidateDriveScanCache(receipt.Source);
-                InvalidateDriveScanCache(receipt.Destination);
+                var receipt = await RunDriveWrite(() => devCacheMigration.Execute(plan, operation.Token,
+                    ((IProgress<string>)progress).Report), plan.Source, plan.Destination);
                 devCachePlan = null;
                 selectedDevCacheReceiptId = receipt.Id;
                 devCacheStatus = "迁移完成！已设置用户环境变量 " + receipt.EnvVar + " = " + receipt.Destination +
                     "。原目录仍保留在 " + receipt.Source + "，请新开终端或重启 IDE 后验证工具是否正常工作，确认后再手动清理原目录。";
                 RefreshDevCacheAfterChange();
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException error)
             {
-                devCacheStatus = "已取消迁移，原缓存目录与环境变量均未改动。";
+                devCacheStatus = "已取消迁移。";
+                if (error.InnerException is OperationCanceledException)
+                {
+                    devCachePlan = null;
+                    devCacheStatus += error.Message;
+                }
             }
             catch (Exception error)
             {
@@ -398,6 +402,11 @@ namespace DiskDesk
             {
                 devCacheStatusWarning = false;
                 devCacheStatus = "回滚环境变量失败：" + error.Message;
+            }
+            finally
+            {
+                InvalidateDriveScanCache(receipt.Source);
+                InvalidateDriveScanCache(receipt.Destination);
             }
             Render();
         }

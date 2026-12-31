@@ -7,13 +7,8 @@ namespace DiskDesk
     {
         public static string FormatArguments(string path, bool select = false)
         {
-            if (String.IsNullOrWhiteSpace(path)) throw new IOException("目标路径不能为空。");
-            var target = path.Trim();
-            var trimmed = target.TrimEnd('\\');
-            if (trimmed.Length == 2 && Char.IsLetter(trimmed[0]) && trimmed[1] == ':')
-                target = trimmed + "\\";
-            else if (trimmed.Length > 0)
-                target = trimmed;
+            var target = DiskScanner.LocalScanPath(path);
+            if (target == null) throw new IOException("目标必须是有效的本地绝对路径。");
 
             int trailing = 0;
             for (int i = target.Length - 1; i >= 0 && target[i] == '\\'; i--)

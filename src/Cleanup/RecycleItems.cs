@@ -19,6 +19,7 @@ namespace DiskDesk
 
         public static int Collect(CleanupSource source, CancellationToken token, List<CleanupFile> files)
         {
+            token.ThrowIfCancellationRequested();
             string prefix;
             using (var user = WindowsIdentity.GetCurrent())
             {
@@ -33,9 +34,11 @@ namespace DiskDesk
                 var folderId = FolderId;
                 Guid interfaceId = typeof(IShellItem).GUID;
                 Check(SHGetKnownFolderItem(ref folderId, 0, IntPtr.Zero, ref interfaceId, out folder));
+                if (folder == null) throw new IOException("Windows 未返回回收站目录。");
                 var binding = EnumHandler;
                 var enumId = typeof(IEnumShellItems).GUID;
                 Check(folder.BindToHandler(IntPtr.Zero, ref binding, ref enumId, out enumeration));
+                if (enumeration == null) throw new IOException("Windows 未返回回收站枚举器。");
                 for (;;)
                 {
                     token.ThrowIfCancellationRequested();
@@ -49,7 +52,8 @@ namespace DiskDesk
                         var path = Name(item, FileSystemPath) ?? Name(item, ParsingPath);
                         if (path == null || !path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
                         var stored = path.Substring(prefix.Length);
-                        if (!stored.StartsWith("$R", StringComparison.OrdinalIgnoreCase) || stored.IndexOfAny(new[] { '\\', '/', ':' }) >= 0)
+                        if (stored.Length <= 2 || !stored.StartsWith("$R", StringComparison.OrdinalIgnoreCase) ||
+                            stored.IndexOfAny(new[] { '\\', '/', ':' }) >= 0 || DiskScanner.LocalScanPath(path) != path)
                         {
                             skipped++;
                             continue;
@@ -70,27 +74,56 @@ namespace DiskDesk
                     finally { Release(item); }
                 }
             }
-            finally { Release(enumeration); Release(folder); }
+            finally
+            {
+                try { Release(enumeration); }
+                finally { Release(folder); }
+            }
             return skipped;
         }
 
-        public static string Delete(CleanupFile file)
+        internal static bool ValidIdentifier(byte[] bytes)
         {
+            // A nonempty ITEMIDLIST has length-prefixed SHITEMIDs and exactly one final null USHORT.
+            if (bytes == null || bytes.Length < 5 || bytes.Length > 65536) return false;
+            int offset = 0;
+            while (offset <= bytes.Length - 2)
+            {
+                int size = bytes[offset] | (bytes[offset + 1] << 8);
+                if (size == 0) return offset > 0 && offset == bytes.Length - 2;
+                if (size < 3 || size > bytes.Length - offset - 2) return false;
+                offset += size;
+            }
+            return false;
+        }
+
+        public static string Delete(CleanupFile file, Func<string> check, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (file == null || check == null) return "回收站清理参数无效";
+            var captured = file.RecycleId;
+            if (!ValidIdentifier(captured)) return "回收站标识已损坏";
             FileIdentity identity;
             if (!FileIdentity.Read(file.Path, out identity) || !identity.Matches(file.Identity)) return "回收站文件已变化或无法读取";
-            var id = Marshal.AllocCoTaskMem(file.RecycleId.Length);
+            var id = Marshal.AllocCoTaskMem(captured.Length);
             IShellItem item = null;
             IFileOperation operation = null;
             try
             {
-                Marshal.Copy(file.RecycleId, 0, id, file.RecycleId.Length);
+                Marshal.Copy(captured, 0, id, captured.Length);
                 Guid interfaceId = typeof(IShellItem).GUID;
                 Check(SHCreateItemFromIDList(id, ref interfaceId, out item));
+                if (item == null) return "无法核实 Windows 回收站项目";
                 var path = Name(item, FileSystemPath) ?? Name(item, ParsingPath);
                 if (!String.Equals(path, file.Path, StringComparison.Ordinal)) return "Windows 返回的回收站位置已变化";
                 operation = (IFileOperation)Activator.CreateInstance(Type.GetTypeFromCLSID(FileOperationClass, true));
                 Check(operation.SetOperationFlags(OperationFlags));
                 Check(operation.DeleteItem(item, IntPtr.Zero));
+                var blocked = check();
+                if (blocked != null) return blocked;
+                if (!FileIdentity.Read(file.Path, out identity) || !identity.Matches(file.Identity))
+                    return "回收站文件已变化或无法读取";
+                token.ThrowIfCancellationRequested();
                 Check(operation.PerformOperations());
                 bool aborted;
                 Check(operation.GetAnyOperationsAborted(out aborted));
@@ -102,9 +135,12 @@ namespace DiskDesk
             }
             finally
             {
-                Release(operation);
-                Release(item);
-                Marshal.FreeCoTaskMem(id);
+                try { Release(operation); }
+                finally
+                {
+                    try { Release(item); }
+                    finally { Marshal.FreeCoTaskMem(id); }
+                }
             }
         }
 
@@ -127,7 +163,7 @@ namespace DiskDesk
                 if (size < 2 || size > 65536) return null;
                 var id = new byte[size];
                 Marshal.Copy(pointer, id, 0, id.Length);
-                return id;
+                return ValidIdentifier(id) ? id : null;
             }
             finally { if (pointer != IntPtr.Zero) Marshal.FreeCoTaskMem(pointer); }
         }

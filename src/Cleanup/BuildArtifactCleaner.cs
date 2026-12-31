@@ -59,7 +59,7 @@ namespace DiskDesk
         }
         public string LastActiveText
         {
-            get { return ProjectLastActiveUtc.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); }
+            get { return ProjectLastActiveUtc == DateTime.MinValue ? "未知" : ProjectLastActiveUtc.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); }
         }
 
         public long EffectiveBytes(bool keepRustRelease)
@@ -96,14 +96,14 @@ namespace DiskDesk
         public DateTime ProjectLastActiveUtc { get; set; }
         public readonly List<BuildArtifactEntry> Artifacts = new List<BuildArtifactEntry>();
 
-        public long TotalBytes { get { return Artifacts.Where(item => item.CanDelete).Sum(item => item.Bytes); } }
-        public int TotalFileCount { get { return Artifacts.Where(item => item.CanDelete).Sum(item => item.FileCount); } }
+        public decimal TotalBytes { get { return Artifacts.Where(item => item.CanDelete).Sum(item => (decimal)item.Bytes); } }
+        public long TotalFileCount { get { return Artifacts.Where(item => item.CanDelete).Sum(item => (long)item.FileCount); } }
         public int CleanableItemCount { get { return Artifacts.Count(item => item.CanDelete); } }
-        public string TotalSize { get { return Units.Size(TotalBytes); } }
+        public string TotalSize { get { return Units.TotalSize(TotalBytes); } }
         public int SelectedCount { get { return Artifacts.Count(item => item.Selected); } }
         public string LastActiveText
         {
-            get { return ProjectLastActiveUtc.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); }
+            get { return ProjectLastActiveUtc == DateTime.MinValue ? "未知" : ProjectLastActiveUtc.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); }
         }
     }
 
@@ -123,7 +123,7 @@ namespace DiskDesk
         public readonly List<BuildArtifactEntry> Items = new List<BuildArtifactEntry>();
         public readonly List<BuildArtifactProjectGroup> Projects = new List<BuildArtifactProjectGroup>();
 
-        public long TotalBytes { get { return Items.Where(item => item.CanDelete).Sum(item => item.Bytes); } }
+        public decimal TotalBytes { get { return Items.Where(item => item.CanDelete).Sum(item => (decimal)item.Bytes); } }
         public int CleanableItemCount { get { return Items.Count(item => item.CanDelete); } }
 
         public void ApplyKeepRustRelease(bool keepRustRelease)
@@ -191,7 +191,8 @@ namespace DiskDesk
 
     internal sealed class BuildArtifactPlan
     {
-        private int consumed;
+        private const int Ready = 0, Consumed = 1, Reviewing = 2, Interrupted = 3;
+        private int state;
         private readonly List<LockedArtifactFile> sortedLockedFiles;
         public readonly BuildArtifactScanResult Scan;
         public readonly IReadOnlyList<BuildArtifactEntry> Items;
@@ -271,7 +272,10 @@ namespace DiskDesk
             long total = 0;
             int fileCount = 0;
             for (int i = 0; i < lockedItems.Count; i++)
+            {
+                if (lockedItems[i].Files.Count > Int32.MaxValue - fileCount) throw new IOException("构建产物清单过大，请缩小范围。");
                 fileCount += lockedItems[i].Files.Count;
+            }
 
             sortedLockedFiles = new List<LockedArtifactFile>(fileCount);
             for (int i = 0; i < lockedItems.Count; i++)
@@ -284,6 +288,8 @@ namespace DiskDesk
                         ? f.Path.Substring(rootPrefix.Length)
                         : f.Path;
                     sortedLockedFiles.Add(f);
+                    if (f.Identity.Bytes < 0 || f.Identity.Bytes > Int64.MaxValue - total)
+                        throw new IOException("构建产物大小超出可核实范围，请缩小选择。");
                     total += f.Identity.Bytes;
                 }
             }
@@ -299,10 +305,31 @@ namespace DiskDesk
             Bytes = total;
         }
 
+        internal void BeginReview()
+        {
+            int prior = Volatile.Read(ref state);
+            if ((prior != Ready && prior != Interrupted) ||
+                Interlocked.CompareExchange(ref state, Reviewing, prior) != prior)
+                throw new InvalidOperationException("此计划正在预演或已经执行，请重新预览。");
+        }
+
+        internal void EndReview(bool completed)
+        {
+            if (!completed)
+            {
+                foreach (var item in LockedItems)
+                {
+                    item.EligibleAtDryRun = false;
+                    foreach (var file in item.Files) file.EligibleAtDryRun = false;
+                }
+            }
+            Volatile.Write(ref state, completed ? Ready : Interrupted);
+        }
+
         public void Consume()
         {
-            if (Interlocked.Exchange(ref consumed, 1) != 0)
-                throw new InvalidOperationException("此构建产物清理计划仅限执行一次，请重新预览或扫描。");
+            if (Interlocked.CompareExchange(ref state, Consumed, Ready) != Ready)
+                throw new InvalidOperationException("此构建产物清理计划已使用或预演未完成，请重新预览或扫描。");
         }
 
         public IReadOnlyList<LockedArtifactFile> SearchLockedFiles(string query, int limit, out int totalMatched)
@@ -815,7 +842,8 @@ namespace DiskDesk
         {
             if (entry == null) return false;
             if (minStaleDays <= 0) return true;
-            return entry.ProjectLastActiveUtc <= referenceUtc.AddDays(-minStaleDays);
+            if (entry.ProjectLastActiveUtc == DateTime.MinValue || entry.ProjectLastActiveUtc >= referenceUtc) return false;
+            return (referenceUtc - entry.ProjectLastActiveUtc).Days >= minStaleDays;
         }
 
         public static int StaleDays(BuildArtifactEntry entry, DateTime referenceUtc)
@@ -866,6 +894,21 @@ namespace DiskDesk
             if (plan == null) throw new ArgumentNullException("plan");
             token.ThrowIfCancellationRequested();
             var guarded = DirectoryProtection.ReadVerified(plan.Scan.Protection);
+            plan.BeginReview();
+            bool completed = false;
+            try
+            {
+                var result = ReviewLockedItems(plan, token, guarded);
+                token.ThrowIfCancellationRequested();
+                completed = true;
+                return result;
+            }
+            finally { plan.EndReview(completed); }
+        }
+
+        private static BuildArtifactDryRunResult ReviewLockedItems(BuildArtifactPlan plan, CancellationToken token,
+            DirectoryProtection guarded)
+        {
             var gitCache = new Dictionary<string, GitIndexSnapshot>(StringComparer.OrdinalIgnoreCase);
 
             int eligible = 0;
@@ -1180,7 +1223,8 @@ namespace DiskDesk
                 snapshot = GitIndexReader.ReadForRepo(repoRoot);
                 if (gitCache != null) gitCache[repoRoot] = snapshot;
             }
-            return snapshot != null ? snapshot.CheckArtifactBlock(artifactPath) : null;
+            if (snapshot == null || !snapshot.HasGit) return "无法再确认已发现的 Git 仓库，已禁止删除";
+            return snapshot.CheckArtifactBlock(artifactPath);
         }
 
         private static bool IsSourceFileExtension(string fileName)
@@ -1477,6 +1521,7 @@ namespace DiskDesk
                         result.SkippedProtected++;
                         continue;
                     }
+                    if (localDirs == Int32.MaxValue) throw new IOException("构建产物目录数量超出范围。");
                     localDirs++;
                 }
 
@@ -1504,6 +1549,8 @@ namespace DiskDesk
                     }
 
                     if ((entry.Attributes & HiddenOrSystemFileSkip) != 0) return;
+                    if (localFiles == Int32.MaxValue || entry.Length < 0 || entry.Length > Int64.MaxValue - localBytes)
+                        throw new IOException("构建产物数量或大小超出可核实范围。");
                     localFiles++;
                     localBytes += entry.Length;
                     if (inRelease)
@@ -1744,15 +1791,18 @@ namespace DiskDesk
                 };
             }
 
-            var snapshots = new List<Tuple<string, string, string, CopyObject>>(repos.Count);
+            var snapshots = new List<Tuple<string, string, string, FileIdentity>>(repos.Count);
             for (int i = 0; i < repos.Count; i++)
             {
                 string repo = repos[i];
                 string git, error;
                 if (!GitIndexReader.TryResolveGitDirectory(repo, out git, out error)) return null;
                 string index = Path.Combine(git, "index");
-                if (!File.Exists(index)) return null;
-                snapshots.Add(Tuple.Create(repo, git, index, CopyObject.ReadPath(index, false)));
+                FileIdentity id;
+                long allocated;
+                if (!GitIndexReader.IndexUncontended(index) ||
+                    !FileIdentity.ReadLocalAllocation(index, out id, out allocated)) return null;
+                snapshots.Add(Tuple.Create(repo, git, index, id));
             }
 
             return () =>
@@ -1767,8 +1817,11 @@ namespace DiskDesk
                     string currentGit, reason;
                     if (!GitIndexReader.TryResolveGitDirectory(expected.Item1, out currentGit, out reason) ||
                         !EqualsIgnoreCase(expected.Item2, currentGit)) return false;
-                    if (!File.Exists(expected.Item3) ||
-                        !expected.Item4.SameRevision(CopyObject.ReadPath(expected.Item3, false))) return false;
+                    FileIdentity id;
+                    long allocated;
+                    if (!GitIndexReader.IndexUncontended(expected.Item3) ||
+                        !FileIdentity.ReadLocalAllocation(expected.Item3, out id, out allocated) ||
+                        !expected.Item4.Matches(id)) return false;
                 }
                 return true;
             };
@@ -1793,7 +1846,7 @@ namespace DiskDesk
             bool directory = item.DirectoryKeys.ContainsKey(path);
             var problem = CheckAncestors(item, Path.GetDirectoryName(path));
             if (problem != null) return problem;
-            if ((directory && HasRepositoryOrUnknown(path)) || !revision()) return "Git 状态已变化";
+            if (directory && HasRepositoryOrUnknown(path)) return "Git 状态已变化";
             foreach (var marker in item.Markers)
                 if (!marker.Value.SameRevision(CopyObject.ReadPath(marker.Key, false)))
                     return "项目标识在预演后已变化";
@@ -1804,7 +1857,11 @@ namespace DiskDesk
             }
             if (!directory && IsVirtualEnvName(entry.Name) && !HasPlainPyvenvCfg(entry.Path))
                 return "虚拟环境标识已变化";
-            return DirectoryProtection.BeforeDelete(scan.Protection, path);
+            var blocked = DirectoryProtection.BeforeDelete(scan.Protection, path, token);
+            if (blocked != null) return blocked;
+            bool current = revision();
+            token.ThrowIfCancellationRequested();
+            return current ? null : "Git 状态已变化";
         }
 
         private static bool HasUnplannedEntries(LockedArtifactItem item, DirectoryProtection guarded, CancellationToken token)

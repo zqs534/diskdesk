@@ -269,7 +269,7 @@ namespace DiskDesk
                 try
                 {
                     var refreshed = await Task.Run(() => Tuple.Create(Inventory.Volumes(), engine.Preview(CancellationToken.None, tempCleanupDays)));
-                    volumes = refreshed.Item1;
+                    volumes = ValidVolumes(refreshed.Item1);
                     cleanup = refreshed.Item2;
                 }
                 catch (Exception) { cleanupStatus = "清理结果已记录。重新扫描可刷新容量与候选项。"; }

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Management;
@@ -8,6 +9,20 @@ using System.Threading;
 
 namespace DiskDesk
 {
+    internal sealed class BitLockerStatus
+    {
+        private bool seen;
+        internal bool? Unencrypted { get; private set; }
+
+        internal void Observe(object result, object conversion)
+        {
+            // A second row makes the volume mapping ambiguous, even if both say decrypted.
+            var code = PartitionInput.StatusCode(conversion);
+            Unencrypted = !seen && PartitionInput.StatusCode(result) == 0 && code <= 5 ? (bool?)(code == 0) : null;
+            seen = true;
+        }
+    }
+
     internal sealed class PartitionResizeState
     {
         public string Letter, DiskId, PartitionId, DevicePath;
@@ -81,6 +96,44 @@ namespace DiskDesk
             Create(state, Math.Abs(TargetBytes - OriginalBytes), Extend);
         }
 
+        internal void VerifyProviderRow(Func<string, object> field)
+        {
+            Guid type;
+            if (field == null || !Same(field("Guid") as string, PartitionId) || !Same(field("DiskId") as string, DevicePath) ||
+                !Same(Convert.ToString(field("DriveLetter"), CultureInfo.InvariantCulture).Trim('\0', ' ') + ":", Letter) ||
+                !Guid.TryParse(field("GptType") as string, out type) || type != Guid.Parse(PartitionCommands.BasicData) ||
+                !PartitionInput.MatchesNumber(field("DiskNumber"), DiskNumber) ||
+                !PartitionInput.MatchesNumber(field("PartitionNumber"), PartitionNumber) ||
+                !PartitionInput.MatchesNumber(field("TransitionState"), 1) ||
+                !PartitionInput.MatchesNumber(field("Offset"), Offset) || !PartitionInput.MatchesNumber(field("Size"), OriginalBytes) ||
+                !Object.Equals(field("IsOffline"), false) || !Object.Equals(field("IsReadOnly"), false) ||
+                !Object.Equals(field("IsSystem"), false) || !Object.Equals(field("IsHidden"), false) ||
+                !Object.Equals(field("IsShadowCopy"), false) || !Object.Equals(field("IsDAX"), false) ||
+                (!Extend && !Object.Equals(field("IsBoot"), false)))
+                throw new InvalidOperationException("Windows 返回的分区与确认的预览不一致。");
+        }
+
+        internal static void VerifyReturnCode(object result)
+        {
+            uint? code = PartitionInput.StatusCode(result);
+            if (!code.HasValue) throw new InvalidOperationException("无法确认调整结果，请刷新磁盘布局核对，勿直接重试。");
+            if (code != 0) throw new InvalidOperationException("Windows 调整操作返回代码 " + code + "。请刷新布局核对实际容量。");
+        }
+
+        internal long VerifyResult(IEnumerable<LayoutDisk> disks)
+        {
+            LayoutDisk disk;
+            LayoutPartition part;
+            if (!DiskLayout.FindPartition(disks, Letter, out disk, out part) || disk.Number != DiskNumber ||
+                part.Number != PartitionNumber || !Same(disk.Identity, DiskId) || !Same(disk.DevicePath, DevicePath) ||
+                !Same(part.Identity, PartitionId) || part.Offset != Offset || !Same(part.Letter, Letter))
+                throw new InvalidOperationException("无法复核调整后的分区身份或布局，请刷新核对，勿直接重试。");
+            if (part.Bytes != TargetBytes)
+                throw new InvalidOperationException("实际容量 " + part.Bytes + " 字节与目标 " + TargetBytes +
+                    " 字节不一致，请刷新布局核对，勿直接重试。");
+            return part.Bytes;
+        }
+
         internal static bool Same(string first, string second)
         {
             return String.Equals(first, second, StringComparison.OrdinalIgnoreCase);
@@ -121,44 +174,53 @@ namespace DiskDesk
             return state;
         }
 
+        // Never invoke a mutating provider method before the query has proved uniqueness.
+        internal static void WithUniqueRow<T>(IEnumerable<T> rows, Action<T> apply) where T : class, IDisposable
+        {
+            if (rows == null) throw new InvalidOperationException("Windows 未返回待调整的分区。");
+            using (var enumerator = rows.GetEnumerator())
+            {
+                if (!enumerator.MoveNext()) throw new InvalidOperationException("待调整的分区已消失。");
+                using (var row = enumerator.Current)
+                {
+                    if (enumerator.MoveNext())
+                    {
+                        using (enumerator.Current)
+                            throw new InvalidOperationException("Windows 返回多个匹配分区，已停止操作。");
+                    }
+                    if (row == null) throw new InvalidOperationException("分区记录不完整，已停止操作。");
+                    apply(row);
+                }
+            }
+        }
+
         public static long Resize(PartitionResizePlan plan)
         {
             if (!IsElevated()) throw new InvalidOperationException("请用管理员身份启动后重新预览。");
             var token = CancellationToken.None;
             plan.Verify(ReadResizeState(plan.Letter, token));
-            bool found = false;
-            ReadRows(new ManagementScope(Namespace), "SELECT * FROM MSFT_Partition WHERE DiskNumber=" +
-                plan.DiskNumber.ToString(CultureInfo.InvariantCulture) + " AND PartitionNumber=" + plan.PartitionNumber.ToString(CultureInfo.InvariantCulture), token, row =>
-            {
-                if (found || !PartitionResizePlan.Same(Convert.ToString(row["Guid"]), plan.PartitionId)
-                    || !PartitionResizePlan.Same(Convert.ToString(row["DiskId"]), plan.DevicePath)
-                    || !PartitionResizePlan.Same(Convert.ToString(row["DriveLetter"]).Trim('\0', ' ') + ":", plan.Letter)
-                    || Int(row, "TransitionState") != 1 || Bool(row, "IsOffline") || Bool(row, "IsReadOnly")
-                    || Long(row, "Offset") != plan.Offset || Long(row, "Size") != plan.OriginalBytes)
-                    throw new InvalidOperationException("Windows 返回的分区与确认的预览不一致。");
-                found = true;
-                var instance = (ManagementObject)row;
-                using (var args = instance.GetMethodParameters("Resize"))
+            string query = "SELECT * FROM MSFT_Partition WHERE DiskNumber=" + plan.DiskNumber.ToString(CultureInfo.InvariantCulture)
+                + " AND PartitionNumber=" + plan.PartitionNumber.ToString(CultureInfo.InvariantCulture);
+            var options = new EnumerationOptions { Timeout = TimeSpan.FromSeconds(8), ReturnImmediately = true };
+            using (var search = new ManagementObjectSearcher(new ManagementScope(Namespace), new ObjectQuery(query), options))
+            using (var rows = search.Get())
+                WithUniqueRow(rows.Cast<ManagementBaseObject>(), row =>
                 {
-                    args["Size"] = (ulong)plan.TargetBytes;
-                    using (var result = instance.InvokeMethod("Resize", args, null))
+                    plan.VerifyProviderRow(name => row[name]);
+                    var instance = (ManagementObject)row;
+                    using (var args = instance.GetMethodParameters("Resize"))
                     {
-                        if (result == null) throw new InvalidOperationException("Windows 未返回调整结果。请刷新磁盘布局核对。");
-                        int code = Int(result, "ReturnValue");
-                        if (code != 0) throw new InvalidOperationException("Windows 调整操作返回代码 " + code + "。请刷新布局核对实际容量。");
+                        args["Size"] = (ulong)plan.TargetBytes;
+                        using (var result = instance.InvokeMethod("Resize", args, null))
+                            PartitionResizePlan.VerifyReturnCode(result == null ? null : result["ReturnValue"]);
                     }
-                }
-            });
-            if (!found) throw new InvalidOperationException("待调整的分区已消失。");
-            var actual = ReadDisks(token).Where(disk => disk.Number == plan.DiskNumber && PartitionResizePlan.Same(disk.Identity, plan.DiskId))
-                .SelectMany(disk => disk.Partitions).SingleOrDefault(part => PartitionResizePlan.Same(part.Identity, plan.PartitionId));
-            if (actual == null) throw new InvalidOperationException("无法复核调整后的分区容量。请刷新磁盘布局。");
-            return actual.Bytes;
+                });
+            return plan.VerifyResult(ReadDisks(token));
         }
 
         private static bool? ReadUnencrypted(string letter, CancellationToken token)
         {
-            bool? unencrypted = null;
+            var status = new BitLockerStatus();
             try
             {
                 var scope = new ManagementScope(@"\\.\root\CIMV2\Security\MicrosoftVolumeEncryption");
@@ -170,15 +232,17 @@ namespace DiskDesk
                     {
                         input["PrecisionFactor"] = 0u;
                         using (var result = instance.InvokeMethod("GetConversionStatus", input, new InvokeMethodOptions(null, TimeSpan.FromSeconds(8))))
-                            if (result != null && Int(result, "ReturnValue") == 0 && result["ConversionStatus"] != null)
-                                unencrypted = Int(result, "ConversionStatus") == 0;
+                        {
+                            if (result == null) status.Observe(null, null);
+                            else status.Observe(result["ReturnValue"], result["ConversionStatus"]);
+                        }
                     }
                 });
             }
             catch (ManagementException) { return null; }
             catch (UnauthorizedAccessException) { return null; }
             catch (COMException) { return null; }
-            return unencrypted;
+            return status.Unencrypted;
         }
 
     }

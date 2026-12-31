@@ -9,6 +9,22 @@ namespace DiskDesk
         private static readonly Regex DiskId = new Regex(@"\A[A-Za-z0-9._+&()#{}:\\? \-]{1,256}\z", RegexOptions.CultureInvariant);
         private static readonly Regex DevicePath = new Regex(@"\A\\\\[?.]\\[A-Za-z0-9._+&()#{}:\\ \-]{1,511}\z", RegexOptions.CultureInvariant);
 
+        internal static bool MatchesNumber(object value, long expected)
+        {
+            if (expected < 0) return false;
+            if (value is ulong) return (ulong)value == (ulong)expected;
+            if (value is uint || value is ushort || value is int || value is long)
+                return Convert.ToInt64(value, CultureInfo.InvariantCulture) == expected;
+            return false;
+        }
+
+        internal static uint? StatusCode(object value)
+        {
+            if (value is uint) return (uint)value;
+            if (value is int && (int)value >= 0) return (uint)(int)value;
+            return null;
+        }
+
         public static void Disk(int number, string id, string path)
         {
             if (number < 0 || String.IsNullOrWhiteSpace(id) || !DiskId.IsMatch(id) ||

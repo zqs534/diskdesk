@@ -15,21 +15,18 @@ namespace DiskDesk
         public static IEnumerable<CleanupSource> Sources(string drive, string local)
         {
             if (String.IsNullOrWhiteSpace(local)) yield break;
-            var root = Path.GetFullPath(local);
-            if (!String.Equals(Path.GetPathRoot(root), drive, StringComparison.OrdinalIgnoreCase)) yield break;
+            var root = DiskScanner.LocalScanPath(local);
+            if (!DiskScanner.IsWithin(drive, root)) yield break;
             yield return new CleanupSource(Category, "VS Code C/C++ 预编译头缓存", Path.Combine(root, @"Microsoft\vscode-cpptools\ipch"),
                 null, CleanupSourceKind.DevToolCache);
         }
 
         internal static bool AllowedInSource(string sourceRoot, string filePath)
         {
-            if (String.IsNullOrWhiteSpace(sourceRoot) || String.IsNullOrWhiteSpace(filePath)) return false;
-            var root = Path.GetFullPath(sourceRoot).TrimEnd('\\');
-            var full = Path.GetFullPath(filePath);
-            if (!full.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase)) return false;
-            var name = Path.GetFileName(full);
+            if (!DiskScanner.IsWithin(sourceRoot, filePath) || DiskScanner.LocalScanPath(filePath) != filePath) return false;
+            var name = Path.GetFileName(filePath);
             if (String.Equals(name, "mmap_address.bin", StringComparison.OrdinalIgnoreCase)) return true;
-            var ext = Path.GetExtension(full);
+            var ext = Path.GetExtension(filePath);
             return ext.Equals(".ipch", StringComparison.OrdinalIgnoreCase) ||
                 ext.Equals(".pch", StringComparison.OrdinalIgnoreCase);
         }
@@ -45,8 +42,8 @@ namespace DiskDesk
         public static IEnumerable<CleanupSource> Sources(DiskScanner scanner, string drive, string local, CancellationToken token)
         {
             if (String.IsNullOrWhiteSpace(local)) yield break;
-            var root = Path.GetFullPath(local);
-            if (!String.Equals(Path.GetPathRoot(root), drive, StringComparison.OrdinalIgnoreCase)) yield break;
+            var root = DiskScanner.LocalScanPath(local);
+            if (!DiskScanner.IsWithin(drive, root)) yield break;
             foreach (var folder in (scanner ?? new DiskScanner()).ChildFolders(drive, root, token))
             {
                 token.ThrowIfCancellationRequested();
@@ -64,32 +61,18 @@ namespace DiskDesk
 
         internal static bool IsAllowedDirectory(string drive, string local, string directoryPath)
         {
-            if (String.IsNullOrWhiteSpace(local) || String.IsNullOrWhiteSpace(directoryPath)) return false;
-            try
-            {
-                var localRoot = Path.GetFullPath(local).TrimEnd('\\');
-                var full = Path.GetFullPath(directoryPath).TrimEnd('\\');
-                if (!String.Equals(Path.GetPathRoot(localRoot), drive, StringComparison.OrdinalIgnoreCase)) return false;
-                var parent = Path.GetDirectoryName(full);
-                if (parent == null || !String.Equals(parent.TrimEnd('\\'), localRoot, StringComparison.OrdinalIgnoreCase)) return false;
-                if (!IsUpdaterFolderName(Path.GetFileName(full))) return false;
-                var attrs = (uint)File.GetAttributes(full);
-                const uint excluded = (uint)(FileAttributes.ReparsePoint | FileAttributes.Offline) | 0x40000U | 0x400000U;
-                return (attrs & (uint)FileAttributes.Directory) != 0 && (attrs & excluded) == 0;
-            }
-            catch (IOException) { return false; }
-            catch (UnauthorizedAccessException) { return false; }
-            catch (ArgumentException) { return false; }
-            catch (NotSupportedException) { return false; }
+            var localRoot = DiskScanner.LocalScanPath(local);
+            var full = DiskScanner.LocalScanPath(directoryPath);
+            return DiskScanner.IsWithin(drive, localRoot) && full != null &&
+                String.Equals(DiskScanner.LocalParent(full), localRoot, StringComparison.OrdinalIgnoreCase) &&
+                IsUpdaterFolderName(Path.GetFileName(full)) && DiskScanner.LocalDirectoryChain(full);
         }
 
         internal static bool AllowedInSource(string sourceRoot, string filePath)
         {
-            if (String.IsNullOrWhiteSpace(sourceRoot) || String.IsNullOrWhiteSpace(filePath)) return false;
-            var root = Path.GetFullPath(sourceRoot).TrimEnd('\\');
-            var full = Path.GetFullPath(filePath);
-            if (!full.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase)) return false;
-            var dir = Path.GetDirectoryName(full);
+            if (!DiskScanner.IsWithin(sourceRoot, filePath) || DiskScanner.LocalScanPath(filePath) != filePath) return false;
+            var root = DiskScanner.LocalScanPath(sourceRoot).TrimEnd('\\');
+            var dir = DiskScanner.LocalParent(filePath);
             if (!String.IsNullOrEmpty(dir))
             {
                 dir = dir.TrimEnd('\\');
@@ -108,7 +91,7 @@ namespace DiskDesk
                     }
                 }
             }
-            var ext = Path.GetExtension(full);
+            var ext = Path.GetExtension(filePath);
             return ext.Equals(".exe", StringComparison.OrdinalIgnoreCase) ||
                 ext.Equals(".msi", StringComparison.OrdinalIgnoreCase) ||
                 ext.Equals(".nupkg", StringComparison.OrdinalIgnoreCase) ||

@@ -227,7 +227,7 @@ namespace DiskDesk
             this.envStore = envStore ?? new WindowsUserEnvironmentStore();
             this.paths = paths ?? DevCacheEnvironmentPaths.FromEnvironment();
             this.freeSpaceOverride = freeSpaceOverride;
-            this.commitRestoredMarker = commitRestoredMarker ?? DefaultCommitRestoredMarker;
+            this.commitRestoredMarker = commitRestoredMarker;
         }
 
         public static IReadOnlyList<DevCacheSpec> Specs()
@@ -351,9 +351,16 @@ namespace DiskDesk
                 try
                 {
                     RequireUnchanged(plan);
+                    token.ThrowIfCancellationRequested();
                     written = WriteReceipt(receiptPath, receipt);
-                    RequireUnchanged(plan);
-                    envStore.Set(plan.Spec.EnvVar, plan.Destination);
+                    using (var committed = FileIdentity.OpenLocalDataRead(receiptPath))
+                    {
+                        if (!CopyObject.ReadStream(committed, receiptPath).SameRevision(written.Value))
+                            throw new IOException("迁移记录在应用前发生变化，请重新预览。");
+                        RequireUnchanged(plan);
+                        token.ThrowIfCancellationRequested();
+                        envStore.Set(plan.Spec.EnvVar, plan.Destination);
+                    }
                 }
                 catch (Exception error)
                 {
@@ -378,7 +385,10 @@ namespace DiskDesk
                     {
                         recoveryNote = "未能安全隔离副本，请人工核对：" + recoveryError.Message;
                     }
-                    throw new IOException(error.Message + "。副本保留在 " + location + "。" + recoveryNote + "。", error);
+                    string recovery = "副本保留在 " + location + "。" + recoveryNote + "。";
+                    if (error is OperationCanceledException && token.IsCancellationRequested)
+                        throw new OperationCanceledException(recovery, error, token);
+                    throw new IOException(error.Message + "。" + recovery, error);
                 }
                 return receipt;
             }
@@ -386,13 +396,18 @@ namespace DiskDesk
 
         internal IReadOnlyList<DevCacheMigrationReceipt> ReadProtectedReceipts()
         {
-            if (!ProbeDirectoryExists(receiptsDirectory)) return new DevCacheMigrationReceipt[0];
-            CopyObject.ReadPath(receiptsDirectory, true);
+            using (var guard = LocalDataGuard.TryPinDirectory(receiptsDirectory))
+            {
+                if (guard == null) return new DevCacheMigrationReceipt[0];
+                return ReadPinnedReceipts();
+            }
+        }
+
+        private IReadOnlyList<DevCacheMigrationReceipt> ReadPinnedReceipts()
+        {
             var list = new List<DevCacheMigrationReceipt>();
             foreach (var file in Directory.GetFiles(receiptsDirectory, "*.json"))
             {
-                if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
-                    throw new IOException("开发缓存迁移记录路径不安全：" + file);
                 DevCacheMigrationReceipt receipt;
                 try
                 {
@@ -409,14 +424,10 @@ namespace DiskDesk
                 DevCacheSpec matchedSpec;
                 if (receipt == null || !TryMatchWhitelistedSpec(receipt, file, out matchedSpec))
                     throw new IOException("开发缓存迁移记录未通过校验：" + Path.GetFileName(file));
-                var marker = RestoredMarkerPath(file);
-                if (File.Exists(marker))
-                {
-                    if ((File.GetAttributes(marker) & FileAttributes.ReparsePoint) != 0)
-                        throw new IOException("开发缓存回滚标记路径不安全：" + marker);
-                    continue;
-                }
-                if (receipt.Restored) continue;
+                string restoredTime;
+                bool marked = ReadRestoredMarker(RestoredMarkerPath(file), out restoredTime);
+                if (marked && restoredTime == null) throw new IOException("开发缓存回滚标记损坏：" + file);
+                if ((marked || receipt.Restored) && !MatchesCurrentEnv(receipt)) continue;
                 list.Add(receipt);
             }
             return list;
@@ -470,24 +481,17 @@ namespace DiskDesk
                 Char.ToUpperInvariant(path[0]) == driveLetter;
         }
 
-        private static bool ProbeDirectoryExists(string dir)
-        {
-            try
-            {
-                var attrs = File.GetAttributes(dir);
-                if ((attrs & FileAttributes.ReparsePoint) != 0)
-                    throw new IOException("开发缓存迁移记录目录包含重解析点：" + dir);
-                if ((attrs & FileAttributes.Directory) == 0)
-                    throw new IOException("开发缓存迁移记录路径不是有效目录：" + dir);
-                return true;
-            }
-            catch (FileNotFoundException) { return false; }
-            catch (DirectoryNotFoundException) { return false; }
-        }
-
         public IReadOnlyList<DevCacheMigrationReceipt> History()
         {
-            if (!Directory.Exists(receiptsDirectory)) return new DevCacheMigrationReceipt[0];
+            using (var guard = LocalDataGuard.TryPinDirectory(receiptsDirectory))
+            {
+                if (guard == null) return new DevCacheMigrationReceipt[0];
+                return ReadPinnedHistory();
+            }
+        }
+
+        private IReadOnlyList<DevCacheMigrationReceipt> ReadPinnedHistory()
+        {
             var list = new List<DevCacheMigrationReceipt>();
             foreach (var file in Directory.GetFiles(receiptsDirectory, "*.json"))
             {
@@ -504,18 +508,21 @@ namespace DiskDesk
                     }
                     else
                     {
-                        var marker = RestoredMarkerPath(file);
-                        if (File.Exists(marker))
+                        string restoredTime;
+                        if (ReadRestoredMarker(RestoredMarkerPath(file), out restoredTime))
                         {
                             receipt.Status = "Restored";
-                            if (String.IsNullOrEmpty(receipt.RestoredAtUtc))
-                                receipt.RestoredAtUtc = ReadRestoredTime(marker);
+                            receipt.Invalid = restoredTime == null;
+                            if (String.IsNullOrEmpty(receipt.RestoredAtUtc)) receipt.RestoredAtUtc = restoredTime;
                         }
-                        receipt.Superseded = !receipt.Restored && !MatchesCurrentEnv(receipt);
+                        bool active = MatchesCurrentEnv(receipt);
+                        receipt.Invalid |= receipt.Restored && active;
+                        receipt.Superseded = !receipt.Restored && !active;
                     }
                     list.Add(receipt);
                 }
                 catch (SerializationException) { }
+                catch (System.Xml.XmlException) { }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
             }
@@ -531,104 +538,116 @@ namespace DiskDesk
                 if (path == null || !File.Exists(path))
                     throw new FileNotFoundException("找不到指定的开发缓存迁移回执。", receiptId);
 
-                DevCacheMigrationReceipt receipt;
-                try
-                {
-                    receipt = ReadReceipt(path);
-                }
-                catch (SerializationException error)
-                {
-                    throw new InvalidOperationException("迁移回执文件格式损坏或已篡改，拒绝回滚。", error);
-                }
-
-                DevCacheSpec matchedSpec;
-                if (receipt == null || !TryMatchWhitelistedSpec(receipt, path, out matchedSpec))
-                    throw new InvalidOperationException("迁移回执未通过白名单或结构校验，拒绝回滚。");
-                if (confirmed == null || !confirmed.CanRollback || receipt.Id != confirmed.Id || receipt.ToolId != confirmed.ToolId ||
-                    receipt.EnvVar != confirmed.EnvVar || receipt.Source != confirmed.Source ||
-                    receipt.Destination != confirmed.Destination || receipt.HadPreviousValue != confirmed.HadPreviousValue ||
-                    receipt.PreviousValue != confirmed.PreviousValue)
-                    throw new InvalidOperationException("迁移记录与确认内容不一致，请刷新后重新确认。");
-                receipt.ReceiptPath = path;
-
-                var marker = RestoredMarkerPath(path);
-                if (receipt.Restored || File.Exists(marker))
-                    throw new InvalidOperationException("该迁移记录已回滚环境变量，不能重复回滚。");
-                if (!MatchesCurrentEnv(receipt))
-                {
-                    receipt.Superseded = true;
-                    throw new InvalidOperationException("当前环境变量 " + matchedSpec.EnvVar + " 已被后续配置或手动修改覆盖，无法使用旧回执回滚。");
-                }
-
-                var nowUtc = DateTime.UtcNow.ToString("o");
-                var previous = receipt.HadPreviousValue ? receipt.PreviousValue : null;
-                var tempMarker = TemporaryPath(marker);
-                var stamp = WriteNew(tempMarker, Encoding.UTF8.GetBytes(nowUtc));
-                try
-                {
-                    if (!MatchesCurrentEnv(receipt))
-                        throw new InvalidOperationException("环境变量已变化，请刷新迁移历史。");
-                    try { envStore.Set(matchedSpec.EnvVar, previous); }
-                    catch (Exception writeError)
-                    {
-                        string actual;
-                        try { actual = envStore.Get(matchedSpec.EnvVar); }
-                        catch (Exception readError)
-                        {
-                            throw new IOException("环境变量回滚结果未确认，无法回读：" + readError.Message, writeError);
-                        }
-                        if (!String.Equals(actual, previous, StringComparison.Ordinal))
-                            throw new IOException(String.Equals(actual, receipt.Destination, StringComparison.OrdinalIgnoreCase)
-                                ? "环境变量仍为迁移值，未回滚，可重试。"
-                                : "环境变量已被外部修改，回滚结果未确认，已保留当前配置。", writeError);
-                        // The store reported an error after committing. Finish the normal marker transaction.
-                    }
-                }
-                catch
-                {
-                    RemoveCreatedFile(tempMarker, stamp);
-                    throw;
-                }
-
-                try
-                {
-                    commitRestoredMarker(tempMarker, marker);
-                }
-                catch (Exception commitError)
-                {
-                    RemoveCreatedFile(tempMarker, stamp);
-                    if (!String.Equals(envStore.Get(matchedSpec.EnvVar), previous, StringComparison.Ordinal))
-                        throw new IOException("提交回滚标记失败，环境变量已再次变化，已保留当前配置。请刷新迁移历史。", commitError);
-                    try
-                    {
-                        envStore.Set(matchedSpec.EnvVar, receipt.Destination);
-                    }
-                    catch (Exception compError)
-                    {
-                        throw new IOException(
-                            "提交回滚标记失败（" + commitError.Message + "），且补偿恢复环境变量 " +
-                            matchedSpec.EnvVar + " = " + receipt.Destination + " 失败（" + compError.Message +
-                            "）；当前环境变量可能已回滚但回执尚未标记。", commitError);
-                    }
-                    throw new IOException(
-                        "提交回滚标记失败，已将环境变量 " + matchedSpec.EnvVar + " 补偿恢复为 " +
-                        receipt.Destination + "（当前回执仍未标记为已回滚）：" + commitError.Message, commitError);
-                }
-
-                // The committed marker is authoritative. Keep the original migration receipt immutable.
-                receipt.Status = "Restored";
-                receipt.RestoredAtUtc = nowUtc;
-                var restoredPath = receipt.HadPreviousValue && !String.IsNullOrWhiteSpace(receipt.PreviousValue)
-                    ? receipt.PreviousValue
-                    : receipt.Source;
-                if (!String.IsNullOrWhiteSpace(restoredPath) && !Directory.Exists(restoredPath))
-                {
-                    receipt.RestoredDirectoryMissing = true;
-                    receipt.RollbackWarning = "环境变量已恢复，但原缓存目录当前不存在：" + restoredPath +
-                        "，后续运行开发工具时可能重建目录或报错，请确认目录状态。";
-                }
-                return receipt;
+                using (var record = FileIdentity.OpenLocalDataRead(path))
+                    return RollbackPinned(path, record, confirmed);
             }
+        }
+
+        private DevCacheMigrationReceipt RollbackPinned(string path, Stream record, DevCacheMigrationReceipt confirmed)
+        {
+            DevCacheMigrationReceipt receipt;
+            try
+            {
+                receipt = ReadReceiptPayload(record);
+            }
+            catch (SerializationException error)
+            {
+                throw new InvalidOperationException("迁移回执文件格式损坏或已篡改，拒绝回滚。", error);
+            }
+
+            DevCacheSpec matchedSpec;
+            if (receipt == null || !TryMatchWhitelistedSpec(receipt, path, out matchedSpec))
+                throw new InvalidOperationException("迁移回执未通过白名单或结构校验，拒绝回滚。");
+            if (confirmed == null || !confirmed.CanRollback || receipt.Id != confirmed.Id || receipt.ToolId != confirmed.ToolId ||
+                receipt.EnvVar != confirmed.EnvVar || receipt.Source != confirmed.Source ||
+                receipt.Destination != confirmed.Destination || receipt.HadPreviousValue != confirmed.HadPreviousValue ||
+                receipt.PreviousValue != confirmed.PreviousValue || receipt.ToolName != confirmed.ToolName ||
+                receipt.MigratedAtUtc != confirmed.MigratedAtUtc || receipt.FileCount != confirmed.FileCount ||
+                receipt.Bytes != confirmed.Bytes || receipt.Status != confirmed.Status || receipt.RestoredAtUtc != confirmed.RestoredAtUtc)
+                throw new InvalidOperationException("迁移记录与确认内容不一致，请刷新后重新确认。");
+            receipt.ReceiptPath = path;
+
+            var marker = RestoredMarkerPath(path);
+            string markerTime;
+            if (receipt.Restored || ReadRestoredMarker(marker, out markerTime))
+                throw new InvalidOperationException("该迁移记录已回滚环境变量，不能重复回滚。");
+            if (!MatchesCurrentEnv(receipt))
+            {
+                receipt.Superseded = true;
+                throw new InvalidOperationException("当前环境变量 " + matchedSpec.EnvVar + " 已被后续配置或手动修改覆盖，无法使用旧回执回滚。");
+            }
+
+            var nowUtc = DateTime.UtcNow.ToString("o");
+            var previous = receipt.HadPreviousValue ? receipt.PreviousValue : null;
+            var tempMarker = TemporaryPath(marker);
+            var markerBytes = Encoding.UTF8.GetBytes(nowUtc);
+            var stamp = WriteNew(tempMarker, markerBytes);
+            try
+            {
+                if (!MatchesCurrentEnv(receipt))
+                    throw new InvalidOperationException("环境变量已变化，请刷新迁移历史。");
+                try { envStore.Set(matchedSpec.EnvVar, previous); }
+                catch (Exception writeError)
+                {
+                    string actual;
+                    try { actual = envStore.Get(matchedSpec.EnvVar); }
+                    catch (Exception readError)
+                    {
+                        throw new IOException("环境变量回滚结果未确认，无法回读：" + readError.Message, writeError);
+                    }
+                    if (!String.Equals(actual, previous, StringComparison.Ordinal))
+                        throw new IOException(String.Equals(actual, receipt.Destination, StringComparison.OrdinalIgnoreCase)
+                            ? "环境变量仍为迁移值，未回滚，可重试。"
+                            : "环境变量已被外部修改，回滚结果未确认，已保留当前配置。", writeError);
+                    // The store reported an error after committing. Finish the normal marker transaction.
+                }
+            }
+            catch
+            {
+                RemoveCreatedFile(tempMarker, stamp);
+                throw;
+            }
+
+            try
+            {
+                if (commitRestoredMarker == null) CopyObject.PublishDraft(tempMarker, marker, stamp);
+                else commitRestoredMarker(tempMarker, marker);
+                VerifyCreatedFile(marker, stamp, markerBytes);
+            }
+            catch (Exception commitError)
+            {
+                RemoveCreatedFile(tempMarker, stamp);
+                if (!String.Equals(envStore.Get(matchedSpec.EnvVar), previous, StringComparison.Ordinal))
+                    throw new IOException("提交回滚标记失败，环境变量已再次变化，已保留当前配置。请刷新迁移历史。", commitError);
+                try
+                {
+                    envStore.Set(matchedSpec.EnvVar, receipt.Destination);
+                }
+                catch (Exception compError)
+                {
+                    throw new IOException(
+                        "提交回滚标记失败（" + commitError.Message + "），且补偿恢复环境变量 " +
+                        matchedSpec.EnvVar + " = " + receipt.Destination + " 失败（" + compError.Message +
+                        "）；当前环境变量可能已回滚但回执尚未标记。", commitError);
+                }
+                throw new IOException(
+                    "提交回滚标记失败，已将环境变量 " + matchedSpec.EnvVar + " 补偿恢复为 " +
+                    receipt.Destination + "（当前回执仍未标记为已回滚）：" + commitError.Message, commitError);
+            }
+
+            // The committed marker is authoritative. Keep the original migration receipt immutable.
+            receipt.Status = "Restored";
+            receipt.RestoredAtUtc = nowUtc;
+            var restoredPath = receipt.HadPreviousValue && !String.IsNullOrWhiteSpace(receipt.PreviousValue)
+                ? receipt.PreviousValue
+                : receipt.Source;
+            if (!String.IsNullOrWhiteSpace(restoredPath) && !Directory.Exists(restoredPath))
+            {
+                receipt.RestoredDirectoryMissing = true;
+                receipt.RollbackWarning = "环境变量已恢复，但原缓存目录当前不存在：" + restoredPath +
+                    "，后续运行开发工具时可能重建目录或报错，请确认目录状态。";
+            }
+            return receipt;
         }
 
         internal static string ResolveBlock(CopyPlan copyPlan, long available, bool hasFreeSpaceOverride, bool isFat32)
@@ -664,7 +683,7 @@ namespace DiskDesk
 
         internal static DevCacheMigrationReceipt ValidateImport(Stream stream, string fileName)
         {
-            var receipt = (DevCacheMigrationReceipt)new DataContractJsonSerializer(typeof(DevCacheMigrationReceipt)).ReadObject(stream);
+            var receipt = ReadReceiptPayload(stream);
             DevCacheSpec matched;
             if (!TryMatchWhitelistedSpec(receipt, fileName, out matched))
                 throw new IOException("开发缓存迁移记录未通过校验。");
@@ -751,11 +770,6 @@ namespace DiskDesk
             catch (System.Security.SecurityException) { return false; }
         }
 
-        private static void DefaultCommitRestoredMarker(string tempPath, string targetPath)
-        {
-            File.Move(tempPath, targetPath);
-        }
-
         private bool MatchesCurrentEnv(DevCacheMigrationReceipt receipt)
         {
             if (receipt == null || String.IsNullOrWhiteSpace(receipt.EnvVar) || String.IsNullOrWhiteSpace(receipt.Destination))
@@ -813,41 +827,29 @@ namespace DiskDesk
             return receiptPath + ".restored";
         }
 
-        private static string ReadRestoredTime(string marker)
+        private static bool ReadRestoredMarker(string marker, out string restoredTime)
         {
-            // The marker still blocks repeated rollback if its timestamp is missing or unreadable.
-            try
+            // Even damaged markers must block repeating the environment change.
+            restoredTime = null;
+            using (var stream = LocalDataGuard.OpenOptionalRead(marker))
             {
-                using (var stream = new FileStream(marker, FileMode.Open, FileAccess.Read, FileShare.Read))
+                if (stream == null) return false;
+                if (stream.Length > 128) return true;
+                using (var reader = new StreamReader(stream, Encoding.UTF8))
                 {
-                    CopyObject.ReadStream(stream, marker);
-                    if (stream.Length > 128) return null;
-                    using (var reader = new StreamReader(stream, Encoding.UTF8))
-                    {
-                        var text = reader.ReadToEnd().Trim();
-                        DateTime timestamp;
-                        return DateTime.TryParseExact(text, "o", System.Globalization.CultureInfo.InvariantCulture,
-                            System.Globalization.DateTimeStyles.RoundtripKind, out timestamp) &&
-                            timestamp.Kind == DateTimeKind.Utc ? text : null;
-                    }
+                    var text = reader.ReadToEnd().Trim();
+                    DateTime timestamp;
+                    if (DateTime.TryParseExact(text, "o", System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.RoundtripKind, out timestamp) &&
+                        timestamp.Kind == DateTimeKind.Utc) restoredTime = text;
+                    return true;
                 }
             }
-            catch (IOException) { return null; }
-            catch (UnauthorizedAccessException) { return null; }
         }
 
-        private FileStream LockReceipts()
+        private LocalDataGuard LockReceipts()
         {
-            Directory.CreateDirectory(receiptsDirectory);
-            try
-            {
-                return new FileStream(Path.Combine(receiptsDirectory, "migration.lock"),
-                    FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-            }
-            catch (IOException)
-            {
-                throw new IOException("已有开发缓存迁移或回滚正在进行。");
-            }
+            return LocalDataGuard.AcquireLock(Path.Combine(receiptsDirectory, "migration.lock"));
         }
 
         private static CopyObject WriteReceipt(string path, DevCacheMigrationReceipt receipt)
@@ -859,9 +861,10 @@ namespace DiskDesk
                 serializer.WriteObject(memory, receipt);
                 payload = memory.ToArray();
             }
+            if (payload.Length > 65536) throw new IOException("开发缓存迁移记录过大。");
             var temp = TemporaryPath(path);
             var stamp = WriteNew(temp, payload);
-            try { File.Move(temp, path); }
+            try { CopyObject.PublishDraft(temp, path, stamp); }
             catch
             {
                 RemoveCreatedFile(temp, stamp);
@@ -878,18 +881,27 @@ namespace DiskDesk
         private static CopyObject WriteNew(string path, byte[] payload)
         {
             CopyObject stamp;
-            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+            using (var stream = new FileStream(path, FileMode.CreateNew, System.Security.AccessControl.FileSystemRights.Modify,
+                FileShare.None, 4096, FileOptions.None))
             {
-                stream.Write(payload, 0, payload.Length);
-                stream.Flush(true);
-                stamp = CopyObject.ReadStream(stream, path);
+                try
+                {
+                    stream.Write(payload, 0, payload.Length);
+                    stream.Flush(true);
+                    stamp = CopyObject.ReadStream(stream, path);
+                }
+                catch
+                {
+                    CopyObject.DiscardStagedReceipt(stream, path);
+                    throw;
+                }
             }
             return VerifyCreatedFile(path, stamp, payload);
         }
 
         private static CopyObject VerifyCreatedFile(string path, CopyObject stamp, byte[] payload)
         {
-            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var stream = FileIdentity.OpenLocalDataRead(path))
             {
                 var current = CopyObject.ReadStream(stream, path);
                 if (!current.SameObject(stamp) || stream.Length != payload.Length)
@@ -902,9 +914,13 @@ namespace DiskDesk
 
         private static DevCacheMigrationReceipt ReadReceipt(string path)
         {
-            var serializer = new DataContractJsonSerializer(typeof(DevCacheMigrationReceipt));
-            using (var stream = File.OpenRead(path))
-                return (DevCacheMigrationReceipt)serializer.ReadObject(stream);
+            using (var stream = FileIdentity.OpenLocalDataRead(path)) return ReadReceiptPayload(stream);
+        }
+
+        private static DevCacheMigrationReceipt ReadReceiptPayload(Stream stream)
+        {
+            if (stream.Length == 0 || stream.Length > 65536) throw new IOException("开发缓存迁移记录大小异常。");
+            return (DevCacheMigrationReceipt)new DataContractJsonSerializer(typeof(DevCacheMigrationReceipt)).ReadObject(stream);
         }
 
         private static void RemoveCreatedFile(string path, CopyObject stamp)

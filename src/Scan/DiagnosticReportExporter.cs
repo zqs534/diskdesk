@@ -21,6 +21,7 @@ namespace DiskDesk
         public Snapshot SnapshotBefore { get; set; }
         public Snapshot SnapshotAfter { get; set; }
         public SnapshotDiff SnapshotDiff { get; set; }
+        public SnapshotHistory History { get; set; }
         public string SnapshotLoadWarning { get; set; }
 
         public DiagnosticReportData()
@@ -278,10 +279,10 @@ namespace DiskDesk
             else
             {
                 var summaries = LargeFileClassifier.Summarize(report.Scan.LargeFiles);
-                long largeTotal = summaries.Sum(s => s.Bytes);
+                decimal largeTotal = summaries.Sum(s => s.Bytes);
                 if (summaries.Count > 0)
                 {
-                    sb.AppendLine("### 大文件分类分布摘要（已采集 " + report.Scan.LargeFiles.Count + " 个大文件，合计 " + Units.Size(largeTotal) + "）");
+                    sb.AppendLine("### 大文件分类分布摘要（已采集 " + report.Scan.LargeFiles.Count + " 个大文件，合计 " + Units.TotalSize(largeTotal) + "）");
                     sb.AppendLine();
                     sb.AppendLine("| 类别 | 文件数 | 总大小 | 占比 |");
                     sb.AppendLine("| :--- | ---: | ---: | ---: |");
@@ -316,7 +317,7 @@ namespace DiskDesk
             else
             {
                 sb.AppendLine("- 检测时间：" + report.SpaceDiagnostics.CompletedAt.ToString("yyyy-MM-dd HH:mm:ss") +
-                    " · 合计约 " + Units.Size(report.SpaceDiagnostics.TotalBytes) +
+                    " · 合计约 " + Units.TotalSize(report.SpaceDiagnostics.TotalBytes) +
                     " · 跳过链接/云占位 " + report.SpaceDiagnostics.SkippedLinks.ToString("N0") + " 处");
                 sb.AppendLine();
                 sb.AppendLine("### 常见空间大户");
@@ -332,7 +333,9 @@ namespace DiskDesk
                     foreach (var item in report.SpaceDiagnostics.Items)
                     {
                         var advice = item.Advice ?? "";
-                        if (!String.IsNullOrWhiteSpace(item.SuggestedCommand))
+                        if (item.Category == SpaceHogCategory.VirtualDisk)
+                            advice = item.AllocationLabel + "。 " + advice;
+                        if (item.Category != SpaceHogCategory.VirtualDisk && !String.IsNullOrWhiteSpace(item.SuggestedCommand))
                             advice += "（命令：" + item.SuggestedCommand + "）";
                         sb.AppendLine("| " + MdCell(item.Name, opts) + " | " + MdCell(item.CategoryLabel, opts) + " | " +
                             MdCell(item.Size, opts) + " | " + MdCode(item.Path, opts) + " | " + MdCell(advice, opts) + " |");
@@ -372,8 +375,8 @@ namespace DiskDesk
             {
                 if (report.CleanupPreview != null)
                 {
-                    long totalCleanable = report.CleanupPreview.Items.Sum(i => i.Bytes);
-                    sb.AppendLine("### 清理候选预览（合计 " + Units.Size(totalCleanable) + "）");
+                    decimal totalCleanable = report.CleanupPreview.Items.Sum(i => (decimal)i.Bytes);
+                    sb.AppendLine("### 清理候选预览（合计 " + Units.TotalSize(totalCleanable) + "）");
                     sb.AppendLine();
                     var activeItems = report.CleanupPreview.Items.Where(i => i.Count > 0).ToList();
                     if (activeItems.Count == 0)
@@ -469,6 +472,8 @@ namespace DiskDesk
                 }
             }
             sb.AppendLine();
+
+            AppendHistory(sb, report, opts, false);
 
             // 8. Disk Health (SMART)
             sb.AppendLine("## 8. 磁盘健康（SMART）");
@@ -659,10 +664,10 @@ namespace DiskDesk
             else
             {
                 var summaries = LargeFileClassifier.Summarize(report.Scan.LargeFiles);
-                long largeTotal = summaries.Sum(s => s.Bytes);
+                decimal largeTotal = summaries.Sum(s => s.Bytes);
                 if (summaries.Count > 0)
                 {
-                    sb.AppendLine("<h3>大文件分类分布摘要（已采集 " + report.Scan.LargeFiles.Count + " 个大文件，合计 " + Units.Size(largeTotal) + "）</h3>");
+                    sb.AppendLine("<h3>大文件分类分布摘要（已采集 " + report.Scan.LargeFiles.Count + " 个大文件，合计 " + Units.TotalSize(largeTotal) + "）</h3>");
                     sb.AppendLine("<table><thead><tr><th>类别</th><th class=\"num\">文件数</th><th class=\"num\">总大小</th><th class=\"num\">占比</th></tr></thead><tbody>");
                     foreach (var s in summaries)
                     {
@@ -697,7 +702,7 @@ namespace DiskDesk
             else
             {
                 sb.AppendLine("<p class=\"muted\">检测时间：" + SafeHtml(report.SpaceDiagnostics.CompletedAt.ToString("yyyy-MM-dd HH:mm:ss"), opts) +
-                    " · 合计约 " + Units.Size(report.SpaceDiagnostics.TotalBytes) +
+                    " · 合计约 " + Units.TotalSize(report.SpaceDiagnostics.TotalBytes) +
                     " · 跳过链接/云占位 " + report.SpaceDiagnostics.SkippedLinks.ToString("N0") + " 处</p>");
                 sb.AppendLine("<h3>常见空间大户</h3>");
                 if (report.SpaceDiagnostics.Items.Count == 0)
@@ -710,7 +715,9 @@ namespace DiskDesk
                     foreach (var item in report.SpaceDiagnostics.Items)
                     {
                         var advice = item.Advice ?? "";
-                        if (!String.IsNullOrWhiteSpace(item.SuggestedCommand))
+                        if (item.Category == SpaceHogCategory.VirtualDisk)
+                            advice = item.AllocationLabel + "。 " + advice;
+                        if (item.Category != SpaceHogCategory.VirtualDisk && !String.IsNullOrWhiteSpace(item.SuggestedCommand))
                             advice += "（命令：" + item.SuggestedCommand + "）";
                         sb.AppendLine("<tr><td>" + SafeHtml(item.Name, opts) + "</td><td><span class=\"pill\">" + SafeHtml(item.CategoryLabel, opts) +
                             "</span></td><td class=\"num\">" + SafeHtml(item.Size, opts) + "</td><td><code>" + SafeHtml(item.Path, opts) +
@@ -751,8 +758,8 @@ namespace DiskDesk
             {
                 if (report.CleanupPreview != null)
                 {
-                    long totalCleanable = report.CleanupPreview.Items.Sum(i => i.Bytes);
-                    sb.AppendLine("<h3>清理候选预览（合计 " + Units.Size(totalCleanable) + "）</h3>");
+                    decimal totalCleanable = report.CleanupPreview.Items.Sum(i => (decimal)i.Bytes);
+                    sb.AppendLine("<h3>清理候选预览（合计 " + Units.TotalSize(totalCleanable) + "）</h3>");
                     var activeItems = report.CleanupPreview.Items.Where(i => i.Count > 0).ToList();
                     if (activeItems.Count == 0)
                     {
@@ -838,6 +845,8 @@ namespace DiskDesk
             }
             sb.AppendLine("</div>");
 
+            AppendHistory(sb, report, opts, true);
+
             // 8. Disk Health (SMART)
             sb.AppendLine("<div class=\"card\"><h2>8. 磁盘健康（SMART）</h2>");
             if (report.DiskHealth == null)
@@ -888,24 +897,54 @@ namespace DiskDesk
 
         private static List<DirectoryNode> TopDirectories(ScanResult scan, int maxCount)
         {
-            var list = new List<DirectoryNode>();
-            if (scan == null || scan.Tree == null) return list;
-            int limit = Math.Max(1, maxCount);
-            var stack = new Stack<DirectoryNode>();
-            foreach (var child in scan.Tree.Children)
-                stack.Push(child);
-            while (stack.Count != 0)
+            return DirectoryQuery.Top(scan == null ? null : scan.Tree, 1, Int32.MaxValue, Math.Max(1, maxCount))
+                .Select(item => item.Node).ToList();
+        }
+
+        private static void AppendHistory(StringBuilder sb, DiagnosticReportData report, DiagnosticExportOptions opts, bool html)
+        {
+            var history = report.History;
+            if (history == null) return;
+            var title = "多期容量趋势 · " + history.Drive + " · 最近 " + SnapshotHistory.Limit + " 份有效快照";
+            sb.AppendLine(html ? "<div class=\"card\"><h2>" + SafeHtml(title, opts) + "</h2>" : "## " + MdCell(title, opts));
+            if (history.Warning != null && report.SnapshotBefore != null)
+                sb.AppendLine(html ? "<p>" + SafeHtml(history.Warning, opts) + "</p>" : MdCell(history.Warning, opts));
+            var samples = history.Samples;
+            if (samples.Count == 0) sb.AppendLine(html ? "<p>暂无有效容量记录。</p>" : "暂无有效容量记录。");
+            else
             {
-                var current = stack.Pop();
-                if (current.TotalBytes > 0) list.Add(current);
-                foreach (var child in current.Children)
-                    stack.Push(child);
+                if (html && samples.Count > 1)
+                {
+                    long first = samples.First().At.Ticks;
+                    long span = Math.Max(1L, samples.Last().At.Ticks - first);
+                    long low = samples.Min(s => s.Used), high = samples.Max(s => s.Used);
+                    var coords = samples.Select(s => String.Format(System.Globalization.CultureInfo.InvariantCulture,
+                        "{0:0.##},{1:0.##}", 12 + (s.At.Ticks - first) * 616.0 / span,
+                        high == low ? 60 : 10 + (high - s.Used) * 100.0 / (high - low)));
+                    sb.AppendLine("<svg viewBox=\"0 0 640 120\" role=\"img\" aria-label=\"各期已用容量，按时间排列\">" +
+                        "<polyline stroke=\"#2467ae\" stroke-width=\"3\" fill=\"none\" points=\"" +
+                        String.Join(" ", coords) + "\"/></svg>");
+                }
+                sb.AppendLine(html ? "<table><thead><tr><th>采集时间</th><th>已用</th><th>剩余</th><th>总容量</th></tr></thead><tbody>" :
+                    "\n| 采集时间 | 已用 | 剩余 | 总容量 |\n| :--- | ---: | ---: | ---: |");
+                foreach (var point in samples)
+                {
+                    var values = new[] { point.Label, Units.Size(point.Used), Units.Size(point.Free), Units.Size(point.Total) };
+                    sb.AppendLine(html ? "<tr><td>" + String.Join("</td><td>", values.Select(HtmlEncode)) + "</td></tr>" :
+                        "| " + String.Join(" | ", values.Select(v => MdCell(v, opts))) + " |");
+                }
+                sb.AppendLine(html ? "</tbody></table>" : "");
             }
-            return list
-                .OrderByDescending(n => n.TotalBytes)
-                .ThenBy(n => n.Path ?? "", StringComparer.OrdinalIgnoreCase)
-                .Take(limit)
-                .ToList();
+            sb.AppendLine(html ? "<p>" + SafeHtml(history.Scope, opts) + "</p>" : MdCell(history.Scope, opts));
+            foreach (var group in new[] { history.Growth, history.Released })
+            {
+                var heading = group == history.Growth ? SnapshotHistory.GrowthTitle : SnapshotHistory.ReleasedTitle;
+                if (group.Count == 0)
+                    sb.AppendLine(html ? "<h3>" + heading + "</h3><p>暂无符合条件的变化。</p>" : "\n### " + heading + "\n\n暂无符合条件的变化。");
+                else if (html) AppendHtmlDeltaGroup(sb, heading, group, opts);
+                else AppendMarkdownDeltaGroup(sb, heading, group, opts);
+            }
+            sb.AppendLine(html ? "</div>" : "");
         }
 
         private static void AppendMarkdownDeltaGroup(StringBuilder sb, string title, IReadOnlyList<DirectoryDelta> items, DiagnosticExportOptions opts)

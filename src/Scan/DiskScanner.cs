@@ -27,6 +27,37 @@ namespace DiskDesk
         public string Name { get; set; }
         public string Path { get; set; }
         public DirectoryNode Parent { get; set; }
+        // Only mixed folders need an array. Drop recursive buckets once consumed by the parent.
+        private CategoryWeights direct;
+        private long[] mixedSubtree;
+        public string DominantCategory { get; private set; }
+
+        internal void AddType(string name, long bytes)
+        {
+            if (bytes > 0) direct.Add(LargeFileClassifier.Classify(name), bytes);
+        }
+
+        internal long DirectWeight(int index) { return direct.Weight(index); }
+
+        internal void FinishTypes()
+        {
+            if (children == null)
+            {
+                DominantCategory = direct.Dominant;
+                mixedSubtree = direct.Mixed;
+                return;
+            }
+            var total = new CategoryWeights();
+            total.Merge(direct.Mixed, direct.Dominant, SelfBytes);
+            foreach (var child in children)
+            {
+                total.Merge(child.mixedSubtree, child.DominantCategory, child.TotalBytes);
+                child.mixedSubtree = null;
+            }
+            DominantCategory = total.Dominant;
+            if (Parent != null) mixedSubtree = total.Mixed;
+        }
+
         public long SelfBytes;
         public long SelfFileCount;
         public long TotalBytes;
@@ -48,7 +79,7 @@ namespace DiskDesk
             children.Sort((a, b) =>
             {
                 int bySize = b.TotalBytes.CompareTo(a.TotalBytes);
-                return bySize != 0 ? bySize : String.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+                return bySize != 0 ? bySize : DirectoryQuery.CompareName(a, b);
             });
         }
     }
@@ -98,6 +129,13 @@ namespace DiskDesk
             return bytes < 0 ? "−" + Size(UnsignedMagnitude(bytes)) : Size((ulong)bytes);
         }
 
+        // Aggregated logical sizes may exceed UInt64, e.g. overlapping sparse-file entries.
+        public static string TotalSize(decimal bytes)
+        {
+            if (bytes >= 0 && bytes <= UInt64.MaxValue) return Size((ulong)bytes);
+            return (bytes / 1099511627776m).ToString("N1") + " TiB";
+        }
+
         public static string Size(ulong bytes)
         {
             var units = new[] { "B", "KiB", "MiB", "GiB", "TiB" };
@@ -135,13 +173,16 @@ namespace DiskDesk
         {
             token.ThrowIfCancellationRequested();
             var result = new ScanResult { Root = root, Mode = quickFolders == null ? "完整目录扫描" : "快速扫描" };
+            root = LocalScanPath(root);
+            if (root == null) { Skip(result, result.Root, 123, false); return result; }
+            result.Root = root;
             if (!Reachable(root, result, false)) return result;
             var rootNode = new DirectoryNode { Name = DirectoryDisplayName(root), Path = root };
             if (quickFolders != null)
             {
                 var covered = new List<string>();
                 foreach (var folder in quickFolders.Where(f => !String.IsNullOrWhiteSpace(f))
-                    .Select(f => Path.GetFullPath(f).TrimEnd('\\')).Where(f => f.Length > 2)
+                    .Select(LocalScanPath).Where(f => f != null && f.Length > 3)
                     .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(f => f.Length))
                 {
                     token.ThrowIfCancellationRequested();
@@ -161,11 +202,12 @@ namespace DiskDesk
                     if (entry.IsDirectory) AddFolder(path, rootNode, result, token, progress);
                     else
                     {
-                        rootNode.SelfBytes += entry.Length;
+                        rootNode.AddType(entry.Name, entry.Length);
+                        rootNode.SelfBytes = AddBytes(rootNode.SelfBytes, entry.Length);
                         rootNode.SelfFileCount++;
                         AddFile(entry, path, rootFiles, result);
                     }
-                });
+                }, deferFileName: true);
                 if (rootFiles.Count != 0) result.Rows.Add(rootFiles);
             }
             token.ThrowIfCancellationRequested();
@@ -222,13 +264,13 @@ namespace DiskDesk
                     return;
                 }
                 if (constructCandidate != null && !constructCandidate(filePath)) return;
-                measurement.Bytes += entry.Length;
+                measurement.Bytes = AddBytes(measurement.Bytes, entry.Length);
                 measurement.Count++;
                 if (eligible != null) eligible(filePath);
             };
             if (topLevelOnly) Visit(path, scan, token, inspect);
             else Walk(path, scan, token, inspect);
-            if (scan.ErrorCount + scan.LinkCount > 0)
+            if (scan.ErrorCount != 0 || scan.LinkCount != 0)
                 measurement.Note = "跳过 " + scan.ErrorCount + " 个无法读取的位置和 " + scan.LinkCount + " 个链接。";
             return measurement;
         }
@@ -239,7 +281,7 @@ namespace DiskDesk
             var emptyDirs = new List<string>();
             var scan = new ScanResult();
             if (!IsWithin(root, path) || !Reachable(path, scan, true)) return emptyDirs;
-            var rootDir = Path.GetFullPath(path).TrimEnd('\\');
+            var rootDir = LocalScanPath(path);
             long cutoff = cutoffUtc.ToFileTimeUtc();
             const uint disallowedDirAttrs = (uint)(FileAttributes.ReadOnly | FileAttributes.System) | LinkOrCloudAttributes;
             var pending = new Stack<KeyValuePair<string, FindData>>();
@@ -251,14 +293,15 @@ namespace DiskDesk
                 var folder = current.Key;
                 bool isRoot = String.Equals(folder, rootDir, StringComparison.OrdinalIgnoreCase);
                 if (!isRoot && !DirectorySafe(folder, scan, false)) continue;
-                int beforeIssues = scan.ErrorCount + scan.LinkCount;
+                long beforeIssues = (long)scan.ErrorCount + scan.LinkCount;
                 int childEntries = 0;
                 bool visited = Visit(folder, scan, token, (entry, entryPath) =>
                 {
-                    childEntries++;
+                    childEntries = 1; // Only emptiness matters.
                     if (entry.IsDirectory) pending.Push(new KeyValuePair<string, FindData>(entryPath, entry));
                 });
-                if (!isRoot && visited && childEntries == 0 && scan.ErrorCount + scan.LinkCount == beforeIssues &&
+                if (!isRoot && visited && childEntries == 0 && (long)scan.ErrorCount + scan.LinkCount == beforeIssues &&
+                    scan.ErrorCount < Int32.MaxValue && scan.LinkCount < Int32.MaxValue &&
                     current.Value.LastWrite <= cutoff && (current.Value.Attributes & disallowedDirAttrs) == 0 &&
                     (allow == null || allow(folder)))
                 {
@@ -293,7 +336,7 @@ namespace DiskDesk
         {
             if (String.IsNullOrEmpty(path)) return "";
             var trimmed = path.TrimEnd('\\');
-            var name = Path.GetFileName(trimmed);
+            var name = trimmed.Substring(trimmed.LastIndexOf('\\') + 1);
             return String.IsNullOrEmpty(name) ? trimmed : name;
         }
 
@@ -301,13 +344,14 @@ namespace DiskDesk
         {
             var remaining = new Stack<DirectoryNode>();
             var visited = new List<DirectoryNode>();
+            var pendingChildren = new List<DirectoryNode>();
             remaining.Push(rootNode);
             while (remaining.Count != 0)
             {
                 token.ThrowIfCancellationRequested();
                 var node = remaining.Pop();
                 if (!DirectorySafe(node.Path, result, false)) continue;
-                var pendingChildren = new List<DirectoryNode>();
+                pendingChildren.Clear();
                 long selfBytes = 0;
                 long selfFiles = 0;
                 if (!Visit(node.Path, result, token, (entry, path) =>
@@ -318,13 +362,14 @@ namespace DiskDesk
                     }
                     else
                     {
-                        selfBytes += entry.Length;
+                        node.AddType(entry.Name, entry.Length);
+                        selfBytes = AddBytes(selfBytes, entry.Length);
                         selfFiles++;
                         AddFile(entry, path, bucket, result);
                     }
-                })) continue;
+                }, deferFileName: true)) continue;
 
-                node.SelfBytes += selfBytes;
+                node.SelfBytes = AddBytes(node.SelfBytes, selfBytes);
                 node.SelfFileCount += selfFiles;
                 if (node != rootNode && node.Parent != null)
                     node.Parent.AddChild(node);
@@ -333,8 +378,18 @@ namespace DiskDesk
                     remaining.Push(pendingChildren[i]);
             }
             for (int i = visited.Count - 1; i >= 0; i--)
+            {
+                token.ThrowIfCancellationRequested();
                 FinalizeNode(visited[i]);
+            }
             return visited.Count != 0;
+        }
+
+        internal static long AddBytes(long total, long amount)
+        {
+            if (amount < 0 || total < 0 || amount > Int64.MaxValue - total)
+                throw new IOException("文件逻辑大小超出统计范围，已停止本次扫描。");
+            return total + amount;
         }
 
         private static void FinalizeNode(DirectoryNode node)
@@ -346,26 +401,33 @@ namespace DiskDesk
             for (int i = 0; i < list.Count; i++)
             {
                 var child = list[i];
-                totalBytes += child.TotalBytes;
-                totalFiles += child.TotalFileCount;
-                totalDirs += 1 + child.SubdirectoryCount;
+                totalBytes = AddBytes(totalBytes, child.TotalBytes);
+                totalFiles = checked(totalFiles + child.TotalFileCount);
+                totalDirs = checked(totalDirs + 1 + child.SubdirectoryCount);
             }
             node.TotalBytes = totalBytes;
             node.TotalFileCount = totalFiles;
             node.SubdirectoryCount = totalDirs;
+            node.FinishTypes();
             node.SortChildren();
         }
 
-        private static void AddFile(FindData entry, string path, SizeRow bucket, ScanResult result)
+        private static void AddFile(FindData entry, string prefix, SizeRow bucket, ScanResult result)
         {
-            bucket.Bytes += entry.Length;
+            bucket.Bytes = AddBytes(bucket.Bytes, entry.Length);
             bucket.Count++;
             result.FileCount++;
             var top = result.LargeFiles;
             if (top.Count == LargeFileLimit && top[top.Count - 1].Bytes >= entry.Length) return;
-            var row = new SizeRow { Name = entry.Name, Path = path, Bytes = entry.Length, Count = 1 };
-            int at = top.FindIndex(existing => existing.Bytes < row.Bytes);
-            if (at < 0) top.Add(row); else top.Insert(at, row);
+            var row = new SizeRow { Name = entry.Name, Path = prefix + entry.Name, Bytes = entry.Length, Count = 1 };
+            int lo = 0, hi = top.Count;
+            while (lo < hi)
+            {
+                int mid = lo + (hi - lo) / 2;
+                if (top[mid].Bytes >= row.Bytes) lo = mid + 1;
+                else hi = mid;
+            }
+            top.Insert(lo, row);
             if (top.Count > LargeFileLimit) top.RemoveAt(LargeFileLimit);
         }
 
@@ -386,7 +448,7 @@ namespace DiskDesk
             }
         }
 
-        private static bool Visit(string folder, ScanResult result, CancellationToken token, Action<FindData, string> yieldEntry)
+        private static bool Visit(string folder, ScanResult result, CancellationToken token, Action<FindData, string> yieldEntry, bool deferFileName = false, bool stopAtFirst = false)
         {
             token.ThrowIfCancellationRequested();
             FindData entry;
@@ -409,9 +471,9 @@ namespace DiskDesk
                 {
                     token.ThrowIfCancellationRequested();
                     if (entry.Name == "." || entry.Name == "..") continue;
-                    string path = prefix + entry.Name;
-                    if (entry.IsLink) Skip(result, path, 0, true);
-                    else yieldEntry(entry, path);
+                    if (entry.IsLink) Skip(result, prefix + entry.Name, 0, true);
+                    else yieldEntry(entry, deferFileName && !entry.IsDirectory ? prefix : prefix + entry.Name);
+                    if (stopAtFirst) return true;
                 } while (FindNextFile(handle, out entry));
                 last = Marshal.GetLastWin32Error();
                 if (last != 18) Skip(result, folder, last, false);
@@ -420,21 +482,115 @@ namespace DiskDesk
             finally { FindClose(handle); }
         }
 
-        private static bool IsWithin(string root, string path)
+        internal static void VisitCompleteDirectory(string path, CancellationToken token, Action<string, bool> visit)
         {
-            if (String.IsNullOrWhiteSpace(path)) return false;
-            return Path.GetFullPath(path).StartsWith(Path.GetFullPath(root).TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
+            token.ThrowIfCancellationRequested();
+            var scan = new ScanResult();
+            using (var pin = PinReachableDirectory(path, scan))
+            {
+                if (pin == null || !Visit(path, scan, token, (entry, item) => visit(item, entry.IsDirectory)) ||
+                    scan.LinkCount != 0 || scan.ErrorCount != 0)
+                    throw new IOException("无法完整枚举本地目录，遇到链接、占位文件或访问错误：" + path);
+            }
+            token.ThrowIfCancellationRequested();
+        }
+
+        internal static uint LocalAttributes(string path)
+        {
+            if (String.IsNullOrEmpty(path) || LocalScanPath(path) != path) throw new IOException("无法核实本地路径。");
+            uint raw = GetFileAttributes(NativePath(path));
+            if (raw != InvalidAttributes) return raw;
+            int code = Marshal.GetLastWin32Error();
+            if (code == 2) throw new FileNotFoundException("文件不存在。", path);
+            if (code == 3) throw new DirectoryNotFoundException("目录不存在：" + path);
+            if (code == 5) throw new UnauthorizedAccessException("无权读取文件属性：" + path);
+            throw new IOException("无法读取文件属性：" + path, new System.ComponentModel.Win32Exception(code));
+        }
+
+        internal static bool IsEmptyLocalDirectory(string path)
+        {
+            var result = new ScanResult();
+            if (!Reachable(path, result, false)) return false;
+            bool found = false;
+            return Visit(path, result, CancellationToken.None, (entry, file) => found = true, stopAtFirst: true) &&
+                !found && result.LinkCount == 0 && result.ErrorCount == 0;
+        }
+
+        internal static string LocalParent(string path)
+        {
+            var full = LocalScanPath(path);
+            if (full == null || full.Length <= 3) return null;
+            int end = full.LastIndexOf('\\');
+            return full.Substring(0, Math.Max(3, end));
+        }
+
+        internal static bool IsWithin(string root, string path)
+        {
+            var parent = LocalScanPath(root);
+            var target = LocalScanPath(path);
+            return parent != null && target != null &&
+                target.StartsWith(parent.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Native enumeration uses the extended-length prefix. Only pass unambiguous DOS paths:
+        // Framework Path.GetFullPath can both reject long paths and normalize away unsafe components.
+        internal static string LocalScanPath(string path)
+        {
+            if (String.IsNullOrEmpty(path) || path.Length < 3 || path.Length > 32760 || path[1] != ':' ||
+                !(path[0] >= 'A' && path[0] <= 'Z' || path[0] >= 'a' && path[0] <= 'z')) return null;
+            path = path.Replace('/', '\\');
+            if (path[2] != '\\') return null;
+            path = path.TrimEnd('\\');
+            if (path.Length == 2) return path + "\\";
+            int start = 3;
+            for (int i = start; i <= path.Length; i++)
+            {
+                if (i == path.Length || path[i] == '\\')
+                {
+                    if (i == start || i - start > 255 || path[i - 1] == '.' || path[i - 1] == ' ') return null;
+                    start = i + 1;
+                }
+                else if (path[i] < ' ' || ":*?\"<>|".IndexOf(path[i]) >= 0) return null;
+            }
+            return path;
+        }
+
+        internal static bool LocalDirectoryChain(string path)
+        {
+            return !String.IsNullOrEmpty(path) && path.Length >= 3 && path[1] == ':' &&
+                Reachable(path, new ScanResult(), true) && FileIdentity.IsPlainDirectory(path);
+        }
+
+        internal static IDisposable PinReachableDirectory(string path, ScanResult result)
+        {
+            if (!Reachable(path, result, false)) return null;
+            try
+            {
+                var handle = CopyObject.PinDirectory(path);
+                bool verified = false;
+                try
+                {
+                    verified = FileIdentity.DirectoryStreamsSafe(handle);
+                    if (verified) return handle;
+                }
+                finally { if (!verified) handle.Dispose(); }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            Skip(result, path, 5, false);
+            return null;
         }
 
         private static bool Reachable(string path, ScanResult result, bool missingIsNormal)
         {
-            var normalized = Path.GetFullPath(path);
-            var root = Path.GetPathRoot(normalized);
+            var normalized = LocalScanPath(path);
+            if (normalized == null) { Skip(result, path, 123, false); return false; }
+            var root = normalized.Substring(0, 3);
             if (!DirectorySafe(root, result, false)) return false;
             var cursor = root;
             foreach (var segment in normalized.Substring(root.Length).Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries))
             {
-                cursor = Path.Combine(cursor, segment);
+                cursor = cursor.TrimEnd('\\') + "\\" + segment;
                 if (!DirectorySafe(cursor, result, missingIsNormal)) return false;
             }
             return true;
@@ -461,14 +617,17 @@ namespace DiskDesk
 
         private static void Skip(ScanResult result, string path, int error, bool link)
         {
-            if (link) result.LinkCount++;
-            else result.ErrorCount++;
+            if (link)
+            {
+                if (result.LinkCount < Int32.MaxValue) result.LinkCount++;
+            }
+            else if (result.ErrorCount < Int32.MaxValue) result.ErrorCount++;
             if (result.Skipped.Count >= 250) return;
             var reason = link ? "链接或云占位" : error == 5 ? "访问受限" : "无法读取（" + error + "）";
             result.Skipped.Add(reason + "  ·  " + path);
         }
 
-        private static string NativePath(string path) { return @"\\?\" + path; }
+        private static string NativePath(string path) { return @"\\?\" + path.Replace('/', '\\'); }
 
         internal sealed class CandidateMeasurement
         {

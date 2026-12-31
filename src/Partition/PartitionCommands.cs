@@ -29,11 +29,14 @@ namespace DiskDesk
         public static List<PartitionGap> Options(IEnumerable<LayoutDisk> disks)
         {
             var result = new List<PartitionGap>();
+            if (disks == null) return result;
+            var numbers = new HashSet<int>();
             foreach (var disk in disks)
             {
-                if (disk.Style != 2 || disk.Offline || disk.ReadOnly || disk.Clustered || !disk.LargestFree.HasValue ||
+                if (disk == null || disk.Number < 0 || !numbers.Add(disk.Number)) return new List<PartitionGap>();
+                if (!DiskLayout.ValidExtents(disk) || disk.Style != 2 || disk.Offline || disk.ReadOnly || disk.Clustered || !disk.LargestFree.HasValue ||
                     disk.LargestFree.Value < Minimum || String.IsNullOrWhiteSpace(disk.Identity) || String.IsNullOrWhiteSpace(disk.DevicePath)
-                    || disk.Partitions.Any(part => part.Dynamic || part.Offset < 0 || part.Bytes <= 0 || part.Offset > disk.Bytes - part.Bytes))
+                    || disk.Partitions.Any(part => part.Dynamic))
                     continue;
                 long end = MiB;
                 foreach (var part in disk.Partitions.OrderBy(part => part.Offset))
@@ -173,15 +176,45 @@ namespace DiskDesk
 
         public static char[] AvailableLetters(IEnumerable<LayoutDisk> disks)
         {
-            var used = new HashSet<char>(DriveInfo.GetDrives().Select(drive => Char.ToUpperInvariant(drive.Name[0])));
-            foreach (var part in disks.SelectMany(disk => disk.Partitions))
-                if (!String.IsNullOrEmpty(part.Letter)) used.Add(Char.ToUpperInvariant(part.Letter[0]));
+            return AvailableLetters(disks, DriveInfo.GetDrives().Select(drive => drive.Name));
+        }
+
+        internal static char[] AvailableLetters(IEnumerable<LayoutDisk> disks, IEnumerable<string> mounted)
+        {
+            if (disks == null || mounted == null) return new char[0];
+            var used = new HashSet<char>();
+            foreach (var name in mounted)
+            {
+                var root = DiskLayout.DriveRoot(name);
+                if (root == null) return new char[0];
+                used.Add(root[0]);
+            }
+            var numbers = new HashSet<int>();
+            foreach (var disk in disks)
+            {
+                if (disk == null || disk.Number < 0 || !numbers.Add(disk.Number)) return new char[0];
+                foreach (var part in disk.Partitions)
+                {
+                    if (part == null || part.AccessPaths == null) return new char[0];
+                    if (!String.IsNullOrEmpty(part.Letter))
+                    {
+                        var primary = DiskLayout.DriveRoot(part.Letter);
+                        if (primary == null) return new char[0];
+                        used.Add(primary[0]);
+                    }
+                    foreach (var path in part.AccessPaths)
+                    {
+                        var root = DiskLayout.DriveRoot(path);
+                        if (root != null) used.Add(root[0]);
+                    }
+                }
+            }
             return Enumerable.Range('D', 'Z' - 'D' + 1).Select(code => (char)code).Where(letter => !used.Contains(letter)).ToArray();
         }
 
         internal static void CheckLetter(char letter, IEnumerable<char> available)
         {
-            if (letter < 'D' || letter > 'Z' || !available.Contains(letter))
+            if (letter < 'D' || letter > 'Z' || available == null || !available.Contains(letter))
                 throw new InvalidOperationException("请选择当前未占用的 D 至 Z 盘符。");
         }
 
@@ -359,38 +392,66 @@ $basicData = '" + BasicData + @"'
 $disks = @(Get-Disk -UniqueId $diskId)
 if ($disks.Count -ne 1) { throw 'Windows 无法唯一确认目标磁盘。' }
 $disk = $disks[0]
-if ($disk.Number -ne $diskNumber -or $disk.UniqueId -ne $diskId -or $disk.Path -ne $devicePath -or $disk.PartitionStyle -ne 'GPT' -or
-    $disk.IsReadOnly -or $disk.IsOffline -or $disk.IsClustered) { throw '目标磁盘的身份或状态已变化。' }
+function Assert-ClearFlags($item, [string[]]$flags) {
+    foreach ($flag in $flags) {
+        $value = $item.$flag
+        if ($value -isnot [bool] -or $value) { throw ('磁盘或分区状态不允许操作，或无法核实：' + $flag) }
+    }
+}
+function Assert-DataPartition($item) {
+    Assert-ClearFlags $item @('IsBoot','IsSystem','IsHidden','IsReadOnly','IsOffline','IsShadowCopy','IsDAX')
+    if ($item.DiskNumber -ne $diskNumber -or $item.TransitionState -ne 1) { throw '分区不在目标磁盘上或当前状态不稳定。' }
+}
+if ($disk.Number -ne $diskNumber -or $disk.UniqueId -ne $diskId -or $disk.Path -ne $devicePath -or $disk.PartitionStyle -ne 'GPT') {
+    throw '目标磁盘的身份或状态已变化。'
+}
+Assert-ClearFlags $disk @('IsReadOnly','IsOffline','IsClustered')
 function Assert-FreeLetter {
-    $used = @((Get-PSDrive -PSProvider FileSystem).Name) + @((Get-Partition).DriveLetter)
-    if ($used -contains $letter) { throw '目标盘符已被占用。' }
+    if (@((Get-PSDrive -PSProvider FileSystem).Name) -contains $letter) { throw '目标盘符已被占用。' }
+    foreach ($p in @(Get-Partition)) {
+        if ($p.DriveLetter -eq $letter -or @($p.AccessPaths) -contains ([string]$letter + ':\')) { throw '目标盘符已被挂载。' }
+    }
 }
 Assert-FreeLetter
 ";
 
         internal const string CreationScript = "try {\n" + Header + @"
 $end = $start + $length
-$prior = @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)
-if ($prior.Count -ne $disk.NumberOfPartitions -or $disk.LargestFreeExtent -lt $length -or $end -gt ($disk.Size - 1MB) -or
-    @($prior | Where-Object { $_.Offset -lt $end -and ($_.Offset + $_.Size) -gt $start }).Count -ne 0) {
+if ($disk.NumberOfPartitions -eq 0) { $prior = @(Get-Partition | Where-Object DiskNumber -eq $diskNumber) }
+else { $prior = @(Get-Partition -DiskNumber $disk.Number) }
+if ($prior.Count -ne $disk.NumberOfPartitions -or $disk.LargestFreeExtent -lt $length -or $end -gt ($disk.Size - 1MB)) {
     throw '所选区域已不满足新建分区条件。'
+}
+$ids = [Collections.Generic.HashSet[guid]]::new()
+$last = 0
+foreach ($p in ($prior | Sort-Object Offset)) {
+    $id = [guid]$p.Guid
+    if ($id -eq [guid]::Empty -or -not $ids.Add($id) -or $p.DiskNumber -ne $diskNumber -or $p.DiskId -ne $devicePath -or
+        $null -eq $p.Offset -or $p.Offset -lt $last -or $p.Size -le 0 -or $p.Offset -gt $disk.Size -or
+        $p.Size -gt ($disk.Size - $p.Offset)) { throw '已有分区记录无效或范围重叠。' }
+    $last = $p.Offset + $p.Size
+    if ($p.Offset -lt $end -and $last -gt $start) { throw '所选区域已被占用。' }
 }
 } catch { throw ('[DISKDESK_STAGE:NOT_CREATED] ' + $_.Exception.Message) }
 try {
     $created = @(New-Partition -InputObject $disk -Offset $start -Alignment 1MB -Size $length -GptType $basicData -DriveLetter $letter)
 } catch { throw ('[DISKDESK_STAGE:UNCONFIRMED] ' + $_.Exception.Message) }
-if ($created.Count -ne 1 -or -not $created[0].Guid -or @($prior.Guid) -contains $created[0].Guid) {
+$newId = [guid]::Empty
+if ($created.Count -ne 1 -or -not [guid]::TryParse([string]$created[0].Guid, [ref]$newId) -or
+    $newId -eq [guid]::Empty -or $ids.Contains($newId)) {
     throw '[DISKDESK_STAGE:UNCONFIRMED] 无法核对 Windows 新建的分区。请刷新磁盘布局核对。'
 }
 $formatSubmitted = $false
 try {
-    $newPartition = @(Get-Partition -DiskNumber $disk.Number | Where-Object Guid -eq $created[0].Guid)
+    $newPartition = @(Get-Partition -DiskNumber $disk.Number | Where-Object { [guid]$_.Guid -eq $newId })
     if ($newPartition.Count -ne 1 -or $newPartition[0].DiskId -ne $devicePath -or $newPartition[0].Offset -ne $start -or
         $newPartition[0].Size -ne $length -or $newPartition[0].GptType -ne $basicData -or $newPartition[0].DriveLetter -ne $letter) {
         throw '新分区与预览不符，未格式化。请刷新磁盘布局核对。'
     }
+    Assert-DataPartition $newPartition[0]
     $newVolume = @(Get-Volume -Partition $newPartition[0])
     if ($newVolume.Count -ne 1 -or $newVolume[0].DriveLetter -ne $letter -or
+        (-not [string]$newVolume[0].FileSystem -and -not [string]$newVolume[0].FileSystemType) -or
         [string]$newVolume[0].FileSystem -notin @('', 'RAW', 'Unknown') -or
         [string]$newVolume[0].FileSystemType -notin @('', 'RAW', 'Unknown')) {
         throw '无法确认新建分区仍为空白，已停止格式化。'
@@ -412,28 +473,39 @@ try {
 $partNumber = [uint32]::Parse($env:DISKDESK_PARTITION_NUMBER, [Globalization.CultureInfo]::InvariantCulture)
 $partId = [guid]$env:DISKDESK_PARTITION_ID
 $oldLetter = $env:DISKDESK_OLD_LETTER
-$partition = @(Get-Partition -DiskNumber $disk.Number -PartitionNumber $partNumber)
-if ($partition.Count -ne 1) { throw 'Windows 无法唯一确认待调整分区。' }
-$current = $partition[0]
-if ([guid]$current.Guid -ne $partId -or $current.DiskId -ne $devicePath -or $current.DriveLetter -ne $oldLetter -or
-    $current.Offset -ne $start -or $current.Size -ne $length -or $current.GptType -ne $basicData -or
-    $current.IsBoot -or $current.IsSystem -or $current.IsHidden -or $current.IsReadOnly -or $current.IsOffline -or
-    $current.TransitionState -ne 1 -or $current.IsShadowCopy -or $current.IsDAX) { throw '分区与确认的预览不一致。' }
+function Get-ConfirmedPartition([char]$expectedLetter) {
+    $partition = @(Get-Partition -DiskNumber $disk.Number -PartitionNumber $partNumber)
+    if ($partition.Count -ne 1) { throw 'Windows 无法唯一确认待调整分区。' }
+    $item = $partition[0]
+    if ([guid]$item.Guid -ne $partId -or $item.DiskId -ne $devicePath -or $item.DriveLetter -ne $expectedLetter -or
+        $item.Offset -ne $start -or $item.Size -ne $length -or $item.GptType -ne $basicData -or
+        $item.PartitionNumber -ne $partNumber) { throw '分区与确认的预览不一致。' }
+    Assert-DataPartition $item
+    return $item
+}
+Get-ConfirmedPartition $oldLetter | Out-Null
 $paging = @(Get-CimInstance -ClassName Win32_PageFileUsage) + @(Get-CimInstance -ClassName Win32_PageFileSetting)
-$prefix = $oldLetter + ':' + [IO.Path]::DirectorySeparatorChar
-if (@($paging | Where-Object { $_.Name -and $_.Name.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) }).Count -ne 0) {
-    throw '该卷正在使用或配置为分页文件位置。'
+foreach ($entry in $paging) {
+    $name = ([string]$entry.Name).Trim().Replace('/', '\')
+    if ($name -notmatch '\A[A-Za-z]:\\(?:[^\\:*?]+\\)*pagefile\.sys\z' -or $name.Substring(0,1) -eq $oldLetter) {
+        throw '分页文件位置无法确认或引用了原盘符。'
+    }
 }
 $volumes = @(Get-CimInstance -Namespace 'root/CIMV2/Security/MicrosoftVolumeEncryption' -ClassName Win32_EncryptableVolume |
     Where-Object DriveLetter -eq ($oldLetter + ':'))
 if ($volumes.Count -ne 1) { throw '无法在执行前确认 BitLocker 状态。' }
-$conversion = Invoke-CimMethod -InputObject $volumes[0] -MethodName GetConversionStatus -Arguments @{PrecisionFactor=[uint32]0}
-if ($conversion.ReturnValue -ne 0 -or $null -eq $conversion.ConversionStatus -or $conversion.ConversionStatus -ne 0) {
+$conversion = @(Invoke-CimMethod -InputObject $volumes[0] -MethodName GetConversionStatus -Arguments @{PrecisionFactor=[uint32]0})
+if ($conversion.Count -ne 1 -or
+    ($conversion[0].ReturnValue -isnot [uint32] -and $conversion[0].ReturnValue -isnot [int]) -or
+    ($conversion[0].ConversionStatus -isnot [uint32] -and $conversion[0].ConversionStatus -isnot [int]) -or
+    $conversion[0].ReturnValue -ne 0 -or $conversion[0].ConversionStatus -ne 0) {
     throw '该卷的 BitLocker 状态不允许更改盘符。'
 }
+Assert-FreeLetter
+$current = Get-ConfirmedPartition $oldLetter
 Set-Partition -InputObject $current -NewDriveLetter $letter -Confirm:$false
-$actual = @(Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Guid -and [guid]$_.Guid -eq $partId })
-if ($actual.Count -ne 1 -or $actual[0].DriveLetter -ne $letter) { throw 'Windows 未确认新的盘符。' }
+try { Get-ConfirmedPartition $letter | Out-Null }
+catch { throw 'Windows 未能复核更改后的分区及盘符，请刷新布局核对，勿直接重试。' }
 ";
     }
 }
