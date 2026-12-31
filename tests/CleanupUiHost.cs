@@ -282,6 +282,9 @@ namespace DiskDesk
 
             // NEW-07: Negative snapshot JSON in store must degrade SnapshotDiff gracefully without blocking report export.
             var snapDir = Directory.CreateDirectory(Path.Combine(root, "data", "snapshots")).FullName;
+            Show("环境快照");
+            if (headerSubtitle == null || !headerSubtitle.Text.Contains(snapDir))
+                throw new Exception("The snapshot page must show the configured snapshot folder.");
             var okSnap = new Snapshot { CapturedAt = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc), Windows = "Windows 11" };
             var badSnap = new Snapshot
             {

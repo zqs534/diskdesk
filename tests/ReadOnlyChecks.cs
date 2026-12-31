@@ -81,6 +81,8 @@ internal static class ReadOnlyChecks
         relocatedDisk.Disks[0].Partitions.Add(new PartitionInfo { Index = 9, Offset = 65536, Bytes = 16384, Type = "Microsoft 保留分区" });
         Require(SnapshotStore.Compare(previousDisk, relocatedDisk).Any(line => line.Contains("较早快照未记录") && line.Contains("Microsoft 保留分区")),
             "A partition omitted by the older compatibility provider should not be presented as newly created.");
+        SnapshotSizeChecks();
+        PartitionLetterChecks();
         SpaceDiagnosticsChecks(Path.GetDirectoryName(root));
         ExplorerArgumentChecks();
         DirectoryTreeChecks(Path.GetDirectoryName(root));
@@ -92,6 +94,51 @@ internal static class ReadOnlyChecks
         P1ReadOnlyChecks();
         P2ReadOnlyChecks(Path.GetDirectoryName(root));
         Console.WriteLine("PASS: full and quick size totals, junction, stale file preview, cancellation, and snapshot round trip/diff.");
+    }
+
+    private static void SnapshotSizeChecks()
+    {
+        const long gib = 1L << 30;
+        var before = new Snapshot
+        {
+            MemoryBytes = 16 * gib,
+            Volumes = { new VolumeInfo { Root = @"C:\", Total = 512 * gib, Free = 100 * gib } }
+        };
+        var after = new Snapshot
+        {
+            MemoryBytes = 16 * gib + 1,
+            Volumes = { new VolumeInfo { Root = @"C:\", Total = 512 * gib + 4096, Free = 100 * gib - (1 << 20) } }
+        };
+        var diff = SnapshotStore.CompareDetailed(before, after);
+        Require(diff.VolumeChanges.Any(s => s.Contains("剩余空间") && s.Contains(Units.SignedSize(-(1 << 20)))) &&
+            diff.VolumeChanges.Any(s => s.Contains("总容量") && s.Contains(Units.SignedSize(4096))),
+            "Volume changes smaller than display precision must show their direction and size.");
+        Require(diff.GeneralChanges.Single().Contains(Units.SignedSize(1)) && diff.AllChanges.Count == 3,
+            "A memory change must not disappear when rounded sizes match.");
+        var report = new DiagnosticReportData { SnapshotBefore = before, SnapshotAfter = after };
+        var options = new DiagnosticExportOptions();
+        foreach (var text in new[] { DiagnosticReportExporter.ToMarkdown(report, options), DiagnosticReportExporter.ToHtml(report, options) })
+            Require(text.Contains(Units.SignedSize(-(1 << 20))) && text.Contains(Units.SignedSize(4096)) &&
+                text.Contains(Units.SignedSize(1)), "Exported snapshot changes must retain signed sizes.");
+        Require(SnapshotStore.Compare(before, before).Count == 0, "Equal raw sizes must stay silent.");
+        after.Volumes[0].Free = 90 * gib;
+        Require(SnapshotStore.Compare(before, after).Any(s => s.Contains(Units.Size(100 * gib) + " → " + Units.Size(90 * gib))),
+            "Distinct rounded sizes should retain the before/after display.");
+        Console.WriteLine("PASS: small volume and memory changes survive rounding.");
+    }
+
+    private static void PartitionLetterChecks()
+    {
+        var before = SnapshotWithPartition(4096);
+        var after = SnapshotWithPartition(4096);
+        before.Disks[0].Partitions.Add(new PartitionInfo { Index = 2, Offset = 16384, Bytes = 4096, Letters = "G:" });
+        after.Disks[0].Partitions[0].Letters = "G:";
+        after.Disks[0].Partitions.Insert(0, new PartitionInfo { Index = 2, Offset = 16384, Bytes = 4096, Letters = "F:" });
+        var changes = SnapshotStore.Compare(before, after);
+        Require(changes.Count == 2 && changes.Any(s => s.Contains("盘符 · F: → G:")) &&
+            changes.Any(s => s.Contains("盘符 · G: → F:")),
+            "A letter swap on unchanged partitions must not look like moves or resizes.");
+        Console.WriteLine("PASS: partition letter swaps preserve physical layout.");
     }
 
     private static void SpaceDiagnosticsChecks(string testRoot)
