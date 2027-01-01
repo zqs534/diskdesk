@@ -2,7 +2,7 @@
 
 # DiskDesk（磁盘管家）
 
-轻量、安全、可验证的 Windows 磁盘分析、缓存清理与可控迁移工具（C# + WPF / 零第三方依赖）
+在 Windows 上查看目录占用、比较容量变化，预览要清理的文件，管理软件和开发缓存迁移。
 
 [![Latest Release](https://img.shields.io/github/v/release/zqs534/diskdesk)](https://github.com/zqs534/diskdesk/releases/latest)
 [![CI Status](https://img.shields.io/github/actions/workflow/status/zqs534/diskdesk/ci.yml?label=CI)](https://github.com/zqs534/diskdesk/actions/workflows/ci.yml)
@@ -15,139 +15,127 @@
 
 ---
 
-## 📦 快速下载
+## 下载 v1.4.0
 
-无需配置开发环境，前往 [GitHub Releases](https://github.com/zqs534/diskdesk/releases/latest) 的 Assets 区域按需下载即可：
+在 Windows 10 或 11 上，选择下面任一版本即可。两种版本功能相同，保存快照、迁移回执和清理记录的位置不同。
 
-| 版本 | 推荐文件 | 体积 | 适用场景 |
-| :--- | :--- | :--- | :--- |
-| **Windows（绿色便携版）** | `DiskDesk-vX.Y.Z.exe` | `~640 KB` | 单文件免安装，双击直接运行，数据存同级 `data\` 目录 |
-| **Windows（安装版）** | `DiskDesk-vX.Y.Z-Setup.exe` | `~2.2 MB` | 标准安装向导，自动创建快捷方式与卸载入口，数据存 `%LocalAppData%\DiskDesk\data\` |
-| **校验文件** | `SHA256SUMS.txt` | `~180 B` | 核验上述可执行文件与 GitHub Actions 构建产物一致 |
+| 下载 | 使用方式 | 数据目录 |
+| --- | --- | --- |
+| [便携版 DiskDesk-v1.4.0.exe](https://github.com/zqs534/diskdesk/releases/download/v1.4.0/DiskDesk-v1.4.0.exe) | 放到有写入权限的普通文件夹，双击运行 | 程序同级 `data\` |
+| [安装包 DiskDesk-v1.4.0-Setup.exe](https://github.com/zqs534/diskdesk/releases/download/v1.4.0/DiskDesk-v1.4.0-Setup.exe) | 按向导安装，提供快捷方式和卸载入口 | `%LocalAppData%\DiskDesk\data\` |
 
-<details>
-<summary>💡 首次启动弹出「Windows 已保护你的电脑 / 未知发布者」提示？（点此展开解决方法）</summary>
-
-- 本项目为独立开源构建，暂未购置商业代码签名证书。若触发 Windows SmartScreen 拦截，请点击弹窗左侧「**更多信息**」→「**仍要运行**」（或右键属性勾选「**解除锁定**」）。
-- 下载后建议执行 `Get-FileHash .\DiskDesk-vX.Y.Z.exe -Algorithm SHA256` 与 `SHA256SUMS.txt` 比对校验。
-- **便携版切换安装版**：可在安装版「总览」页点击「**导入便携版数据**」，无覆盖迁移旧回执、快照与审计记录（同步展示同名冲突及失败明细，保留原目录）。
-- **卸载安全保留**：卸载安装版时仅删除程序文件与快捷方式，刻意保留 `%LocalAppData%\DiskDesk\data\`，避免误删历史迁移回执。
-
-</details>
-
----
-
-## ⚡ 为什么选择 DiskDesk？
-
-- **极致轻量**：纯 C# 5 + 原生 WPF 调用 Windows 系统自带 `.NET Framework 4.x`，单文件便携版仅 `~640 KB`，双击秒开，无 Electron / WebView2 内存负担。
-- **默认低权限**：程序清单固定 `asInvoker` 普通权限启动，日常扫描、诊断、清理预览与快照零 UAC 弹窗；仅分区变更或 Store 迁移时按需提权，并提前明文展示确认参数。
-- **内核级防误删**：采用 `FILE_FLAG_OPEN_REPARSE_POINT` + `FileIdInfo` 独占句柄复核路径与硬链接计数（`Links == 1`）防范 TOCTOU 竞态，全流程严禁穿透符号链接、目录联接（Junction）与 OneDrive 云占位符。
-- **Fail-Closed 保护与预演锁单**：所有清理与构建产物删除必须先经只读预演锁定精确文件清单，绝不删除预演后新建的文件；迁移保护回执损坏/被锁或 Git 索引不可核实时强制停删。
-- **可追溯、可回滚**：Win32 迁移与开发缓存环境变量迁移均持久化回执并支持一键回滚，全部清理操作原子写入本地审计日志，便于核对与复盘。
-
----
-
-## 🧭 核心功能详解
-
-### 1. 磁盘空间分析与大文件分类
-
-- **多卷高速长路径扫描**：默认面向系统盘（读取 `SystemDrive`），支持切换扫描本机其他固定 NTFS 卷，提供「快速扫描」与「深度扫描」并可随时取消。
-- **轻量目录树逐层下钻**：在单次 `FindFirstFileExW` 遍历过程中同步聚合各级目录体积与文件数，支持面包屑导航、返回上级、按当前目录或扫描根切换占比基准。
-- **Top 100 大文件 7 类自动分类**：基于 `LargeFileClassifier` 按扩展名自动归入视频媒体、镜像压缩包、虚拟磁盘、安装包、日志备份、数据库模型与其他文件，支持分类胶囊一键筛选与资源管理器定位。
-- **跳过项透明汇总**：因权限受限、读取失败或重解析点 / 云盘占位符被跳过的目录均单独统计并展示明细（列表展示前 250 条）。
-
-### 2. 「空间大户」只读诊断与 SMART 健康检测
-
-- **高占用来源只读识别**：统计系统盘 `hiberfil.sys` / `pagefile.sys`、WSL2 / Docker 虚拟磁盘（`*.vhdx`）、常见开发包缓存与微信 / 企业微信 / QQ 默认数据目录，仅展示路径、体积与安全处理建议。
-- **已知用户文件夹原生引导**：通过 `SHGetKnownFolderPath` 检测 `Downloads`、`Documents`、`Pictures`、`Videos` 是否仍滞留系统盘（跳过重解析点与云占位符），引导通过系统「属性 → 位置 → 移动」搬迁。
-- **WMI + NVMe 原始日志交叉采集**：读取磁盘型号、接口、温度、通电小时数、磨损度与读写错误，直接解析 NVMe `MediaErrors` 并在 WMI 与 NVMe 数据矛盾时保留原始日志与冲突提示。
-- **受限环境优雅降级**：在普通权限、USB 外置盒或虚拟机中缺失有效遥测（或仅返回全 null 空计数器 / 单一温度）时状态明确归为「未知」并附降级原因，绝不误报“健康”。
-
-### 3. 安全缓存清理与 SHA-256 重复文件去重
-
-- **高确定性缓存双检清理**：覆盖用户 `Temp`（>7 天）、`WER`、当前卷回收站、Chrome / Edge 与常见 Electron 应用（VS Code、Discord、Slack、Obsidian、飞书等）缓存，核验进程未运行及缓存魔数头；用户态 GPU 着色器缓存跳过被占用文件。
-- **三阶段 SHA-256 重复文件查重**：面向个人数据目录（硬性拦截盘符根目录、系统目录、`AppData`、`.git`、`.env`、`.ssh`），按体积分组 → `FileIdInfo` 折叠硬链接 → 排除附加数据流并经首尾 64 KiB 采样与全量 SHA-256 核验。
-- **强约束每组至少保留 1 份**：智能预选仅作用于当前已展开分组，预演与执行阶段均核验并锁定至少一份未勾选保留副本；支持中途取消并及时移除已删除条目。
-
-### 4. 开发构建产物治理（安全版图形化 npkill）
-
-- **六大生态父目录强校验**：覆盖 Node.js（`node_modules`）、前端（`dist`/`.next`/`.nuxt`）、Rust/Maven（`target`）、.NET（`bin`/`obj`）、Gradle（`build`/`.gradle`）及 Python（`.venv`/`venv` 须含 `pyvenv.cfg`、`__pycache__`），缺特征文件一律不匹配，并折叠嵌套 `node_modules`。
-- **向上溯源项目聚合与抗干扰活跃度**：在扫描根边界内自动归集同一仓库的多处产物，支持「项目聚合视图」与「按体积列表」双视图切换；仅统计白名单真实源码扩展名及 `.git` 时间计算陈旧天数。
-- **Rust `target\release` 与交叉编译保留**：默认保留 `target\release` 与第二层 `target\<triple>\release` 产物（DryRun 与可清理预估自动扣减），仅清理调试构建文件。
-- **Git 跟踪与 split-index Fail-Closed 拦截**：解析 `.git/index`（v2/v3，兼容 Worktree），包含受版本控制文件或检测到 split-index（`link` 扩展）时全阶段禁止删除；`dist`、`build`、`bin`、`obj` 通用目录默认要求人工核对、不参与自动全选。
-- **预演清单搜索、分批展开与逐文件排除**：后台可取消 `Prepare` 锁定精确文件列表；「仅预演」卡片支持在全量锁定文件中按关键字搜索、分批展开与取消勾选排除（连带保留祖先目录），执行时严格复用当前预演清单。
-
-### 5. 可控迁移、通用分区与环境快照
-
-- **Store 与绿色复制迁移**：支持 `Appx` 卷查询与 `Move-AppxPackage` 迁移；绿色复制先写 `.DiskDesk-<GUID>` 暂存目录，经 `CopyFileExW` + SHA-256 校验后发布，始终保留源目录。
-- **可逆 Win32 迁移与回滚清理**：限定 `HKCU` + `%LocalAppData%` + 双端本地 NTFS + ACL 私有权限核验；整树校验后保留 `-backup` 副本并建 NTFS 联接，支持一键回滚与两阶段清理备份。
-- **开发缓存环境变量迁移**：支持 `pip`、`uv`、`NuGet`、`Cargo`、`Gradle` 重定向用户环境变量，执行复制前/写入前双重 TOCTOU 校验、5 项白名单回执核对与 `.restored` 原子提交补偿。
-- **通用分区工具与环境快照追踪**：支持 GPT/MBR 磁盘布局查看、相邻 NTFS 卷划容预览、单分区调整/新建格式化（未创建 / 已创建未格式化 / 结果未确认 / 已完成四态反馈）与改盘符；支持双快照对比硬件、软件增删与目录增量（双边精确差值 + 单边跨阈值诚实标注）。
-
-### 6. 本地清理审计与脱敏诊断报告
-
-- **原子化本地清理审计日志**：常规清理、重复文件与构建产物清理后自动记录执行明细至 `data\cleanup-audit.json`（文件锁 + 原子替换，最多保留 200 条，只读目录自动安全回退），提供「清理审计」查看与清空页。
-- **一键导出脱敏只读诊断报告**：在总览与磁盘分析页导出 Markdown 或零外链单文件 HTML（8 大区块汇总、未采集区块诚实标注、HTML 字符防注入转义），默认保留盘符与父目录仅将用户名替换为 `<USER>`。
-
----
-
-## 🛡️ 安全边界：我们做什么，以及刻意不做什么
-
-| ✅ DiskDesk 坚持的做法 | 🚫 刻意不做的高危红线 |
-| :--- | :--- |
-| 独占句柄复核 `FileIdInfo`、规范路径与 `Links == 1`，防范 TOCTOU 竞态 | 不做无句柄校验的暴力递归删除，不删除多硬链接（`Links > 1`）文件 |
-| 检测并跳过符号链接、目录联接（Junction）与 OneDrive 云占位符 | 绝不穿透任何外部联接点（如 `pnpm` / `npm link`），不触发云盘回拉 |
-| 严格遵循 **Fail-Closed**：迁移回执或 Git 索引无法核实时立即停删 | 绝不吞掉锁文件或损坏 JSON 异常并当成“无保护目录”放行 |
-| 清理与构建产物删除必须先经只读预演锁定清单，支持逐文件搜索排除 | 绝不删除预演后新建文件，永久拦截 `.git`、`.env`、`.env.*` 与 `.ssh` |
-| 限定 `HKCU` + `%LocalAppData%` 可逆迁移，引导系统原生移动用户文件夹 | 不强迁 `Program Files` / `HKLM` 软件，不在线移动分区起始扇区或合并非相邻分区 |
-| 默认 `asInvoker` 低权限随开随用，仅清理完成后原子写一条本地审计记录 | 不代改微信/QQ 加密数据库，不做注册表清理、开机自启或后台常驻 |
-
----
-
-## 🛠️ 本地构建、测试与源码结构
-
-仅依赖 Windows 10 / 11 系统自带 `.NET Framework 4.x` `csc.exe`，无需安装 Visual Studio、.NET SDK 或 NuGet（根目录 [DiskDesk.csproj](DiskDesk.csproj) 仅用于 IDE 代码补全与跳转；桌面界面运行截图预留于 `docs/screenshots/`）：
-
-- **双模式数据目录**：绿色便携版写入同级 `data\`；Windows 安装版自动路由至 `%LocalAppData%\DiskDesk\data\`（保存 `snapshots\`、`win32-migrations\`、`dev-cache-migrations\` 与 `cleanup-audit.json`）。
-- **常用构建与测试命令**：
+**下载校验**　从[发布页](https://github.com/zqs534/diskdesk/releases/tag/v1.4.0)下载 [SHA256SUMS.txt](https://github.com/zqs534/diskdesk/releases/download/v1.4.0/SHA256SUMS.txt)。在下载目录打开 PowerShell，运行与所下载文件对应的命令，按文件名逐项比对。程序没有商业代码签名。如果来源不明或校验值不一致，请勿运行。
 
 ```powershell
-.\build.ps1                                                                   # 编译单文件便携版 -> 便携版\磁盘管家.exe
-.\build.ps1 -CleanupUiHost                                                    # 编译 UI 自动化隔离测试宿主 -> 便携版\CleanupUiHost.exe
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\FixtureChecks.ps1  # 运行离线隔离夹具回归测试（CI 运行项）
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\LiveChecks.ps1 -Program .\便携版\磁盘管家.exe  # 交互式桌面 UI 自动化实测
+Get-FileHash .\DiskDesk-v1.4.0.exe -Algorithm SHA256
+Get-FileHash .\DiskDesk-v1.4.0-Setup.exe -Algorithm SHA256
 ```
+
+**从便携版切换到安装版**　打开安装版「总览 → 导入便携版数据」，选择旧程序目录或其中的 `data\`。导入会保留原文件，跳过同名冲突并列出失败项。如果曾迁移软件或缓存，请先核对回执。卸载安装版时会保留用户数据目录。
+
+## v1.4.0 新功能
+
+### 从空间地图找到占用最大的目录
+
+打开「磁盘分析」，选择卷后运行「深度扫描」。如果只想先看系统盘上的当前用户目录和常见程序目录，可以用「快速扫描」。
+
+- **空间地图**　矩形面积表示占用大小。可按体积或类型着色，直接文件按类型汇总，极小项合并显示。悬停查看路径和占比，单击目录进入下一级，点击面包屑返回。右键可在资源管理器中定位。
+- **目录占用**　按 `Ctrl+F` 搜索名称或路径片段，用容量门槛和排序缩小范围。按 `Esc` 清空搜索或返回上级。目录列表分页显示，长路径可悬停查看。
+- **大文件与跳过项**　可按类型筛选扫描结果中最大的 100 个文件。若统计值低于预期，可在「跳过项」查看权限不足、重解析点和云占位文件等原因。
+
+### 区分虚拟磁盘大小和宿主机占用
+
+在「磁盘分析 → 空间大户」点击「开始只读诊断」。对常见位置的 WSL2 和 Docker `.vhdx` 文件，DiskDesk 分别显示逻辑大小和可核实的宿主机实际占用。两者的差值不能用来估算可释放空间。
+
+「复制压缩命令」会再次核对文件。DiskDesk 不执行压缩命令，也不会停止 WSL 或 Docker。手动处理前请备份重要数据，确认磁盘已脱机且环境支持该命令。
+
+### 核对开发包缓存
+
+「磁盘分析 → 包管理器缓存」检查 pip、uv、npm、pnpm、Yarn、NuGet、Cargo、Maven 和 Gradle 的常见固定目录。自定义位置不会自动加入。共享硬链接可能导致逻辑大小重复计算。
+
+所有目录默认不勾选。手动勾选后点击「安全预览所选缓存」可核对文件，预览不会删除缓存。执行复制的命令前，请用对应工具确认实际缓存路径和版本。Cargo、Gradle 提供自动回收说明。
+
+### 查看最近 30 份有效快照的容量趋势
+
+「环境快照」按采集时间整理记录，跳过损坏、不可读或时间重复的快照。选定卷有可比的目录摘要时，「增长最快 Top 5」和「释放最多 Top 5」按同卷、同扫描方式的首尾净变化排序。
+
+只有两端都记录的目录才参与排名。父目录可能已经包含子目录的变化，不能把各项直接相加。Markdown 和单文件 HTML 诊断报告均包含趋势数据与目录排名。
+
+## 其他功能
+
+### 磁盘健康与常见占用
+
+- 检查系统盘上的休眠文件、分页文件、常见聊天数据目录和已知用户文件夹，为下载、文档、图片和视频目录提供 Windows 原生移动指引。
+- 结合 WMI 与 NVMe 日志展示型号、温度、通电时间和错误信息。数据不足时显示「未知」，数据冲突时提示核对原始记录。
+
+### 缓存清理与重复文件
+
+- 检查用户临时文件、Windows 错误报告、当前卷回收站、支持的 Chromium / Electron 应用缓存和 GPU 着色器缓存。清理前查看预演清单。
+- 查重先按大小分组，按文件标识折叠硬链接，再进行首尾采样和完整 SHA-256 校验。每组至少保留一份，智能预选仅作用于已展开的分组。
+- 「清理审计」可查看和清空本地记录。`data\cleanup-audit.json` 最多保留 200 条。审计记录不能用于恢复已删除的文件。
+
+### 开发构建产物
+
+- 结合项目特征识别 Node.js、前端、Rust、Maven、.NET、Gradle 和 Python 产物。可按项目聚合或按体积查看，搜索预演清单并逐个排除文件。
+- `dist`、`build`、`bin`、`obj` 等通用目录需要人工核对。Rust 默认保留 `target\release` 和 `target\<triple>\release`。
+- 检查 Git 索引和受跟踪文件。遇到不支持的 split-index 或无法核实的索引时，阻止相应清理。
+
+### 软件与缓存迁移
+
+| 方式 | 适用范围与限制 |
+| --- | --- |
+| Store 应用 | 查询 Appx 卷，通过 `Move-AppxPackage` 迁移支持的应用 |
+| 绿色软件复制 | 写入暂存目录，校验 SHA-256 后发布，保留源目录 |
+| Win32 软件 | 限定当前用户注册、位于 `%LocalAppData%` 且满足本地 NTFS 和权限要求的软件。迁移后保留备份和回执，可回滚或单独清理备份 |
+| 开发缓存 | 支持 pip、uv、NuGet、Cargo 和 Gradle 的用户环境变量迁移与还原 |
+
+### 分区与诊断报告
+
+- 查看 GPT / MBR 布局，预览相邻 NTFS 卷的容量调整，支持单分区调整、新建与格式化、修改盘符。请先备份数据。执行前检查目标、容量和 BitLocker 状态。
+- 对比快照中的硬件、软件与目录变化。从「总览」或「磁盘分析」导出 Markdown 或 HTML 报告。默认脱敏会替换用户名，但盘符、目录名等信息仍可能可见，分享前请检查内容。
+
+## 操作边界
+
+程序以 `asInvoker` 启动。日常扫描和预览无需主动提权，涉及分区变更等操作时会请求相应权限。
+
+清理前先预演，执行时按清单复核文件句柄、路径、链接数和数据流。遇到重解析点、云占位文件或无法验证的迁移保护记录时，相关操作会跳过或停止。构建产物删除不经过回收站，确认前请核对清单。
+
+## 本地构建与测试
+
+程序使用 C# 5 和 WPF。正式构建入口是 [build.ps1](build.ps1)，调用 Windows 自带的 .NET Framework 4.x `csc.exe`，无需 NuGet 或 .NET SDK。[DiskDesk.csproj](DiskDesk.csproj) 用于 IDE 浏览代码。
+
+在仓库根目录打开 PowerShell，依次运行以下命令。
+
+```powershell
+.\build.ps1
+.\build.ps1 -CleanupUiHost
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\FixtureChecks.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\HeadlessChecks.ps1
+```
+
+两个构建分别生成 `便携版\磁盘管家.exe` 和 `便携版\CleanupUiHost.exe`。后者仅用于测试。无头检查覆盖导航、空间地图、虚拟磁盘、包管理器缓存、快照趋势、目录树、界面状态和查重范围。
+
+如需验证大目录扫描，可追加以下测试。它会在隔离临时目录创建 100,100 个小文件，校验统计结果与大文件排名，结束后清理夹具。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\FixtureChecks.ps1 -LargeTree
+```
+
+[GitHub Actions](.github/workflows/ci.yml) 在 Windows 上构建两个程序并运行 `FixtureChecks.ps1`。版本标签通过检查后，工作流使用 [Inno Setup](installer/DiskDesk.iss) 打包安装版，并将两个可执行文件和 `SHA256SUMS.txt` 上传至 GitHub Release。
 
 <details>
-<summary>📁 展开查看源码目录结构</summary>
+<summary>源码与测试目录</summary>
 
-```text
-.
-├── build.ps1                    # 官方发布与测试宿主构建入口（调用系统 csc.exe）
-├── installer/                   # Windows 安装版 Inno Setup 脚本（DiskDesk.iss、installed.marker）
-├── DiskDesk.csproj              # 轻量 IDE 项目文件（仅代码补全与跳转，不用于发布构建）
-├── src/
-│   ├── Core/                    # 入口与平台基础（Program.cs、AppDataPaths.cs、PortableDataImporter.cs、AssemblyInfo.cs、app.manifest、ExplorerLaunch.cs、WindowsPowerShell.cs）
-│   ├── Scan/                    # 只读扫描、诊断与健康（DiskScanner.cs、LargeFileClassifier.cs、DiskHealthMonitor.cs、NvmeHealth.cs、DiskLayout.cs、Snapshot.cs、SpaceDiagnostics.cs、DiagnosticReportExporter.cs）
-│   ├── Cleanup/                 # 安全清理、查重、构建产物清理、Git 索引校验与审计日志（CleanupEngine.cs、DuplicateFinder.cs、BuildArtifactCleaner.cs、GitIndexReader.cs、CleanupAuditLog.cs、ChromiumCache.cs、GpuShaderCache.cs、RecycleItems.cs）
-│   ├── Migration/               # Store / Win32 / 绿色 / 开发缓存迁移与 Fail-Closed 保护（StoreMigration.cs、Win32*.cs、DevCacheMigration.cs、DirectoryProtection.cs、MigrationJunction.cs、PortableCopy.cs、CopyObject.cs）
-│   ├── Partition/               # 分区命令、白名单参数与预览规划（PartitionCommands.cs、PartitionInput.cs、PartitionResize.cs、TransferPlan.cs）
-│   └── Ui/                      # WPF 界面与页面模块（Window.xaml、Workspace.cs、UiComponents.cs、ToolsPages.cs、DiskHealthPage.cs、DuplicateFinderPage.cs、BuildArtifactsPage.cs、CleanupAuditPage.cs 及各 *Page.cs）
-├── tests/
-│   ├── FixtureChecks.ps1        # 无头离线夹具测试入口（CI 运行）
-│   ├── ReadOnlyChecks.cs        # 扫描、分类、SMART、空间大户、快照、报告与便携数据导入校验
-│   ├── ExpansionChecks.cs       # 分区规划/模拟命令、Store、Win32 与开发缓存迁移校验
-│   ├── CleanupChecks.cs         # 防 TOCTOU 删除、缓存清理、重复文件与构建产物清理校验
-│   ├── LiveChecks.ps1           # 基于 UIAutomation 的 WPF 桌面自动化测试
-│   ├── CleanupUiHost.cs         # Fixture UI 测试隔离宿主入口
-│   └── RecycleChecks.cs         # Windows Shell 回收站集成测试
-├── docs/                        # 静态原型（docs/prototype/）与预留截图目录（docs/screenshots/）
-├── .github/workflows/ci.yml     # GitHub Actions 构建、无头测试与 Tag 自动发布工作流
-└── LICENSE                      # MIT License
-```
+| 目录 | 内容 |
+| --- | --- |
+| [src/Core](src/Core) | 启动、版本、数据目录与便携版导入 |
+| [src/Scan](src/Scan) | 扫描、空间地图布局、空间诊断、磁盘健康、快照和报告 |
+| [src/Cleanup](src/Cleanup) | 缓存、查重、构建产物、Git 索引与审计 |
+| [src/Migration](src/Migration) | 迁移、保护记录和备份处理 |
+| [src/Partition](src/Partition) | 分区预览、参数核验与命令 |
+| [src/Ui](src/Ui) | WPF 页面、目录搜索、空间地图和趋势图 |
+| [tests](tests) | 隔离夹具、无头检查和单独的桌面集成测试 |
 
 </details>
 
----
-
-本项目基于 [MIT License](LICENSE) 开源。
+本项目采用 [MIT License](LICENSE)。
