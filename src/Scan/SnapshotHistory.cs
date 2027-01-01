@@ -93,9 +93,6 @@ namespace DiskDesk
 
         private static bool Valid(Snapshot snap)
         {
-            var volumes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var v in snap.Volumes)
-                if (v.Free > v.Total || !volumes.Add(DiskLayout.DriveRoot(v.Root) ?? v.Root)) return false;
             if (snap.Directories == null) return true;
             var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var dir in snap.Directories)

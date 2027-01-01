@@ -223,6 +223,8 @@ namespace DiskDesk
             File.WriteAllText(Path.Combine(store.Folder, "snapshot-z.json"), "broken");
             Show("环境快照");
             PumpUntil(() => historyOperation == null);
+            if (headerSubtitle == null || !headerSubtitle.Text.Contains(store.Folder))
+                throw new Exception("The snapshot page must show the configured snapshot folder.");
             var chart = FixtureControls<CapacityChart>(content).Single();
             chart.Measure(new Size(420, 190));
             chart.Arrange(new Rect(0, 0, 420, 190));

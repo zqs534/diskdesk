@@ -536,7 +536,7 @@ namespace DiskDesk
                 var volumes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var apps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var disks = new HashSet<int>();
-                if (snapshot.Volumes.Any(v => v == null || String.IsNullOrWhiteSpace(v.Root) || !volumes.Add(v.Root)) ||
+                if (snapshot.Volumes.Any(v => v == null || String.IsNullOrWhiteSpace(v.Root) || !volumes.Add(VolumeKey(v))) ||
                     snapshot.Apps.Any(a => a == null || String.IsNullOrWhiteSpace(a.Key) || !apps.Add(a.Key)) ||
                     snapshot.Disks.Any(d => d == null || !disks.Add(d.Index) || d.Partitions == null ||
                         d.Partitions.Any(part => part == null)) ||
@@ -547,8 +547,15 @@ namespace DiskDesk
                     snapshot.Disks.Any(d => d.Bytes < 0 || d.Partitions.Any(part => part.Bytes < 0 || part.Offset < 0)) ||
                     (snapshot.Directories != null && snapshot.Directories.Any(d => d.Bytes < 0 || d.FileCount < 0 || d.Depth < 0)))
                     throw new InvalidDataException("快照包含非法负数容量或计数。");
+                if (snapshot.Volumes.Any(v => v.Free > v.Total))
+                    throw new InvalidDataException("快照中的卷剩余空间超过总容量。");
                 return snapshot;
             }
+        }
+
+        private static string VolumeKey(VolumeInfo volume)
+        {
+            return DiskLayout.DriveRoot(volume.Root) ?? volume.Root;
         }
 
         public static List<string> Compare(Snapshot before, Snapshot after)
@@ -561,19 +568,19 @@ namespace DiskDesk
             var diff = new SnapshotDiff();
             Change(diff.GeneralChanges, "Windows", before.Windows + " " + before.Build, after.Windows + " " + after.Build);
             Change(diff.GeneralChanges, "处理器", before.Cpu, after.Cpu);
-            if (before.MemoryBytes != after.MemoryBytes)
-                Change(diff.GeneralChanges, "物理内存", Units.Size(before.MemoryBytes), Units.Size(after.MemoryBytes));
+            CompareSize(diff.GeneralChanges, "物理内存", before.MemoryBytes, after.MemoryBytes);
 
-            var oldVolumes = before.Volumes.ToDictionary(volume => volume.Root, StringComparer.OrdinalIgnoreCase);
+            var oldVolumes = before.Volumes.ToDictionary(VolumeKey, StringComparer.OrdinalIgnoreCase);
             foreach (var volume in after.Volumes.OrderBy(v => v.Root))
             {
+                var key = VolumeKey(volume);
                 VolumeInfo previous;
-                if (!oldVolumes.TryGetValue(volume.Root, out previous)) diff.VolumeChanges.Add("新增卷 · " + volume.Root);
+                if (!oldVolumes.TryGetValue(key, out previous)) diff.VolumeChanges.Add("新增卷 · " + key);
                 else
                 {
-                    Change(diff.VolumeChanges, volume.Root + " 总容量", Units.Size(previous.Total), Units.Size(volume.Total), previous.Total != volume.Total);
-                    Change(diff.VolumeChanges, volume.Root + " 剩余空间", Units.Size(previous.Free), Units.Size(volume.Free), previous.Free != volume.Free);
-                    oldVolumes.Remove(volume.Root);
+                    CompareSize(diff.VolumeChanges, key + " 总容量", previous.Total, volume.Total);
+                    CompareSize(diff.VolumeChanges, key + " 剩余空间", previous.Free, volume.Free);
+                    oldVolumes.Remove(key);
                 }
             }
             foreach (var root in oldVolumes.Keys.OrderBy(root => root)) diff.VolumeChanges.Add("移除卷 · " + root);
@@ -872,6 +879,9 @@ namespace DiskDesk
                 var removed = new List<PartitionInfo>(old.Partitions);
                 var added = new List<PartitionInfo>(device.Partitions);
                 var matches = new List<Tuple<PartitionInfo, PartitionInfo>>();
+                // A drive letter can be reassigned while both physical extents stay put.
+                MatchPartitions(removed, added, matches, (first, second) => first.Bytes > 0
+                    && first.Offset == second.Offset && first.Bytes == second.Bytes);
                 MatchPartitions(removed, added, matches, (first, second) => !String.IsNullOrEmpty(first.Letters)
                     && String.Equals(first.Letters, second.Letters, StringComparison.OrdinalIgnoreCase));
                 MatchPartitions(removed, added, matches, (first, second) => first.Offset == second.Offset);
@@ -917,9 +927,18 @@ namespace DiskDesk
 
         private static string Bytes(long size) { return size.ToString("N0") + " 字节"; }
 
-        private static void Change(List<string> lines, string label, string before, string after, bool rawDiff = false)
+        private static void CompareSize(List<string> lines, string label, long before, long after)
         {
-            if (before != after || rawDiff) lines.Add(label + " · " + Known(before) + " → " + Known(after));
+            if (before == after) return;
+            var from = Units.Size(before);
+            var to = Units.Size(after);
+            if (from == to) lines.Add(label + " · " + from + "（" + Units.SignedSize(after - before) + "）");
+            else Change(lines, label, from, to);
+        }
+
+        private static void Change(List<string> lines, string label, string before, string after)
+        {
+            if (before != after) lines.Add(label + " · " + Known(before) + " → " + Known(after));
         }
 
         public static string Known(string value) { return String.IsNullOrWhiteSpace(value) ? "未知" : value; }

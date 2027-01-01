@@ -32,7 +32,7 @@ namespace DiskDesk
                 try { OpenExplorer(store.Folder); }
                 catch (Exception ex) { MessageBox.Show(window, ex.Message, "无法打开快照目录"); }
             }, available: Directory.Exists(store.Folder)));
-            Heading("环境快照", "记录系统、硬件、磁盘分区和已登记的桌面软件。快照保存在本地数据目录。", actions);
+            Heading("环境快照", "记录系统、硬件、磁盘分区和已登记的桌面软件。快照目录为 " + store.Folder, actions);
             if (!String.IsNullOrEmpty(snapshotStatus)) AddNote(snapshotStatus);
 
             var captureOption = new StackPanel();
